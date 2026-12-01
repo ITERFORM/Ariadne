@@ -137,7 +137,7 @@ STRATA_DIR="$HOME/projects/strata-origin-upstream"
 STRATA_CONFIG="strata-coder-iq1_m.json"
 
 # --- profile limbo -------------------------------------------------------------------
-# limbo-engine's GPU server (LIMBO_DIR; LIMBO_BIN names another binary), built by setup.
+# limbo-engine's GPU server (LIMBO_DIR, a clone of https://github.com/ITERFORM/Limbo; LIMBO_BIN names another binary), built by setup.
 # One shared K/V pool for every slot: slot 1 the main conversation, slot 0 the prewarming
 # sidekick. The model is MAIN_REPO/MAIN_FILE unless LIMBO_REPO/LIMBO_FILE name another;
 # the context is MAIN_CTX unless LIMBO_CTX. LIMBO_KV auto: the most exact cache that fits;

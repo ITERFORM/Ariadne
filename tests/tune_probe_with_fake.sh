@@ -75,6 +75,19 @@ check "[ $rc -eq 0 ]" "afe: tune exits 0"
 check "grep -q 'winner: AFE_N_CPU_MOE=22' '$ROOT/afe.out'" "afe: 22 is the fewest MoE layers on the CPU that load"
 check "grep -q '^AFE_N_CPU_MOE=22$' '$ROOT/home/stack.conf'" "afe: stack.conf holds AFE_N_CPU_MOE=22"
 
+echo "== setup says where limbo-engine comes from"
+# The `limbo` profile needs a limbo-engine tree; one that is missing is named with the command that fetches it,
+# not a bare "clone it there". llama.cpp is faked as cloned (its tree has a repository) and built (the fake server).
+mkdir -p "$ROOT/llama/.git"
+cp "$ROOT/home/stack.conf" "$ROOT/stack.conf.keep"
+sed -i 's/^MAIN_PROFILE=.*/MAIN_PROFILE=limbo/' "$ROOT/home/stack.conf"
+printf 'LIMBO_DIR=%s\n' "$ROOT/no-limbo-here" >> "$ROOT/home/stack.conf"
+run setup > "$ROOT/setup.out" 2>&1
+rc=$?
+check "[ $rc -eq 1 ]" "setup: a missing limbo-engine tree fails"
+check "grep -q 'git clone https://github.com/ITERFORM/Limbo.git $ROOT/no-limbo-here' '$ROOT/setup.out'" "setup: names the public repo and where to clone it"
+cp "$ROOT/stack.conf.keep" "$ROOT/home/stack.conf"
+
 echo "== nothing is left running"
 check "! ls '$ROOT'/home/run/*.pid >/dev/null 2>&1" "no pid file left behind"
 check "! python3 -c \"import socket,sys; [sys.exit(0) for p in (18080,18888) if socket.socket().connect_ex(('127.0.0.1',p))==0]; sys.exit(1)\"" "ports 18080 and 18888 are free"

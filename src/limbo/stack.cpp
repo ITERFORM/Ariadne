@@ -775,7 +775,7 @@ int Stack::cmd_setup(bool afe_only) const {
             out_.ok("limbo_serve_gpu ready");
         }
     } else if (default_profile(c) == "limbo") {
-        out_.bad("limbo-engine not found at " + c.limbo_dir().string(), "— clone it there or set LIMBO_DIR / LIMBO_BIN");
+        out_.bad("limbo-engine not found at " + c.limbo_dir().string(), "— git clone https://github.com/ITERFORM/Limbo.git " + c.limbo_dir().string() + " (or set LIMBO_DIR / LIMBO_BIN)");
         return 1;
     }
 
