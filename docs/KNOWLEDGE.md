@@ -698,7 +698,7 @@ on the same home. A fourth lock appeared and was deleted: adding handshake repla
 `std::mutex` back around the killed-session and nonce maps, and a thread had started to sweep them. Both are now
 `core::MarkSet` words (`include/dd/gateway/device_gateway.hpp:132-133`) claimed with `fetch_add`, swept from a watermark
 by the request that needs the room, and rebased under a generation instead of growing. The relay's worker thread
-(`src/gateway/relay.cpp:204`) reaches `command()` concurrently and still takes no lock: an `atomic` inflight
+(`src/gateway/relay.cpp:213`) reaches `command()` concurrently and still takes no lock: an `atomic` inflight
 count and the same mark words. Every `std::deque` left in a header names the one thread that owns it; the rest are hand-offs and
 arrived through a ring.
 

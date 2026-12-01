@@ -101,7 +101,7 @@ not worked around:
   so it belongs in its own wave with its own measurement.
 - ~~`patch_apply`'s binary refusal, exercised only by a test~~ — there is no
   binary check in `src/tools/patch_apply.cpp` at all. The refusal lives in
-  `fs_tools.cpp:319`, the edit path.
+  `fs_tools.cpp:324`, the edit path.
 
 **Still in scope, and it is a real fold:** `tools::interrupt` vs the inline cancel
 path — `src/dd_tui.cpp:207-216` (`g_sig`, `on_term`, `install_term_handlers`) and the

@@ -14,6 +14,7 @@
 #include <thread>
 #include <algorithm>
 #include <thread>
+#include <type_traits>
 
 namespace dd {
 namespace gateway {
@@ -23,6 +24,14 @@ using core::Json;
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// curl_ws_recv's frame out-parameter is `struct curl_ws_frame **` in the libcurl of
+// Debian 12 (7.88) and `const struct curl_ws_frame **` in later ones; neither converts
+// to the other. Take the pointer type from the prototype this header declares.
+template <class F> struct ws_frame_out;
+template <class R, class C, class B, class L, class N, class M>
+struct ws_frame_out<R(C, B, L, N, M)> { using type = std::remove_pointer_t<M>; };
+using ws_frame_ptr = ws_frame_out<decltype(curl_ws_recv)>::type;
 
 struct Handle {
     CURL* c = nullptr;
@@ -76,7 +85,7 @@ std::string recv_message(CURL* c, int ms, bool& got, bool& closed) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(ms);
     for (;;) {
         size_t n = 0;
-        const struct curl_ws_frame* meta = nullptr;
+        ws_frame_ptr meta = nullptr;
         const CURLcode rc = curl_ws_recv(c, buf, sizeof buf, &n, &meta);
         if (rc == CURLE_AGAIN) {
             const auto p = relay_detail::again_policy(deadline, Clock::now(), msg.size());

@@ -17,7 +17,12 @@ INSTALL_DIR ?= $(HOME)/ariadne
 CXX ?= g++
 # -O2 is a strong runtime/compile-time balance. -pipe avoids temporary assembly
 # files; -mtune=native tunes scheduling without baking host-only ISA into the binary.
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -pipe -mtune=native -Iinclude
+# -Werror holds this tree to zero warnings on the compilers it is developed with. A
+# build on someone else's machine (mazemaker's installer compiles Ariadne on the
+# customer's distro) passes WERROR= : GCC 12 reports maybe-uninitialized inside its
+# own avx512fintrin.h, and a warning the next compiler invents must not fail an install.
+WERROR ?= -Werror
+CXXFLAGS := -std=c++20 -Wall -Wextra $(WERROR) -O2 -pipe -mtune=native -Iinclude
 # Use mold when installed; fall back automatically to the system linker otherwise.
 MOLD_FLAG := $(shell command -v mold >/dev/null 2>&1 && printf '%s' '-fuse-ld=mold')
 CXXFLAGS += $(MOLD_FLAG)

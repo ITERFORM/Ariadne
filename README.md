@@ -582,8 +582,17 @@ They should be reproduced before being used as comparative benchmarks.
 - GCC / `g++` with C++20 support.
 - GNU Make.
 - libcurl development headers and library.
+- OpenSSL development headers and library (the products link `-lssl -lcrypto`).
 - OpenMP support for targets that use indexing or skill components.
 - A running OpenAI-compatible inference endpoint.
+
+On Debian and Ubuntu that is `apt install git make g++ libcurl4-openssl-dev libssl-dev`.
+The tree builds with `-Werror`; on a compiler it is not developed with, build with
+`make WERROR=` (mazemaker's installer does). Measured 2026-12-01 in containers from a
+clean `git archive` of `main`, `make all` then `make install-all`: Debian 13 (GCC 14.2)
+builds as is in 207 s; Debian 12 (GCC 12.2, libcurl 7.88.1) builds with `WERROR=` in
+249 s, printing three `-Wmaybe-uninitialized` false positives, all inside GCC's own
+headers (two in `avx512fintrin.h`, one in `<chrono>`).
 
 ### Build
 
