@@ -270,7 +270,7 @@ static void utf8_trunc(std::string& s, size_t n) {
     s.resize(n);
 }
 
-static const char* const kVersion = "0.1.0";
+static const char* const kVersion = "0.2.0";
 
 // `ariadne limbo ...`: its own command line; --home anywhere in it picks the home.
 static int limbo_main(int argc, char** argv) {
