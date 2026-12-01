@@ -590,7 +590,8 @@ On Debian and Ubuntu that is `apt install git make g++ libcurl4-openssl-dev libs
 The tree builds with `-Werror`; on a compiler it is not developed with, build with
 `make WERROR=` (mazemaker's installer does). Measured 2026-12-01 in containers from a
 clean `git archive` of `main`, `make all` then `make install-all`: Debian 13 (GCC 14.2)
-builds as is in 207 s; Debian 12 (GCC 12.2, libcurl 7.88.1) builds with `WERROR=` in
+builds as is in 207 s; Ubuntu 24.04 (GCC 13.3, libcurl 8.5.0) in 195 s with no warnings;
+Debian 12 (GCC 12.2, libcurl 7.88.1) builds with `WERROR=` in
 249 s, printing three `-Wmaybe-uninitialized` false positives, all inside GCC's own
 headers (two in `avx512fintrin.h`, one in `<chrono>`).
 
