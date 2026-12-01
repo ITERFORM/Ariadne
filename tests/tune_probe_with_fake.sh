@@ -20,7 +20,7 @@ check() { if eval "$1"; then ok "$2"; else bad "$2"; fi; }
 
 mkdir -p "$ROOT/bin" "$ROOT/home" "$ROOT/llama/build/bin" "$ROOT/user"
 ln -s "$(command -v python3)" "$ROOT/bin/python3"
-for t in sh sleep cat sed grep date mkdir cp mv rm ls; do
+for t in sh sleep cat sed grep date mkdir cp mv rm ls env nice; do
     p=$(command -v $t) && ln -s "$p" "$ROOT/bin/$t" 2>/dev/null
 done
 cp "$HERE/fake_llama_server.py" "$ROOT/llama/build/bin/llama-server"
@@ -86,6 +86,54 @@ run setup > "$ROOT/setup.out" 2>&1
 rc=$?
 check "[ $rc -eq 1 ]" "setup: a missing limbo-engine tree fails"
 check "grep -q 'git clone https://github.com/ITERFORM/Limbo.git $ROOT/no-limbo-here' '$ROOT/setup.out'" "setup: names the public repo and where to clone it"
+cp "$ROOT/stack.conf.keep" "$ROOT/home/stack.conf"
+
+echo "== setup finds nvcc off PATH, reads what the tree decided, and builds with it"
+# NVIDIA's packages put nvcc in /usr/local/cuda-X.Y/bin, which is not on PATH. Here it is reachable only through CUDA_HOME.
+# The fake make answers `cuda-info` as limbo-engine's Makefile does, and records every call.
+mkdir -p "$ROOT/cuda/bin" "$ROOT/limbo-tree/.git"
+printf '#!/bin/sh\necho "Cuda compilation tools, release 12.8, V12.8.61"\n' > "$ROOT/cuda/bin/nvcc"
+chmod +x "$ROOT/cuda/bin/nvcc"
+cat > "$ROOT/bin/make" <<EOF
+#!/bin/sh
+echo "make \$*" >> "$ROOT/make.log"
+case " \$* " in
+  *" cuda-info "*) cat "$ROOT/cuda-info.txt"; exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x "$ROOT/bin/make"
+run_cuda() { env -i HOME="$ROOT/user" PATH="$ROOT/bin" CUDA_HOME="$ROOT/cuda" DD_HOME="$ROOT/home" MAZEMAKER_DIR="$ROOT/user/.mazemaker" "$BIN" limbo "$@"; }
+sed -i 's/^MAIN_PROFILE=.*/MAIN_PROFILE=limbo/' "$ROOT/home/stack.conf"
+printf 'LIMBO_DIR=%s\n' "$ROOT/limbo-tree" >> "$ROOT/home/stack.conf"
+
+printf 'limbo cuda: GPUs sm_89 (nvidia-smi)\nlimbo cuda: building for sm_89 and PTX compute_89\n' > "$ROOT/cuda-info.txt"
+: > "$ROOT/make.log"
+run_cuda setup > "$ROOT/cuda1.out" 2>&1
+check "grep -q 'nvcc 12.8' '$ROOT/cuda1.out' && grep -q '$ROOT/cuda/bin/nvcc' '$ROOT/cuda1.out'" "nvcc: found through CUDA_HOME, its release shown"
+check "grep -q 'building for sm_89 and PTX compute_89' '$ROOT/cuda1.out'" "nvcc: what the tree decided is shown"
+check "grep -q 'cuda-info NVCC=$ROOT/cuda/bin/nvcc' '$ROOT/make.log'" "nvcc: the tree is asked what it will build, told which nvcc"
+check "grep -q 'lib cuda serve-gpu NVCC=$ROOT/cuda/bin/nvcc' '$ROOT/make.log'" "nvcc: the build gets the nvcc that was found"
+
+printf 'limbo cuda: off — every GPU here (sm_75) is below sm_80\n' > "$ROOT/cuda-info.txt"
+: > "$ROOT/make.log"
+run_cuda setup > "$ROOT/cuda2.out" 2>&1
+rc=$?
+check "[ $rc -eq 1 ]" "off: a tree that will not build here stops the limbo profile"
+check "grep -q 'will not build on this machine' '$ROOT/cuda2.out' && grep -q 'below sm_80' '$ROOT/cuda2.out'" "off: the reason is the tree's own"
+check "! grep -q 'serve-gpu' '$ROOT/make.log'" "off: the doomed build is not started"
+
+# Without nvcc anywhere. Only checkable on a host that has none in the places setup looks (this one may).
+if [ ! -x /usr/local/cuda/bin/nvcc ] && [ ! -x /opt/cuda/bin/nvcc ] && ! ls /usr/local/cuda-*/bin/nvcc >/dev/null 2>&1; then
+    : > "$ROOT/make.log"
+    run setup > "$ROOT/cuda3.out" 2>&1
+    rc=$?
+    check "[ $rc -eq 1 ]" "no nvcc: the limbo profile stops"
+    check "grep -q 'needs the CUDA toolkit' '$ROOT/cuda3.out'" "no nvcc: it says what is missing"
+    check "[ ! -s '$ROOT/make.log' ]" "no nvcc: nothing is built"
+else
+    echo "skip no-nvcc case: this host has a CUDA toolkit in a place setup looks"
+fi
 cp "$ROOT/stack.conf.keep" "$ROOT/home/stack.conf"
 
 echo "== nothing is left running"

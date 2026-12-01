@@ -2,6 +2,7 @@
 // py: daedalus_cli/stack.py.
 #include "dd/limbo/stack.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -87,6 +88,52 @@ std::string which(const std::string& name) {
     return "";
 }
 
+// ---- the CUDA toolkit -----------------------------------------------------------------
+
+std::vector<std::string> nvcc_search_dirs() {
+    std::vector<std::string> dirs;
+    for (const char* var : {"CUDA_HOME", "CUDA_PATH"}) {
+        const char* home = std::getenv(var);
+        if (home && *home) dirs.push_back(std::string(home) + "/bin");
+    }
+    const char* path = std::getenv("PATH");
+    std::istringstream in(path ? path : "/usr/local/bin:/usr/bin:/bin");
+    std::string dir;
+    while (std::getline(in, dir, ':')) dirs.push_back(dir.empty() ? "." : dir);
+    dirs.push_back("/usr/local/cuda/bin");
+    dirs.push_back("/opt/cuda/bin");
+    // Every /usr/local/cuda-X.Y, the newest first, by the numbers: "cuda-12.10" sorts before "cuda-12.9" as text.
+    std::vector<std::pair<std::pair<int, int>, std::string>> releases;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator("/usr/local", ec)) {
+        const std::string name = entry.path().filename().string();
+        int major = 0, minor = 0;
+        if (name.rfind("cuda-", 0) == 0 && std::sscanf(name.c_str() + 5, "%d.%d", &major, &minor) >= 1)
+            releases.push_back({{major, minor}, entry.path().string() + "/bin"});
+    }
+    std::sort(releases.begin(), releases.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& r : releases) dirs.push_back(r.second);
+    return dirs;
+}
+
+std::string find_nvcc(const std::vector<std::string>& dirs) {
+    std::error_code ec;
+    for (const auto& dir : dirs) {
+        const std::string cand = (dir.empty() ? "." : dir) + "/nvcc";
+        if (::access(cand.c_str(), X_OK) == 0 && !fs::is_directory(cand, ec)) return cand;
+    }
+    return "";
+}
+
+bool parse_nvcc_release(const std::string& text, int& major, int& minor) {
+    static const std::regex re(R"(release ([0-9]+)\.([0-9]+))");
+    std::smatch m;
+    if (!std::regex_search(text, m, re)) return false;
+    major = std::atoi(m[1].str().c_str());
+    minor = std::atoi(m[2].str().c_str());
+    return true;
+}
+
 namespace {
 std::vector<char*> c_argv(const std::vector<std::string>& argv) {
     std::vector<char*> a;
@@ -144,6 +191,17 @@ int run_capture(const std::vector<std::string>& argv, std::string& out, int time
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+Nvcc probe_nvcc() {
+    Nvcc n;
+    const char* chosen = std::getenv("NVCC");
+    if (chosen && *chosen) n.path = which(chosen);   // a name or a path; "" when it is not a working nvcc
+    if (n.path.empty()) n.path = find_nvcc(nvcc_search_dirs());
+    if (n.path.empty()) return n;
+    std::string text;
+    if (run_capture({n.path, "--version"}, text, 10) == 0) parse_nvcc_release(text, n.major, n.minor);
+    return n;
 }
 
 // ---- process state --------------------------------------------------------------------
@@ -598,8 +656,15 @@ int Stack::cmd_report() const {
     }
     if (!which("hf").empty()) out_.ok("hf (huggingface CLI)");
     else out_.dim("hf missing — downloads go through curl into " + paths_.models().string());
-    if (!which("nvcc").empty()) out_.ok("nvcc");
-    else out_.warn("nvcc missing", "— the CUDA build needs the toolkit; setup builds for the CPU without it");
+    {
+        const Nvcc nvcc = probe_nvcc();
+        if (nvcc.path.empty())
+            out_.warn("nvcc missing", "— not on PATH, $CUDA_HOME or in /usr/local/cuda*, /opt/cuda; the CUDA build needs the toolkit, setup builds for the CPU without it");
+        else if (nvcc.major && nvcc.major < 12)
+            out_.warn("nvcc " + nvcc.version(), "— limbo-engine is C++20 and needs CUDA 12 or newer: " + nvcc.path);
+        else
+            out_.ok("nvcc " + nvcc.version(), "at " + nvcc.path);
+    }
     if (!which("nvidia-smi").empty()) out_.ok("nvidia-smi"); else out_.warn("no nvidia-smi", "— CPU only");
 
     out_.section("Inference sources");
@@ -707,6 +772,7 @@ int Stack::cmd_setup(bool afe_only) const {
 
     out_.section("llama.cpp (adaptive KV streaming)");
     std::error_code ec;
+    const Nvcc nvcc = probe_nvcc();   // llama.cpp and limbo-engine both build for the GPU with it
     // A missing tool is named before anything runs, never discovered as a bare "build failed".
     const bool built = ::access(c.server().c_str(), X_OK) == 0;
     std::vector<std::string> missing;
@@ -730,12 +796,14 @@ int Stack::cmd_setup(bool afe_only) const {
         out_.ok("already cloned");
     }
     if (::access(c.server().c_str(), X_OK) != 0) {
-        const bool cuda = !which("nvcc").empty();
+        const bool cuda = !nvcc.path.empty();
         if (!cuda) out_.warn("no nvcc", "— building for the CPU; install the CUDA toolkit and rerun setup for the GPU");
+        else out_.dim("CUDA " + nvcc.version() + " at " + nvcc.path);
         out_.line("  building (this takes a while)…");
         std::vector<std::string> cfg = {"cmake", "-S", c.llama_dir().string(), "-B", (c.llama_dir() / "build").string(),
                                         "-DCMAKE_BUILD_TYPE=Release"};
-        if (cuda) cfg.insert(cfg.end(), {"-DGGML_CUDA=ON", "-DGGML_CUDA_FA_ALL_QUANTS=ON"});
+        // cmake looks for nvcc on PATH, which is where a /usr/local/cuda-X.Y install is not: name the one found.
+        if (cuda) cfg.insert(cfg.end(), {"-DGGML_CUDA=ON", "-DGGML_CUDA_FA_ALL_QUANTS=ON", "-DCMAKE_CUDA_COMPILER=" + nvcc.path});
         // A bare -j is unbounded: on a 4-core, 6 GiB box beside a running pod the OOM killer took
         // the compilers and the machine stopped answering. Jobs = cores, or what free RAM holds at
         // ~1.5 GiB per compiler, whichever is smaller.
@@ -763,16 +831,49 @@ int Stack::cmd_setup(bool afe_only) const {
     // --afe skips it: the AFE model runs on llama-server, whatever MAIN_PROFILE says.
     if (afe_only) {
         // nothing: limbo-engine serves only the `limbo` profile
-    } else if (fs::is_directory(c.limbo_dir() / ".git", ec) && which("nvcc").size()) {
-        const fs::path tmp = c.limbo_dir() / "build/tmp/ariadne-setup";
-        fs::create_directories(tmp, ec);
-        out_.section("limbo-engine");
-        if (run({"env", "TMPDIR=" + tmp.string(), "nice", "-n", "10", "make", "-C", c.limbo_dir().string(), "-j",
-                 std::to_string(std::max(1u, std::thread::hardware_concurrency() / 2)), "lib", "cuda", "serve-gpu"}) != 0) {
-            out_.bad("limbo-engine build failed");
-            if (default_profile(c) == "limbo") return 1;
+    } else if (fs::is_directory(c.limbo_dir() / ".git", ec)) {
+        if (nvcc.path.empty()) {
+            // The tree is there and the compiler is not. Only the `limbo` profile needs the engine, so only it stops here.
+            if (default_profile(c) == "limbo") {
+                out_.bad("limbo-engine needs the CUDA toolkit",
+                         "— nvcc is not on PATH, $CUDA_HOME, /usr/local/cuda* or /opt/cuda: install CUDA 12 or newer, or set NVCC");
+                return 1;
+            }
         } else {
-            out_.ok("limbo_serve_gpu ready");
+            const fs::path tmp = c.limbo_dir() / "build/tmp/ariadne-setup";
+            fs::create_directories(tmp, ec);
+            out_.section("limbo-engine");
+            out_.dim("nvcc " + nvcc.version() + " at " + nvcc.path);
+            const std::string dir = c.limbo_dir().string();
+            const std::string nvcc_arg = "NVCC=" + nvcc.path;
+            // The tree knows which GPU architectures it can build for, and which GPUs this machine has: `make cuda-info`
+            // reports both, as "limbo cuda: ..." lines, and "off" when it will not build here. A tree from before that
+            // target has none to report, and the build below says what it says.
+            std::string info;
+            bool off = false;
+            std::string off_why;
+            if (run_capture({"make", "-s", "--no-print-directory", "-C", dir, "cuda-info", nvcc_arg}, info, 30) == 0) {
+                std::istringstream lines(info);
+                std::string line;
+                while (std::getline(lines, line)) {
+                    if (line.rfind("limbo cuda: ", 0) != 0) continue;
+                    const std::string what = line.substr(12);
+                    if (what.rfind("off", 0) == 0) { off = true; off_why = what; }
+                    else if (what.rfind("nvcc ", 0) == 0) continue;   // said above, from the compiler setup found
+                    else out_.dim(what);
+                }
+            }
+            if (off) {
+                out_.bad("limbo-engine will not build on this machine", off_why);
+                if (default_profile(c) == "limbo") return 1;
+            } else if (run({"env", "TMPDIR=" + tmp.string(), "nice", "-n", "10", "make", "-C", dir, "-j",
+                            std::to_string(std::max(1u, std::thread::hardware_concurrency() / 2)), "lib", "cuda", "serve-gpu",
+                            nvcc_arg}) != 0) {
+                out_.bad("limbo-engine build failed");
+                if (default_profile(c) == "limbo") return 1;
+            } else {
+                out_.ok("limbo_serve_gpu ready");
+            }
         }
     } else if (default_profile(c) == "limbo") {
         out_.bad("limbo-engine not found at " + c.limbo_dir().string(), "— git clone https://github.com/ITERFORM/Limbo.git " + c.limbo_dir().string() + " (or set LIMBO_DIR / LIMBO_BIN)");

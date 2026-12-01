@@ -40,6 +40,23 @@ int run(const std::vector<std::string>& argv, const std::string& cwd = "");
 // stdout captured (stderr dropped); -1 on failure to run.
 int run_capture(const std::vector<std::string>& argv, std::string& out, int timeout_s = 30);
 
+// ---- the CUDA toolkit -----------------------------------------------------------------
+// nvcc is rarely on PATH: NVIDIA's packages install into /usr/local/cuda-X.Y/bin (and a /usr/local/cuda link),
+// Arch's into /opt/cuda/bin. Where to look, in order: $CUDA_HOME/bin, $CUDA_PATH/bin, PATH, /usr/local/cuda/bin,
+// /opt/cuda/bin, then every /usr/local/cuda-X.Y/bin, the newest release first (by number: 12.10 is newer than 12.9).
+std::vector<std::string> nvcc_search_dirs();
+// The first of `dirs` holding an executable file named nvcc; "" for none.
+std::string find_nvcc(const std::vector<std::string>& dirs);
+// "Cuda compilation tools, release 13.4, V13.4.92" -> 13, 4. False when the text names no release.
+bool parse_nvcc_release(const std::string& text, int& major, int& minor);
+struct Nvcc {
+    std::string path;           // "" = no CUDA toolkit found
+    int major = 0, minor = 0;   // 0.0 when `nvcc --version` could not be read
+    std::string version() const { return major ? std::to_string(major) + "." + std::to_string(minor) : "unknown version"; }
+};
+// $NVCC when it names a working nvcc, else find_nvcc(nvcc_search_dirs()); then its release.
+Nvcc probe_nvcc();
+
 // ---- servers ------------------------------------------------------------------------
 struct Launch {
     std::string model;                                         // "" = not on disk

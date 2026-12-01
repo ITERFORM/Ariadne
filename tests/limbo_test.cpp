@@ -8,6 +8,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -445,6 +447,73 @@ int main() {
         stack.stop_one("main", 5.0);
         o.target = "everything";
         chk(cmd_tune(stack, o) == 2, "tune: an unknown target is a usage error");
+    }
+
+    // ---- the CUDA toolkit: nvcc is found where NVIDIA puts it, not only on PATH ---------------------------
+    {
+        int ma = 0, mi = 0;
+        chk(parse_nvcc_release("nvcc: NVIDIA (R) Cuda compiler driver\nCuda compilation tools, release 13.4, V13.4.92\n", ma, mi) &&
+                ma == 13 && mi == 4, "nvcc: release 13.4 is read from --version");
+        chk(parse_nvcc_release("Cuda compilation tools, release 12.8, V12.8.61", ma, mi) && ma == 12 && mi == 8, "nvcc: release 12.8");
+        chk(parse_nvcc_release("Cuda compilation tools, release 11.8, V11.8.89", ma, mi) && ma == 11 && mi == 8, "nvcc: release 11.8");
+        ma = mi = 7;
+        chk(!parse_nvcc_release("nvcc: command not found", ma, mi) && ma == 7 && mi == 7, "nvcc: text without a release leaves the numbers alone");
+        chk(!parse_nvcc_release("", ma, mi), "nvcc: empty text names no release");
+
+        Nvcc unread;
+        chk(unread.version() == "unknown version", "nvcc: an unreadable release is called that, not 0.0");
+        unread.major = 12; unread.minor = 8;
+        chk(unread.version() == "12.8", "nvcc: a release prints as major.minor");
+
+        const fs::path cuda = tmp / "cuda";
+        auto make_nvcc = [&](const fs::path& dir, const char* release) {
+            fs::create_directories(dir);
+            std::ofstream(dir / "nvcc") << "#!/bin/sh\necho \"Cuda compilation tools, release " << release << ", V" << release << ".1\"\n";
+            fs::permissions(dir / "nvcc", fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+        };
+        fs::create_directories(cuda / "empty");
+        fs::create_directories(cuda / "dir-named-nvcc" / "nvcc");                 // a directory is not a compiler
+        fs::create_directories(cuda / "plain");
+        std::ofstream(cuda / "plain" / "nvcc") << "not executable\n";             // neither is a file without the x bit
+        make_nvcc(cuda / "first", "12.8");
+        make_nvcc(cuda / "second", "11.8");
+        const std::vector<std::string> dirs = {(cuda / "empty").string(), (cuda / "dir-named-nvcc").string(),
+                                               (cuda / "plain").string(), (cuda / "first" ).string(), (cuda / "second").string()};
+        chk(find_nvcc(dirs) == (cuda / "first" / "nvcc").string(), "nvcc: the first directory with an executable nvcc wins; a directory or a non-executable file is skipped");
+        chk(find_nvcc({(cuda / "empty").string()}).empty(), "nvcc: none found is empty");
+        chk(find_nvcc({}).empty(), "nvcc: no directories, no nvcc");
+
+        // the order: $CUDA_HOME, $CUDA_PATH, PATH, then /usr/local/cuda and /opt/cuda
+        ::setenv("CUDA_HOME", "/h", 1);
+        ::setenv("CUDA_PATH", "/p", 1);
+        ::setenv("PATH", "/x1:/x2", 1);
+        const auto order = nvcc_search_dirs();
+        auto at = [&](const std::string& d) { return std::find(order.begin(), order.end(), d) - order.begin(); };
+        const auto n = static_cast<std::ptrdiff_t>(order.size());
+        chk(at("/h/bin") == 0 && at("/p/bin") == 1 && at("/x1") == 2 && at("/x2") == 3, "nvcc: search order is CUDA_HOME, CUDA_PATH, then PATH as written");
+        chk(at("/usr/local/cuda/bin") < n && at("/usr/local/cuda/bin") > at("/x2") && at("/opt/cuda/bin") > at("/usr/local/cuda/bin"),
+            "nvcc: /usr/local/cuda and /opt/cuda come after PATH");
+        ::unsetenv("CUDA_HOME");
+        ::unsetenv("CUDA_PATH");
+        ::setenv("PATH", "/x1", 1);
+        const auto bare = nvcc_search_dirs();
+        chk(!bare.empty() && bare.front() == "/x1", "nvcc: without CUDA_HOME or CUDA_PATH PATH comes first");
+
+        // probe_nvcc: $NVCC, then the search; the release comes from the compiler itself
+        ::setenv("PATH", "/usr/bin:/bin", 1);
+        ::setenv("NVCC", (cuda / "second" / "nvcc").c_str(), 1);
+        Nvcc p = probe_nvcc();
+        chk(p.path == (cuda / "second" / "nvcc").string() && p.major == 11 && p.minor == 8, "nvcc: $NVCC names the compiler, and its release is read");
+        ::setenv("NVCC", (cuda / "no-such" / "nvcc").c_str(), 1);
+        ::setenv("CUDA_HOME", (cuda / "first").c_str(), 1);
+        fs::create_directories(cuda / "first" / "bin");
+        make_nvcc(cuda / "first" / "bin", "12.8");
+        p = probe_nvcc();
+        chk(p.path == (cuda / "first" / "bin" / "nvcc").string() && p.major == 12 && p.minor == 8,
+            "nvcc: an $NVCC that is not a compiler falls back to the search, here $CUDA_HOME/bin");
+        ::unsetenv("NVCC");
+        ::unsetenv("CUDA_HOME");
+        ::setenv("PATH", "/usr/bin:/bin", 1);
     }
 
     std::printf(g_fail ? "limbo: %d failed\n" : "limbo: all passed\n", g_fail);
