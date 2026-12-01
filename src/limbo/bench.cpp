@@ -271,6 +271,17 @@ Digest digest(const ChatResult& r) {
     return d;
 }
 
+Digest probe(const std::string& base, const std::string& key, const std::string& model, int max_tokens, long timeout_ms) {
+    Json messages = core::json_arr();
+    Json m = core::json_obj();
+    core::obj_set(m, "role", core::json_str("user"));
+    core::obj_set(m, "content", core::json_str(
+        "Explain, in plain prose and without lists, how a city's water supply reaches a kitchen tap: "
+        "the source, the treatment, the pumping, the pipes and the pressure. Keep going until you are stopped."));
+    core::arr_push(messages, m);
+    return digest(chat(base, key, model, messages, max_tokens, false, nullptr, timeout_ms));
+}
+
 // ---- statistics ------------------------------------------------------------------------
 
 std::optional<Stat> stat(const std::vector<std::optional<double>>& values) {

@@ -21,6 +21,7 @@
 #include "dd/limbo/bench.hpp"
 #include "dd/limbo/stack.hpp"
 #include "dd/limbo/stack_conf.hpp"
+#include "dd/limbo/tune.hpp"
 
 namespace fs = std::filesystem;
 using namespace dd::limbo;
@@ -334,6 +335,117 @@ int main() {
     Launch nl;
     nl.argv = {"definitely-not-a-binary-xyz"};
     chk(!stack.start_one("vis", nl), "a missing binary is refused before spawning");
+
+    // ---- tune: stack.conf sized by measuring (replaces llama-specbench + stack-size.py) -----
+    {
+        using namespace dd::limbo::tune;
+        chk(ctx_ladder(131072) == std::vector<long>{131072, 65536, 32768, 16384}, "tune: the context ladder halves to 16384");
+        chk(ctx_ladder(77423) == std::vector<long>{77423, 37888, 18432, 16384}, "tune: a hand-set context is tried as is, halves round to 1024");
+        chk(ctx_ladder(8192) == std::vector<long>{8192}, "tune: a context set below the floor is not raised");
+
+        Budget b;
+        b.card_mib = 16380;
+        b.others_mib = 500;
+        b.reserve_mib = 1024;
+        Row fit_row;
+        fit_row.ok = true;
+        fit_row.vram_used_mib = 14000;
+        Row big = fit_row;
+        big.vram_used_mib = 15000;
+        Row failed;
+        chk(fits(fit_row, b) && !fits(big, b) && !fits(failed, b), "tune: fits = ran, and server + in use + reserve within the card");
+        Budget blind;
+        chk(fits(fit_row, blind), "tune: without nvidia-smi a row that ran counts as fitting");
+
+        // main: 262144 does not load, 131072 fits; with a draft, n_max 2 decodes fastest there
+        int loads = 0;
+        const Runner main_run = [&](const Keys& k) {
+            ++loads;
+            Row r;
+            r.keys = k;
+            const long ctx = std::atol(k.at("MAIN_CTX").c_str());
+            if (ctx > 131072) { r.err = "out of memory"; return r; }
+            r.ok = true;
+            r.vram_used_mib = 6000 + ctx / 32;
+            const auto n = k.find("MAIN_DRAFT_N_MAX");
+            const long nm = n == k.end() ? 2 : std::atol(n->second.c_str());
+            r.decode_tps = nm == 3 ? 46.0 : nm == 2 ? 44.0 : nm == 4 ? 41.0 : 40.0;
+            r.accept_pct = 70.0;
+            return r;
+        };
+        const auto rows = search_main(main_run, ctx_ladder(262144), {1, 2, 3, 4}, b, true, 2);
+        chk(loads == 5, "tune main: the ladder stops at the first context that fits, then the other three draft values");
+        std::string why;
+        const auto w = choose_main(rows, b, why);
+        chk(w && rows[*w].keys.count("MAIN_DRAFT_N_MAX") && rows[*w].keys.at("MAIN_CTX") == "131072"
+                && rows[*w].keys.at("MAIN_DRAFT_N_MAX") == "3",
+            "tune main: the largest context that fits, and the fastest draft at it");
+        const Runner configured_best = [&](const Keys& k) { Row r = main_run(k); if (!k.count("MAIN_DRAFT_N_MAX") && r.ok) r.decode_tps = 50.0; return r; };
+        const auto crow = search_main(configured_best, ctx_ladder(262144), {1, 2, 3, 4}, b, true, 2);
+        const auto cw = choose_main(crow, b, why);
+        chk(cw && !crow[*cw].keys.count("MAIN_DRAFT_N_MAX"), "tune main: when the configured draft is fastest, it is not rewritten");
+        const auto none_draft = search_main(main_run, ctx_ladder(262144), {1, 2, 3, 4}, b, false, 2);
+        chk(none_draft.size() == 2, "tune main: without a draft model no draft values are tried");
+
+        Row small;
+        small.ok = true;
+        small.keys = {{"MAIN_CTX", "32768"}};
+        chk(derive_main(small).at("MAIN_KV_POOL").empty(), "tune main: a context of 32768 or less gets no KV staging pool");
+        small.keys = {{"MAIN_CTX", "65536"}};
+        chk(!derive_main(small).count("MAIN_KV_POOL"), "tune main: a larger context keeps its pool");
+
+        const Runner all_fail = [](const Keys& k) { Row r; r.keys = k; r.err = "out of memory"; return r; };
+        const auto bad_rows = search_main(all_fail, {65536, 32768}, {1}, b, true, 2);
+        chk(!choose_main(bad_rows, b, why) && why.find("no candidate loaded") != std::string::npos,
+            "tune main: nothing loaded is said, with the last error");
+
+        // afe: VRAM falls 300 MiB per layer on the CPU; 22 is the fewest that fit
+        int afe_loads = 0;
+        const Runner afe_run = [&](const Keys& k) {
+            ++afe_loads;
+            Row r;
+            r.keys = k;
+            r.ok = true;
+            const long n = std::atol(k.at("AFE_N_CPU_MOE").c_str());
+            r.vram_used_mib = 21456 - n * 300;   // 22 is exactly the edge: 14856 + 500 + 1024 = 16380
+            r.decode_tps = 30.0 - static_cast<double>(n) / 4;
+            return r;
+        };
+        const auto arows = search_afe(afe_run, 64, b);
+        const auto aw = choose_afe(arows, b, why);
+        chk(aw && arows[*aw].keys.at("AFE_N_CPU_MOE") == "22", "tune afe: the fewest MoE layers on the CPU that fit");
+        chk(afe_loads <= 7, "tune afe: a binary search, not a ladder (" + std::to_string(afe_loads) + " loads)");
+        const Keys ak = derive_afe(arows[*aw], b);
+        chk(ak.at("AFE_N_CPU_MOE") == "22" && ak.at("AFE_VRAM_BLOCK_MIB") == std::to_string(16380 - (21456 - 22 * 300) - 1024),
+            "tune afe: the VRAM block is what the card holds beside it");
+        Budget tiny = b;
+        tiny.card_mib = 3000;   // even all 64 on the CPU (2256 MiB) + in use + reserve exceeds it
+        afe_loads = 0;
+        const auto trows = search_afe(afe_run, 64, tiny);
+        chk(afe_loads == 1 && !choose_afe(trows, tiny, why) && why.find("exceeds the card") != std::string::npos,
+            "tune afe: when even all of it on the CPU does not fit, one load says so");
+
+        // apply: in place, order and comments kept, missing keys appended once
+        bool changed = false;
+        const std::string conf_text = "# stack\nMAIN_CTX=262144  # shipped\nexport MAIN_KV_POOL=4096\nOTHER=1\n";
+        const std::string out = apply(conf_text, {{"MAIN_CTX", "131072"}, {"MAIN_KV_POOL", ""}, {"MAIN_DRAFT_N_MAX", "2"}}, changed);
+        chk(changed && out == "# stack\nMAIN_CTX=131072\nMAIN_KV_POOL=\nOTHER=1\n\n# sized for this card by `ariadne limbo tune`\nMAIN_DRAFT_N_MAX=2\n",
+            "tune: stack.conf rewritten in place, a missing key appended");
+        bool again = true;
+        apply(out, {{"MAIN_CTX", "131072"}}, again);
+        chk(!again, "tune: the same values change nothing");
+
+        // never two models
+        Launch running;
+        running.argv = {"sleep", "30"};
+        chk(stack.start_one("main", running), "tune: a server is up");
+        dd::limbo::tune::Options o;
+        o.target = "main";
+        chk(cmd_tune(stack, o) == 1, "tune: refuses while anything is serving");
+        stack.stop_one("main", 5.0);
+        o.target = "everything";
+        chk(cmd_tune(stack, o) == 2, "tune: an unknown target is a usage error");
+    }
 
     std::printf(g_fail ? "limbo: %d failed\n" : "limbo: all passed\n", g_fail);
     return g_fail ? 1 : 0;

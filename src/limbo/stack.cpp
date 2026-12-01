@@ -680,7 +680,7 @@ bool Stack::fetch(const std::string& repo, const std::string& file, const std::s
     return !ec;
 }
 
-int Stack::cmd_setup() const {
+int Stack::cmd_setup(bool afe_only) const {
     StackConf c = conf();
     const int physical = machine_physical_cores();
     const auto [pm, pa, pv] = propose_threads(physical);
@@ -759,8 +759,11 @@ int Stack::cmd_setup() const {
     }
     out_.ok("llama-server ready");
 
-    // limbo-engine: built where its tree is, with nvcc's temporaries inside it (never the shared /tmp)
-    if (fs::is_directory(c.limbo_dir() / ".git", ec) && which("nvcc").size()) {
+    // limbo-engine: built where its tree is, with nvcc's temporaries inside it (never the shared /tmp).
+    // --afe skips it: the AFE model runs on llama-server, whatever MAIN_PROFILE says.
+    if (afe_only) {
+        // nothing: limbo-engine serves only the `limbo` profile
+    } else if (fs::is_directory(c.limbo_dir() / ".git", ec) && which("nvcc").size()) {
         const fs::path tmp = c.limbo_dir() / "build/tmp/ariadne-setup";
         fs::create_directories(tmp, ec);
         out_.section("limbo-engine");
@@ -778,6 +781,17 @@ int Stack::cmd_setup() const {
 
     out_.section("Models");
     if (which("hf").empty() && which("curl").empty()) { out_.bad("neither hf nor curl", "— cannot download models"); return 1; }
+    if (afe_only) {
+        // mazemaker's AFE model and nothing else: the stack's own models are tens of GB a pod
+        // upgraded for AFE never runs.
+        if (!fetch(afe::get(c, "AFE_REPO"), afe::get(c, "AFE_FILE"), "AFE (mazemaker)")) {
+            out_.bad("AFE model download failed", "— retry: ariadne limbo setup --afe");
+            return 1;
+        }
+        out_.line("");
+        out_.ok("setup complete (AFE only)", "— ariadne limbo afe start; size it for this card: ariadne limbo tune afe");
+        return 0;
+    }
     if (!fetch(c.str("MAIN_REPO"), c.str("MAIN_FILE"), "main")) return 1;
     // the projector is a separate download; without it the first image 500s
     if (!c.str("MAIN_MMPROJ_FILE").empty() && !fetch(c.str("MAIN_REPO"), c.str("MAIN_MMPROJ_FILE"), "mmproj"))

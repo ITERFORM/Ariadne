@@ -4,7 +4,7 @@ BUILD ?= build
 # CORE/AGENT/KNOW/TOOLS and a bare `make` left ariadne-agent and ariadne-skills stale while printing
 # success. A whole build costs +1-2 min; a stale shipped binary costs a wrong result.
 .DEFAULT_GOAL := all
-.PHONY: all test clean install install-all doc-audit tsan runtime-probe interrupt-probe
+.PHONY: all test clean install install-all doc-audit tsan runtime-probe interrupt-probe tune-probe
 # Every product, not just the TUI: they share CORE/AGENT/KNOW/TOOLS, so a change to a shared source
 # leaves ariadne-agent and ariadne-skills stale if `all` builds one binary and reports success. The
 # cost is two more whole-target links (~1-2 min); a stale shipped binary costs a wrong result.
@@ -84,7 +84,7 @@ GWDEV := src/gateway/crypto.cpp src/gateway/identity.cpp src/gateway/devices.cpp
 HTTPLLM := src/agent/http_llm.cpp $(RETRY) $(URLSAFE)   # the wire's send policy lives in retry.cpp
 CONTEXT := src/context/tape.cpp src/context/render.cpp src/context/endpoint.cpp src/context/maze.cpp src/context/deck.cpp src/context/engine.cpp src/context/recall.cpp src/context/plan.cpp
 # `ariadne limbo`: the machine's own inference stack (setup, start/stop, bench, the AFE model).
-LIMBO := src/limbo/stack_conf.cpp src/limbo/stack.cpp src/limbo/afe.cpp src/limbo/bench.cpp src/limbo/limbo_main.cpp src/limbo/spawn.cpp
+LIMBO := src/limbo/stack_conf.cpp src/limbo/stack.cpp src/limbo/afe.cpp src/limbo/bench.cpp src/limbo/tune.cpp src/limbo/limbo_main.cpp src/limbo/spawn.cpp
 MCPSCHEMA := src/tools/mcp_schema_cache.cpp $(SHA256)   # the staleness key is a sha256 of the config
 MCP := src/tools/mcp_client.cpp src/tools/slash_args.cpp src/tools/tool_help.cpp $(URLSAFE)
 DELEG := src/tools/delegation_output_schema.cpp
@@ -225,6 +225,12 @@ asan-product: $(BUILD)/ariadne_asan
 # backend for the turn phases; without RUNTIME_BASE_URL those skip and say so.
 runtime-probe: $(BUILD)/ariadne
 	@BIN=$(BUILD)/ariadne BASE_URL=$(RUNTIME_BASE_URL) PROBE_HOME=$(RUNTIME_HOME) sh tests/runtime_probe.sh
+
+# `ariadne limbo tune` end to end against a fake llama-server (no GPU, no model): the contexts that
+# do not load, the draft pick, the AFE binary search, the backup and the dry run. Not in TEST_BINS: it
+# needs python3 and starts processes.
+tune-probe: $(BUILD)/ariadne
+	@mkdir -p $(BUILD)/tmp && BIN=$(BUILD)/ariadne DD_TEST_TMP=$(BUILD)/tmp sh tests/tune_probe_with_fake.sh
 
 # Esc in a real turn, against the shipped binary on a real pty: the mid-call interrupt and the
 # skipped sibling's result. It drives the product, so it is not in TEST_BINS — it needs a tty and

@@ -86,7 +86,9 @@ public:
     // `ariadne limbo <cmd>`. Each returns the process exit code.
     int cmd_status(const StackConf* c = nullptr) const;
     int cmd_report() const;
-    int cmd_setup() const;
+    // afe_only: the thread budget, llama.cpp and the AFE model, and none of the stack's own
+    // models (main, draft, aux, vision, a3b) — what mazemaker's Pro upgrade installs.
+    int cmd_setup(bool afe_only = false) const;
     int cmd_start(const std::string& profile) const;
     int cmd_stop() const;
     int cmd_restart(const std::string& profile) const;

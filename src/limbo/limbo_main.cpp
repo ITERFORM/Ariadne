@@ -3,11 +3,13 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <unistd.h>
 
 #include "dd/limbo/afe.hpp"
 #include "dd/limbo/bench.hpp"
 #include "dd/limbo/stack.hpp"
+#include "dd/limbo/tune.hpp"
 
 namespace dd {
 namespace limbo {
@@ -19,7 +21,8 @@ void limbo_usage(bool to_stderr) {
         "  (none)            the whole report: toolchain, sources, models, servers, AFE\n"
         "  status            the servers: ports, pids, VRAM\n"
         "  stack             the same report (the Python doctor's name for it)\n"
-        "  setup             clone and build llama.cpp, then fetch the models\n"
+        "  setup [--afe]     clone and build llama.cpp, then fetch the models\n"
+        "                    (--afe: only the AFE model mazemaker needs, not the stack's own)\n"
         "  start [profile]   start the servers: dense, a3b, strata or limbo (default MAIN_PROFILE)\n"
         "  stop              stop them, dependents first\n"
         "  restart [profile] stop, then start — the running profile unless one is named\n"
@@ -32,6 +35,10 @@ void limbo_usage(bool to_stderr) {
         "  bench [profile] [--url URL] [--runs N] [--clients N] [--long] [--think] [--quick]\n"
         "        [--no-start] [--keep] [--out DIR] [--compare DIR]\n"
         "                    measure the model: decode, prefill, TTFT, cache reuse, VRAM\n"
+        "  tune [main|afe] [--ctx N,N,...] [--reserve MIB] [--profile P] [--dry-run]\n"
+        "                    size stack.conf for this card by measuring it: main gets the largest\n"
+        "                    MAIN_CTX that fits and the fastest draft, afe the fewest MoE layers on\n"
+        "                    the CPU; one model load per candidate, nothing else may be serving\n"
         "  afe [status|fetch|start|stop|wake|idle-check]\n"
         "                    mazemaker's AFE model on :8888, never beside the stack\n"
         "\n"
@@ -65,7 +72,41 @@ int run_limbo(const std::vector<std::string>& args, const std::filesystem::path&
     if (cmd == "-h" || cmd == "--help" || cmd == "help") { limbo_usage(false); return 0; }
     if (cmd.empty() || cmd == "stack") return s.cmd_report();
     if (cmd == "status") return s.cmd_status();
-    if (cmd == "setup") return s.cmd_setup();
+    if (cmd == "setup") {
+        if (arg1.empty()) return s.cmd_setup();
+        if (arg1 == "--afe" && args.size() == 2) return s.cmd_setup(true);
+        return bad_args("unknown setup argument " + arg1);
+    }
+    if (cmd == "tune") {
+        tune::Options o;
+        for (size_t i = 1; i < args.size(); ++i) {
+            const std::string& a = args[i];
+            auto val = [&]() -> const std::string* { return i + 1 < args.size() ? &args[++i] : nullptr; };
+            if (a == "main" || a == "afe") o.target = a;
+            else if (a == "--dry-run") o.dry_run = true;
+            else if (a == "--profile" || a == "--reserve" || a == "--ctx") {
+                const std::string* v = val();
+                if (!v) return bad_args(a + " needs a value");
+                if (a == "--profile") {
+                    if (!valid_profile(*v)) return bad_args("unknown profile '" + *v + "' (dense, a3b, strata, limbo)");
+                    o.profile = *v;
+                } else if (a == "--reserve") {
+                    o.reserve_mib = std::atol(v->c_str());
+                } else {
+                    std::stringstream ss(*v);
+                    std::string part;
+                    while (std::getline(ss, part, ',')) {
+                        const long n = std::atol(part.c_str());
+                        if (n <= 0) return bad_args("--ctx wants sizes like 131072,65536");
+                        o.ctx.push_back(n);
+                    }
+                }
+            } else {
+                return bad_args("unknown tune argument " + a);
+            }
+        }
+        return tune::cmd_tune(s, o);
+    }
     if (cmd == "start" || cmd == "restart" || cmd == "command") {
         if (!arg1.empty() && !valid_profile(arg1)) return bad_args("unknown profile '" + arg1 + "' (dense, a3b, strata, limbo)");
         if (cmd == "start") return s.cmd_start(arg1);

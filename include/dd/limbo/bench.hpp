@@ -56,6 +56,9 @@ struct Digest {
     std::string decode_source;    // engine | client
 };
 Digest digest(const ChatResult& r);
+// One request of ~max_tokens out, thinking off, measured as the bench measures: what
+// `ariadne limbo tune` runs against each candidate it starts.
+Digest probe(const std::string& base, const std::string& key, const std::string& model, int max_tokens, long timeout_ms);
 
 struct Stat { double median = 0, min = 0, max = 0; int n = 0; };
 std::optional<Stat> stat(const std::vector<std::optional<double>>& values);
