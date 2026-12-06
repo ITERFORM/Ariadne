@@ -227,8 +227,6 @@ void ChatApi::chat(const net::Request& req, net::Conn& conn) {
 
     created_ = now_s();
     turn_id_ = "chatcmpl-ariadne-" + std::to_string(created_) + "-" + std::to_string(++turns_);
-    dd::core::tick(static_cast<uint64_t>(turns_));
-    struct TurnNote { unsigned long n; ~TurnNote() { turn_note(n); } } turn_ink{turns_};
     streamed_text_.clear();
     if (stream) {
         if (!conn.sse_begin()) return;
@@ -241,6 +239,11 @@ void ChatApi::chat(const net::Request& req, net::Conn& conn) {
         answer = runner_.run(question);
     } catch (const std::exception& ex) {
         failure = ex.what();
+    }
+    // the warm count moves only with an answer; a failed turn leaves no mark
+    if (failure.empty()) {
+        dd::core::tick(static_cast<uint64_t>(++answered_));
+        turn_note(turns_);
     }
 
     if (stream) {
