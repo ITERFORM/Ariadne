@@ -35,7 +35,7 @@ struct ServerInfo {
     bool strata = false;     // one conversation at a time: parks instead of slots
     int slots = 1;
     long n_ctx = 0;
-    std::string chat_template, build;
+    std::string chat_template, build, model;
 };
 
 class Endpoint {

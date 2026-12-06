@@ -1784,7 +1784,7 @@ int main(int argc, char** argv) {
     const int tool_count = static_cast<int>(reg.get_all_tool_names().size());
     {
         dd::ui::Info info;
-        info.model = model;
+        info.model = !ep.info().model.empty() ? ep.info().model : model;
         info.endpoint = base_url;
         info.effort = effort_label(effort.load());
         info.tools = tool_count;
