@@ -61,6 +61,18 @@ bool answers_like_llama(const net::Response& p, ServerInfo& out) {
         out.strata = out.build.rfind("Strata", 0) == 0;
         if (const Json* ts = core::json_get(j, "total_slots"); ts && ts->type == Json::Num && ts->num >= 1)
             out.slots = static_cast<int>(ts->num);
+        auto clean_model_name = [](std::string s) {
+            if (const size_t sl = s.find_last_of("/\\"); sl != std::string::npos) s = s.substr(sl + 1);
+            if (s.size() > 5 && s.compare(s.size() - 5, 5, ".gguf") == 0) s.resize(s.size() - 5);
+            if (const size_t of = s.rfind("-of-"); of != std::string::npos && of >= 6 && s[of - 6] == '-') s.resize(of - 6);
+            return s;
+        };
+        if (const Json* mp = core::json_get(j, "model_path"); mp && mp->type == Json::Str && !mp->str.empty())
+            out.model = clean_model_name(mp->str);
+        if (out.model.empty()) {
+            if (const Json* ma = core::json_get(j, "model_alias"); ma && ma->type == Json::Str && !ma->str.empty())
+                out.model = clean_model_name(ma->str);
+        }
     } catch (...) {
         return false;
     }
@@ -113,6 +125,18 @@ const ServerInfo& Endpoint::probe() {
         info_.local = true;
     } else {
         answers_like_llama(http_get(root_ + "/props", 3000), info_);
+    }
+    if (info_.reachable && info_.model.empty()) {
+        const net::Response mp = http_get(root_ + "/v1/models", 3000);
+        if (mp.ok()) {
+            try {
+                const Json mj = core::json_parse(mp.body);
+                if (const Json* data = core::json_get(mj, "data"); data && data->type == Json::Arr && !data->arr.empty()) {
+                    if (const Json* id = data->arr[0] ? core::json_get(*data->arr[0], "id") : nullptr; id && id->type == Json::Str && !id->str.empty())
+                        info_.model = id->str;
+                }
+            } catch (...) {}
+        }
     }
     if (const auto s = slots(); !s.empty()) info_.slots = static_cast<int>(s.size());
     main_ = std::min(main_.load(), std::max(0, info_.slots - 1));
