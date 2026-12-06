@@ -42,6 +42,7 @@
 #include "dd/core/logbook.hpp"
 #include "dd/core/message.hpp"
 #include "dd/core/slot_ring.hpp"
+#include "dd/core/warmth.hpp"
 #include "dd/gateway/cli.hpp"
 #include "dd/gateway/device_gateway.hpp"
 #include "dd/gateway/identity.hpp"
@@ -751,6 +752,7 @@ int main(int argc, char** argv) {
         else if (a == "--name") pair_opt.name = value("--name");
         else if (a == "--scopes") pair_opt.scopes = dd::gateway::split_scopes(value("--scopes"));
         else if (a == "--host") pair_opt.host = value("--host");
+        else if (a == "--vvv") dd::core::base(5);
         else if (a.size() > 1 && a[0] == '-') { std::cerr << "ariadne: unknown option " << a << "\n"; usage(stderr); return 2; }
         else config_flag = a;   // a bare path is the config, as it always was
     }
