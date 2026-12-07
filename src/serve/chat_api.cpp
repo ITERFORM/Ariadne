@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "dd/core/json.hpp"
+#include "dd/core/warmth.hpp"
 
 namespace dd {
 namespace serve {
@@ -26,6 +27,16 @@ std::string error_body(const std::string& message, const char* type) {
     Json o = core::json_obj();
     obj_set(o, "error", e);
     return json_dump(o);
+}
+
+/// A warm session tints its own scrollback: one tinted line per answered turn, stderr only,
+/// under the very same gate the warmth module uses.
+void turn_note(unsigned long turn) {
+    if (!dd::core::warm() || !dd::core::wants_ink()) return;
+    std::string s = dd::core::accent();
+    s += "answered turn #" + std::to_string(turn) + "\x1b[0m\n";
+    std::fputs(s.c_str(), stderr);
+    std::fflush(stderr);
 }
 
 // The text of a message's content: a string, or the text parts of an array.
@@ -228,6 +239,11 @@ void ChatApi::chat(const net::Request& req, net::Conn& conn) {
         answer = runner_.run(question);
     } catch (const std::exception& ex) {
         failure = ex.what();
+    }
+    // the warm count moves only with an answer; a failed turn leaves no mark
+    if (failure.empty()) {
+        dd::core::tick(static_cast<uint64_t>(++answered_));
+        turn_note(turns_);
     }
 
     if (stream) {

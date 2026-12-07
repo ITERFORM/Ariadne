@@ -35,7 +35,7 @@ TLS_LIBS ?= -lssl -lcrypto
 # Every executable rule writes into build/. Create it while parsing the Makefile,
 # so even direct goals such as `make $(BUILD)/ariadne` work from a clean checkout.
 $(shell mkdir -p $(BUILD))
-CORE := src/core/path.cpp src/core/yaml.cpp src/core/json.cpp src/core/message.cpp src/core/logbook.cpp
+CORE := src/core/path.cpp src/core/yaml.cpp src/core/json.cpp src/core/message.cpp src/core/logbook.cpp src/core/warmth.cpp
 VISION := src/tools/vision_tool.cpp src/core/sha256.cpp   # the digest the tool dedupes on links with it
 SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
 TOOLS := src/tools/registry.cpp src/tools/todo_tool.cpp
@@ -79,7 +79,7 @@ OSVPARSE := src/tools/osv_package_parse.cpp
 ANSI := src/tools/ansi_strip.cpp
 UI := src/ui.cpp src/ui_simd.cpp src/ui_grammar.cpp src/ui_markdown.cpp src/clip.cpp
 NET := src/net/http.cpp $(URLSAFE)
-SERVE := src/net/server.cpp src/serve/chat_api.cpp
+SERVE := src/net/server.cpp src/serve/chat_api.cpp src/core/warmth.cpp
 GWDEV := src/gateway/crypto.cpp src/gateway/identity.cpp src/gateway/devices.cpp src/gateway/device_gateway.cpp src/gateway/relay.cpp src/gateway/cli.cpp
 HTTPLLM := src/agent/http_llm.cpp $(RETRY) $(URLSAFE)   # the wire's send policy lives in retry.cpp
 CONTEXT := src/context/tape.cpp src/context/render.cpp src/context/endpoint.cpp src/context/maze.cpp src/context/deck.cpp src/context/engine.cpp src/context/recall.cpp src/context/plan.cpp
@@ -499,6 +499,9 @@ $(BUILD)/dd_task_intensity_tests: src/core/json.cpp tests/task_intensity_test.cp
 $(BUILD)/dd_json_tests: src/core/json.cpp include/dd/core/json.hpp tests/json_test.cpp
 	$(CXX) $(CXXFLAGS) src/core/json.cpp tests/json_test.cpp -o $(BUILD)/dd_json_tests
 
+$(BUILD)/dd_warmth_tests: src/core/warmth.cpp include/dd/core/warmth.hpp tests/warmth_test.cpp
+	$(CXX) $(CXXFLAGS) src/core/warmth.cpp tests/warmth_test.cpp -o $(BUILD)/dd_warmth_tests
+
 $(BUILD)/dd_harness_config_tests: src/core/json.cpp tests/harness_config_test.cpp
 	$(CXX) $(CXXFLAGS) src/core/json.cpp tests/harness_config_test.cpp -o $(BUILD)/dd_harness_config_tests
 
@@ -616,6 +619,7 @@ TEST_BINS := $(BUILD)/dd_tests \
 # The race-detector list is a variable, not a hardcoded target: a level added by an mk fragment
 # adds its own racing binaries here, and `make tsan` runs whatever the tree actually contains.
 TSAN_BINS := $(BUILD)/dd_slot_ring_tsan $(BUILD)/dd_mark_set_tsan $(BUILD)/dd_ui_tsan $(BUILD)/dd_learn_credit_tsan $(BUILD)/dd_context_tsan $(BUILD)/dd_serve_concurrency_tsan $(BUILD)/dd_devices_race_tsan $(BUILD)/dd_device_gateway_tsan $(BUILD)/dd_relay_policy_tsan $(BUILD)/dd_cron_runner_tsan
+TEST_BINS += $(BUILD)/dd_warmth_tests
 -include $(wildcard mk/*.mk)
 
 # Every hand-off in the tree is a claim about racing threads, and the tree has no lock left to hide

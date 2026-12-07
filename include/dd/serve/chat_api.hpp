@@ -74,6 +74,7 @@ private:
     std::string turn_id_;
     long created_ = 0;
     unsigned long turns_ = 0;   // the turn id stays unique within one second
+    unsigned long answered_ = 0;   // completed answers: only this count advances the warmth
     std::string streamed_text_;   // what reached the client, for the non-stream answer
 };
 
