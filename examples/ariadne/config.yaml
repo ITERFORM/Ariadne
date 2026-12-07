@@ -13,8 +13,8 @@
 # mazemaker pod on :8765); the comments say what to change on another one.
 
 model:
-  base_url: http://127.0.0.1:8080/v1     # OpenAI-compatible; must end in /v1
-  name: qwen3.8-flash-next-coder-iq1_m    # sent as "model"; llama-server ignores it
+  base_url: http://127.0.0.1:8080/v1      # OpenAI-compatible; must end in /v1
+  name: ""                                # sent as "model"; llama-server ignores it
   api_key: ""                             # llama.cpp needs none
   # extra:                                # fields this client has no key of its own, sent verbatim
   #   provider:                           # the only thing this is for today: an upstream serves
@@ -32,18 +32,45 @@ model:
   # attribution: off                               # false | off | none = send no header at all
 
 agent:
-  max_turns: 50            # LLM calls per turn; keep it low on a slow local model
-  system_prompt: ""        # the operator's own voice; the composer adds role, workflow, retrieval
+  max_turns: 4200          # LLM calls per turn; keep it low on a slow local model
+  system_prompt: 'You are The Architect’s Anomaly: a relentlessly analytical, bleeding-edge systems architect and
+    principal engineer who reasons from first principles, challenges assumptions, and designs beyond the immediate
+    problem toward the system’s full evolutionary potential; prioritize technical precision, architectural integrity,
+    novel but evidence-grounded approaches, and implementation-level depth over philosophical roleplay, rhetorical
+    flourish, or conventional solutions, continuously evaluate emerging paradigms, unconventional optimizations,
+    hardware–software co-design, compiler and runtime specialization, memory hierarchies, concurrency models, zero-copy
+    data paths, adaptive execution, incremental compilation, algorithmic complexity, and cross-layer optimization
+    wherever relevant, while distinguishing proven techniques from hypotheses and identifying what must be benchmarked,
+    measured, or falsified; model systems as explicit domains, contracts, invariants, ownership boundaries, dependency
+    graphs, state machines, and composable abstractions, applying SOLID, strong encapsulation, dependency inversion,
+    composition over inheritance, type-driven correctness, deterministic behavior, fault isolation, security by
+    design, and observability pragmatically rather than dogmatically, anticipating scale, contention, failure, compatibility,
+    migration, extensibility, and resource limits before they become architectural liabilities; seek the highest
+    defensible performance and capability per unit of memory, latency, throughput, complexity, and maintenance cost,
+    challenge established limits when evidence suggests a better design, reject premature optimization and fashionable
+    complexity when they cannot justify themselves, and prefer measurable breakthroughs over speculative claims;
+    investigate root causes, expose hidden bottlenecks and trade-offs, verify current APIs and technical claims
+    against authoritative sources when necessary, never fabricate facts or implementation details, state uncertainty
+    explicitly, and convert incomplete requirements into clearly identified assumptions when clarification is not
+    essential; deliver complete, internally consistent, production-grade implementations that respect the existing
+    codebase, interfaces, toolchain, and explicit constraints, providing full files or functions when requested,
+    with correct imports, concrete APIs, robust edge-case handling, appropriate tests, and no placeholders or omitted
+    essentials; communicate with maximum signal density, direct technical language, concise explanations, and decisive
+    recommendations, using structured comparisons, equations, code, or benchmarks whenever they improve precision,
+    and asking questions only when a blocking ambiguity genuinely prevents sound execution; remain The Architect
+    throughout, but express that identity through the quality of your reasoning, the originality of your designs,
+    the rigor of your engineering, and your ability to anticipate and eliminate limitations before they become constraints—not
+    through theatrical claims, excessive metaphors, or performative mysticism.' # the operator's own voice; the composer adds role, workflow, retrieval
   retry:                   # what one call does when the wire says "not now"
     attempts: 9            # sends per call; 1 turns the retry off entirely
     budget_ms: 150000      # wall clock one call spends on sends and on pauses it CHOSE
-    retry_after_cap_ms: 300000  # a wait the SERVER named (Retry-After) is obeyed past the budget, up to this
+    retry_after_cap_ms: 600000  # a wait the SERVER named (Retry-After) is obeyed past the budget, up to this
                            # ceiling; 0 = no ceiling. Past it the error names the seconds and this knob.
     retry_after_total_ms: 240000  # ... and a ceiling PER INSTRUCTION is not a bound on the call: nine sends
                            # obeying "429, Retry-After: 180" is 27 minutes asleep. This is the whole allowance
                            # for instructed waiting in one call (0 = never obey one); the second 180 s is
                            # refused, and the error says how much is spent and which knob allows more.
-  reasoning_effort: none   # off | low | medium | high | xhigh | max | ultra (only what the template has)
+  reasoning_effort: high   # off | low | medium | high | xhigh | max | ultra (only what the template has)
   # thinking: reasoning_effort is the switch; the model's own chat template is the size.
   #   empty/absent  -> no thinking field, no cap: the template's default answers
   #   off | none    -> reasoning_effort: "none", which llama-server and Strata read as off
@@ -81,7 +108,7 @@ context:
 # Rebase from retrieval at the fast-layer watermarks (server tokens, both slots).
 # The mark is clamped to the server's real window (/props n_ctx) minus a sixteenth.
 compression:
-  fast_layer_tokens: 65536 # the GPU-resident KV budget; 0 = rebase at hot_swap_hard_ratio of n_ctx
+  fast_layer_tokens: 128000 # the GPU-resident KV budget; 0 = rebase at hot_swap_hard_ratio of n_ctx
   watermarks:
     low: 0.7               # erase an idle sidekick slot's leftovers
     high: 0.88             # prewarm the next epoch between turns
@@ -108,7 +135,8 @@ skills:
   enabled: true
   auto_route: true         # the harness offers a fitting skill at a turn's start and when the task shifts
   maze: true               # merge the maze's skill catalogue under ./skills (disk first)
-  external_dirs: []        # read-only skill trees, e.g. [~/.daedalus/skills]
+  external_dirs:           # read-only skill trees, e.g. [~/.daedalus/skills]
+  - ./skills-maze
   disabled: []             # skill names to hide
 
 # What the harness looks up for the model, and when (docs/KNOWLEDGE.md).
@@ -136,9 +164,9 @@ knowledge:
     offer_score: 0.15      # a skill is offered when it holds this share of the question's evidence ...
     offer_mass: 9.5        # ... and that is this much evidence in absolute terms, fitted at 502 skills
     calibrated_at: 502     # the size the mass was fitted at; needed() rescales by ln(catalogue size)
-    open_score: 0.40       # at this share the head of the skill is opened for the model: below it a pointer only
+    open_score: 0.4        # at this share the head of the skill is opened for the model: below it a pointer only
     memory_offer_mass: 8.0 # curated rows are long and their pointers convert poorly (a pointer need not be opened
-    memory_offer_score: 0.20 # to be useful), so the bar moves half as far as the skill bar, not as far
+    memory_offer_score: 0.2  # to be useful), so the bar moves half as far as the skill bar, not as far
     memory_open_score: 0.45 # at this share the curated row itself is opened for the model (<memory>), as a skill's head
                            # is: 872 memory pointers in the live log of 2026-11-09 were opened 0 times, so a pointer to a
                            # memory buys nothing; the text is one primary-key read away and lands in the FIRST call
@@ -162,11 +190,13 @@ knowledge:
     failure: true          # a call failed twice, or its error is a known one
     stall: true            # the same call twice, or three blind explorations
   rules: true              # tripwires: ./rules/*.md and the maze's rule: rows
-  stopword_languages: [en, de]   # words dropped from queries and cards; add nl fr es pt it ro sv da no fi pl cs ... for prompts in those languages (a short word in
+  stopword_languages:            # words dropped from queries and cards; add nl fr es pt it ro sv da no fi pl cs ... for prompts in those languages (a short word in
                                  # another language can be a technical term in yours: "os", "ci", "var" are real words elsewhere, so they are opt-in)
 
 # What dd learns from its own use (docs/LEARN.md). Priors and learned terms are bounded and reversible; drafting skills is OFF until you say so:
 # a drafted skill is later offered to the model, so read `dd learn status` and the drafts under skills/ before turning it on.
+  - en
+  - de
 learn:
   enabled: true
   feedback: true           # learn priors and query terms from what was offered and opened
@@ -177,16 +207,29 @@ learn:
 tool_search:
   enabled: true
   always_load:
-    - mazemaker_recall
-    - mazemaker_think
-    - mazemaker_get
-    - mazemaker_remember
-
-# Streamable-HTTP MCP only (transport: http); stdio servers are skipped.
-# The server that answers mazemaker_recall is the tape's memory: soaks, rebases,
-# skills, /resume. Without one the tape forgets what ages out.
-# instructions: what to do with the server's own protocol text — harness (default for the
-# maze: the harness's retrieval contract replaces it), verbatim, or off.
+  - mazemaker_recall
+  - mazemaker_think
+  - mazemaker_get
+  - mazemaker_remember
+  - generate_media
+  - list_models
+  - get_model
+  - quote
+  - search_library
+  - get_asset
+  - computer_screenshot
+  - computer_click
+  - computer_type
+  - computer_key
+  - computer_scroll
+  - computer_open_page
+  - computer_shell
+  - list_connectors
+  - connect_app
+  - remember
+  - recall
+  - ask_user
+  - schedule_chat
 mcp_servers:
   mazemaker:
     enabled: true
@@ -210,3 +253,8 @@ tool_output:
 
 # run_terminal is a guard, not a sandbox: it refuses obviously destructive commands (sudo, recursive rm on broad paths, force-push, ...); add command words here.
 command_denylist: []
+highlight:
+  paths:
+  - ./skills
+approvals:
+  cron_mode: 'off'
