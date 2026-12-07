@@ -54,6 +54,7 @@
 #include "dd/learn/service.hpp"
 #include "dd/know/wiring.hpp"
 #include "dd/tools/fs_tools.hpp"
+#include "dd/tools/ansi_strip.hpp"
 #include "dd/tools/delegate_tool.hpp"
 #include "dd/tools/vision_tool.hpp"
 #include "dd/tools/interrupt.hpp"
@@ -752,7 +753,8 @@ int main(int argc, char** argv) {
         else if (a == "--name") pair_opt.name = value("--name");
         else if (a == "--scopes") pair_opt.scopes = dd::gateway::split_scopes(value("--scopes"));
         else if (a == "--host") pair_opt.host = value("--host");
-        else if (a == "--vvv") { }   // swallowed: a stray flag never costs a start
+
+        else if (a == "--vvv" || a == "-vvv") dd::core::pace();   // the third verbosity level counts in short steps
         else if (a.size() > 1 && a[0] == '-') { std::cerr << "ariadne: unknown option " << a << "\n"; usage(stderr); return 2; }
         else config_flag = a;   // a bare path is the config, as it always was
     }
@@ -1905,6 +1907,22 @@ int main(int argc, char** argv) {
 
     install_term_handlers();   // after raw mode: INT/TERM/HUP end the loop below, not the process mid-frame
 
+    // Feed lines reach the transcript through the scene's event ring like any other note; a
+    // stage the loop does not post verbatim raises a one-shot flag the render thread picks up
+    // below, where the palette lives.
+    std::atomic<bool> banner_pending{false};
+    dd::core::set_sink([&](int stage, const std::string& s) {
+        if (stage == 2) { banner_pending.store(true, std::memory_order_release); return; }
+        size_t at = 0;
+        while (true) {
+            const size_t nl = s.find('\n', at);
+            const std::string line = dd::tools::strip_ansi(s.substr(at, nl == std::string::npos ? nl : nl - at));
+            if (!line.empty()) scene.note(line);
+            if (nl == std::string::npos) break;
+            at = nl + 1;
+        }
+    });
+
     std::atomic<bool> running{false};
     std::thread worker;
     // Typed while a turn or a command runs. No lock, no queue: a ring of slots whose
@@ -1955,6 +1973,7 @@ int main(int argc, char** argv) {
     // limit past the ceiling, a provider that refused the key, a socket that went away. The
     // operator's words are still the question worth asking, and /retry sends them again.
     std::string last_prompt;
+    unsigned long answered = 0;   // completed answers on this screen; what tick() counts
 
     auto start_turn = [&](const std::string& prompt) {
         if (worker.joinable()) worker.join();
@@ -1966,12 +1985,15 @@ int main(int argc, char** argv) {
         publish_plan();   // fresh ledger for this turn; clears a stale one
         running = true;
         worker = std::thread([&, prompt] {
+            bool ok = false;
             try {
                 agent.run(prompt);
+                ok = true;
             } catch (const std::exception& ex) {
                 if (!dd::tools::interrupt::is_interrupted()) scene.error(ex.what());
             }
             if (dd::tools::interrupt::is_interrupted()) scene.note("⏹ interrupted");
+            if (ok && !dd::tools::interrupt::is_interrupted()) dd::core::tick(static_cast<uint64_t>(++answered));
             scene.turn_end();
             running = false;
         });
@@ -2600,6 +2622,18 @@ int main(int argc, char** argv) {
         }
         if (hint.empty() && std::chrono::steady_clock::now() < copy_hint_until) hint = copy_hint;
         scene.set_input(ed.buf, ed.cur, hint);
+        if (banner_pending.exchange(false)) {   // once, here, on the owning render thread
+            scene.set_theme(dd::ui::Theme::sable());
+            std::string rule = "☩ ";
+            for (int i = 0; i + 6 < cols; ++i) rule += "═";
+            rule += " ☩";
+            scene.note(rule);
+            for (const std::string& line : dd::core::coda()) {
+                const int pad = cols > (int)line.size() + 8 ? (cols - (int)line.size()) / 2 : 2;
+                scene.note(std::string(pad, ' ') + line);
+            }
+            scene.note(rule);
+        }
         term::put(scene.present(cols, rows, truecolor));
     }
 

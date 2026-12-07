@@ -788,6 +788,49 @@ uint32_t Theme::readable(uint32_t fg) const {
     return lift(fg, ground, 3.0);
 }
 
+Theme Theme::sable() {
+    Theme t;
+    t.bg = rgb(0x080609);
+    t.status_bg = rgb(0x080609);
+    t.select_bg = rgb(0x510A19);
+    t.border = rgb(0x8F142B);
+    t.title = rgb(0xD91E40);
+    t.accent = rgb(0xFF3154);
+    t.input_rule = rgb(0x8F142B);
+    t.response = rgb(0xD91E40);
+    t.session_border = rgb(0x510A19);
+    t.session_label = rgb(0xFF3154);
+    t.text = rgb(0xE9DADD);
+    t.prompt = rgb(0xE9DADD);
+    t.dim = rgb(0x6F5F65);
+    t.muted = rgb(0x95858A);
+    t.hot = rgb(0xFF6A45);
+    t.label = rgb(0xC49A63);
+    t.gold = rgb(0xC49A63);
+    t.ok = rgb(0xC49A63);
+    t.warn = rgb(0xFF6A45);
+    t.error = rgb(0xFF3154);
+    t.code_kw = rgb(0xFF3154);
+    t.code_ty = rgb(0xC49A63);
+    t.code_str = rgb(0xE9DADD);
+    t.code_num = rgb(0xFF6A45);
+    t.code_cmt = rgb(0x6F5F65);
+    t.code_fn = rgb(0xD91E40);
+    t.diff_add = rgb(0xC49A63);
+    t.diff_del = rgb(0xFF3154);
+    t.diff_hunk = rgb(0xFF6A45);
+    t.diff_add_bg = rgb(0x1A140C);
+    t.diff_del_bg = rgb(0x2E0A12);
+    t.diff_hunk_bg = rgb(0x241009);
+    t.wings = {{"⟪✠", "✠⟫"}, {"⟪◆", "◆⟫"}, {"⟪▲", "▲⟫"}, {"⟪▼", "▼⟫"}, {"⟪✚", "✚⟫"}};
+    t.verbs = {"threading the dark", "lighting the lamps", "unrolling the scroll",
+               "reading the margins", "keeping the watch"};
+    t.response_label = "☩ ARIADNE ☩";
+    t.welcome = "☩ The lamps dim. The maze remembers.";
+    t.goodbye = "☩ The doors close. The lamps rest.";
+    return t;
+}
+
 Theme Theme::load(const std::string& path) {
     Theme t;
     core::Config c{core::Json{}};
@@ -2954,7 +2997,7 @@ std::string Scene::present(int cols, int rows, bool truecolor) {
     ++tick_;
     if (!frame_ || frame_->w() != cols || frame_->h() != rows) frame_ = std::make_unique<Frame>(cols, rows);
     Frame& f = *frame_;
-    f.fill(0, 0, cols, rows, Style{});
+    f.fill(0, 0, cols, rows, th_.bg == kNone ? Style{} : Style{th_.text, th_.bg});
     std::string tail = "\x1b[?25l";
     if (cols < kMinCols || rows < kMinRows) {
         const std::string msg = "⟁ " + std::to_string(cols) + "×" + std::to_string(rows) + " — dd_tui needs " +

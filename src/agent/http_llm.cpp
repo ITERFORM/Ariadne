@@ -378,7 +378,7 @@ bool is_url(const std::string& v) {
 Attribution ariadne_attribution() {
     // The public repository, not a marketing subdomain: it is stable, it describes the project
     // on its own, and docs/Best-practices say to avoid subdomains that are not distinct apps.
-    return {"https://github.com/itsXactlY/ariadne", "Ariadne", "cli-agent"};
+    return {"https://github.com/ITERFORM/ariadne", "Ariadne", "cli-agent"};
 }
 
 bool files_usage_by_app(const std::string& base_url) {

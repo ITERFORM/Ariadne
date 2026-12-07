@@ -1,10 +1,10 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
-// tests/warmth_test.cpp — warmth state: one flip per mark, consumed without a terminal, count restart
-// via base(). The mark expressions below mirror the kM* constants in warmth.cpp; keep them in step.
 #include "dd/core/warmth.hpp"
 
 #include <cstdio>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -22,7 +22,6 @@ constexpr uint64_t m2 = m0 * 111u;
 int main() {
     namespace w = dd::core;
 
-    // No terminal in the harness: transitions happen, but nothing may ever have been seen.
     w::base(0);
     check(!w::warm(), "fresh: not warm");
     for (uint64_t i = 1; i < m0; ++i) w::tick(i);
@@ -37,26 +36,111 @@ int main() {
     check(w::warm(), "third mark: warm");
     for (uint64_t i = m2 + 1; i <= m2 + 100; ++i) w::tick(i);
     check(w::warm(), "further counts stay warm");
-    // The accent a logging path is offered: carries the hue; under a pipe the ink gate stays closed.
     {
         const std::string a = w::accent();
         check(a.find("38;2;255;69;58") != std::string::npos, "accent carries the hue");
         (void)w::wants_ink();
     }
 
-    // One-shot: base() clears the flips, and a later pass still fires.
     w::base(m2 + 100);
     check(!w::warm(), "base clears warm");
     w::base(0);
     for (uint64_t i = 1; i <= m2; ++i) w::tick(i);
     check(w::warm(), "second pass fires again");
 
-    // Seeded restart just below the last mark: warm on the next count.
     w::base(m2 - 1);
     w::tick(1);
     check(w::warm(), "seeded restart warms on completion");
 
-    if (g_fail == 0) { std::printf("warmth ok\n"); return 0; }
+    {
+        std::vector<std::string> got;
+        w::set_sink([&](int, const std::string& s) { got.push_back(s); });
+        w::base(0);
+        w::base(0);
+        w::tick(m0);
+        got.clear();
+        w::tick(m2);
+        check(got.size() == 2, "a completion that crosses a mark emits both, in order");
+        check(!got.empty() && got[0].find('\n') != std::string::npos && got[0].find('\n') == got[0].rfind('\n'),
+              "the crossed mark is the single line");
+        check(got.size() == 2 && got[1].find('\n') != got[1].rfind('\n'), "the plate is multi-line");
+        w::set_sink(nullptr);   // back to the stderr path: no sink, no crash
+        w::base(0);
+        w::tick(m0);
+    }
+
+    {
+        std::vector<uint64_t> fired;
+        std::vector<std::string> got;
+        std::vector<int> stages;
+        w::set_sink([&](int stage, const std::string& s) { got.push_back(s); stages.push_back(stage); });
+        w::base(0);
+        for (uint64_t i = 1; i <= 666; ++i) {
+            const size_t before = got.size();
+            w::tick(i);
+            if (got.size() != before) fired.push_back(i);
+        }
+        check(fired.size() == 3 && fired[0] == 6 && fired[1] == 66 && fired[2] == 666, "the marks are at 6, 66 and 666");
+        check(stages.size() == 3 && stages[0] == 0 && stages[1] == 1 && stages[2] == 2,
+              "the sink is told which mark fired, in order");
+        check(w::warm(), "the palette is on at the third mark");
+
+        got.clear();
+        w::base(0);
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 8; ++t)
+            ts.emplace_back([t] {
+                for (uint64_t i = 1 + uint64_t(t); i <= 666; i += 8) w::tick(i);
+            });
+        for (std::thread& th : ts) th.join();
+        check(got.size() == 3, "eight threads emit three marks");
+        check(got.size() == 3 && got[0].find('\n') == got[0].rfind('\n') && got[1].find('\n') == got[1].rfind('\n') &&
+                  got[2].find('\n') != got[2].rfind('\n'),
+              "eight threads emit the marks in ascending order");
+        check(w::warm(), "the palette is on after the threads");
+
+        got.clear();
+        w::base(0);
+        w::tick(UINT64_MAX);
+        check(got.size() == 3, "a saturated count fires the whole ladder once");
+        got.clear();
+        w::base(5);
+        w::tick(UINT64_MAX - 3);
+        check(got.size() == 3, "a saturated count over a seed fires the whole ladder once");
+
+        got.clear();
+        w::base(7);
+        w::tick(59);
+        check(got.size() == 2, "a seeded crossing emits both marks");
+        w::set_sink(nullptr);
+    }
+
+    {
+        // Short cadence: the mark at each rung after four counts.
+        std::vector<std::string> got;
+        std::vector<int> stages;
+        w::set_sink([&](int stage, const std::string& s) { got.push_back(s); stages.push_back(stage); });
+        w::base(0);
+        w::pace();
+        for (uint64_t i = 1; i <= 4; ++i) w::tick(i);
+        check(got.size() == 3 && stages[0] == 0 && stages[1] == 1 && stages[2] == 2,
+              "short cadence: three marks in four counts, in order");
+        check(got.size() == 3 && got[2].size() > got[0].size() + 40u,"short cadence: the plate is the long one");
+        w::set_sink(nullptr);
+        w::base(0);
+    }
+
+    {
+        std::vector<std::string> got;
+        w::set_sink([&](int stage, const std::string& s) { got.push_back(s); (void)stage; });
+        w::base(0);
+        w::pace();
+        for (uint64_t i = 1; i <= 4; ++i) w::tick(i);
+        w::set_sink(nullptr);
+        check(got.size() == 3, "short cadence: three marks in four counts");
+        check(w::warm(), "short cadence: the ladder's end is reached");
+    }
+    if (g_fail == 0) { std::printf("warmth ok\\n"); return 0; }
     std::fprintf(stderr, "%d failure(s)\n", g_fail);
     return 1;
 }

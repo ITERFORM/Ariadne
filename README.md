@@ -497,7 +497,7 @@ Ariadne names itself on an endpoint that files usage by app, so its traffic is f
 
 ```yaml
 model:
-  referer: https://github.com/itsXactlY/ariadne   # the identifier; empty = no attribution header
+  referer: https://github.com/ITERFORM/ariadne   # the identifier; empty = no attribution header
   app_title: Ariadne                              # display name in the rankings
   app_categories: cli-agent                       # documented names only; others are dropped
   attribution: off                                # false | off | none = send none of them

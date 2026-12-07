@@ -341,6 +341,22 @@ int main() {
         chk(s.row_text(5).find("needs") != std::string::npos, "too small");
     }
 
+    // ---- the runtime palette swap: one call moves the whole screen ----
+    {
+        Scene s{Theme{}};
+        s.note("a card rendered under the old palette");
+        const std::string first = s.present(120, 30, true);   // warm the frame; the card is cached
+        chk(first.find("38;2;242;233;255") != std::string::npos, "the card renders in the palette of the day");
+        chk(s.present(120, 30, true).empty(), "nothing moves before the swap");
+        s.set_theme(Theme::sable());
+        const std::string after = s.present(120, 30, true);
+        chk(!after.empty(), "set_theme forces the entire frame repaint");
+        chk(after.find("48;2;8;6;9") != std::string::npos, "the obsidian ground covers the screen");
+        chk(after.find("38;2;242;233;255") == std::string::npos, "no cell survives in the old palette");
+        chk(after.find("38;2;233;218;221") != std::string::npos, "the repainted cards wear the new bone");
+        chk(s.present(120, 30, true).empty(), "the frame settles back to a minimal diff");
+    }
+
     // ---- the tape panel names a mid-turn fold, and stays silent without one ----
     {
         Scene s{Theme{}};

@@ -733,7 +733,7 @@ int main() {
     {
         // The policy first, on strings: where the headers go and where they do not.
         const auto ar = dd::agent::ariadne_attribution();
-        chk(ar.referer == "https://github.com/itsXactlY/ariadne" && ar.title == "Ariadne" && ar.categories == "cli-agent",
+        chk(ar.referer == "https://github.com/ITERFORM/ariadne" && ar.title == "Ariadne" && ar.categories == "cli-agent",
             "Ariadne's own identity is the public repository, named and filed as a cli-agent");
         chk(dd::agent::files_usage_by_app("https://openrouter.ai/api/v1") &&
                 dd::agent::files_usage_by_app("https://OPENROUTER.ai/api/v1/chat/completions"),
@@ -754,7 +754,7 @@ int main() {
             "a value that is not a URL names no app: the identity falls back rather than going out broken");
         const dd::core::Json off_bool = dd::core::json_bool(false);
         const dd::core::Json off_word = dd::core::json_str("off");
-        const dd::core::Json on_url = dd::core::json_str("https://github.com/itsXactlY/ariadne");
+        const dd::core::Json on_url = dd::core::json_str("https://github.com/ITERFORM/ariadne");
         chk(dd::agent::attribution_off(&off_bool) && dd::agent::attribution_off(&off_word),
             "model.attribution: false / off is the operator turning the headers off");
         chk(!dd::agent::attribution_off(nullptr) && !dd::agent::attribution_off(&on_url),
@@ -769,7 +769,7 @@ int main() {
         llm.chat({user("hi")}, json_arr());
         const std::string req = ep.request(0);
         ep.halt();
-        chk(req.find("HTTP-Referer: https://github.com/itsXactlY/ariadne") != std::string::npos,
+        chk(req.find("HTTP-Referer: https://github.com/ITERFORM/ariadne") != std::string::npos,
             "the referer URL - the app's identifier - reaches the wire");
         chk(req.find("X-OpenRouter-Title: Ariadne") != std::string::npos, "so does the display name");
         chk(req.find("X-OpenRouter-Categories: cli-agent") != std::string::npos, "and the marketplace category");
@@ -787,7 +787,7 @@ int main() {
         const std::string req = ep.request(0);
         ep.halt();
         chk(warmed, "the prewarm landed");
-        chk(req.find("HTTP-Referer: https://github.com/itsXactlY/ariadne") != std::string::npos,
+        chk(req.find("HTTP-Referer: https://github.com/ITERFORM/ariadne") != std::string::npos,
             "a prewarm carries the app identity like a main call");
         chk(req.find("X-OpenRouter-Categories: cli-agent") != std::string::npos, "... categories included");
     }

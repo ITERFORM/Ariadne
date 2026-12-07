@@ -133,6 +133,9 @@ struct Theme {
              input_rule = rgb(0xB026FF), response = rgb(0xD000FF),
              session_label = rgb(0xFF66E8), session_border = rgb(0x7200A8),
              status_bg = rgb(0x10051C), select_bg = rgb(0x291044), muted = rgb(0x8A7AA8);
+    // The surface's own ground. kNone — the default — leaves the terminal's background to the
+    // terminal; a palette that claims a ground paints every cell on it.
+    uint32_t bg = kNone;
     // The code palette. A patch or a fenced block has to read as structure at a glance, and
     // one grey run cannot say which line was added, which was removed, and which is a hunk.
     // Defaults only: a skin overlays them exactly as it overlays every other colour.
@@ -165,6 +168,10 @@ struct Theme {
     // Built-in neural palette overlaid by the skin file; a missing or
     // unreadable file leaves the defaults.
     static Theme load(const std::string& skin_yaml);
+    // A second built-in palette with the same field set end to end: a dark ground, deep
+    // structure hues, bright leads, warm accents, muted recessives, and a surface ground
+    // (bg). Selectable at runtime through set_theme().
+    static Theme sable();
     // The contrast pass, separate from parsing: a palette is measured whether it came from a skin
     // file or from the struct's own defaults, because the defaults are colours too and a shipped
     // hue this screen cannot show is the same defect as a skin that asks for one. Idempotent —
@@ -483,6 +490,11 @@ public:
     uint64_t dropped_events() const;
     uint64_t dropped_live_bytes() const;
     const Theme& theme() const { return th_; }
+    // The palette may be replaced at runtime. On replacement, as with loading a skin, every
+    // cached card is dropped and the frame is invalidated, so the whole surface — not merely
+    // later cards — re-renders in the new palette. Reconciled here as well. The owning render
+    // thread is the only setter after boot.
+    void set_theme(Theme t) { t.reconcile(); th_ = std::move(t); invalidate_all(); }
 
     static constexpr int kSidebarW = 34, kCardMaxW = 112, kMinCols = 60, kMinRows = 14, kReasonRows = 6, kStripKeep = 8;
 
@@ -509,7 +521,9 @@ private:
     enum class Phase { Idle, Recalling, Thinking, Reasoning, Writing, Tools };
 
     // ---- feed side: any thread ----
-    const Theme th_;
+    // The palette. Constant after boot unless set_theme() replaces it on the owning render
+    // thread; every paint reads it live, so a cache miss re-renders in the new colours.
+    Theme th_;
     // The languages this screen's fences may name. Empty until boot loads them, which is why the
     // status row says so out loud rather than painting an untagged fence as some language.
     GrammarSet grammars_;

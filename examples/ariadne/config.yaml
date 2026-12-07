@@ -26,7 +26,7 @@ model:
   # app keys an app on the Referer URL and shows "Unknown" for every call that carries none.
   # Ariadne names itself on such an endpoint -- the public repository is that URL -- and sends
   # nothing to a local llama-server. Set referer to your own app's URL to be filed under it.
-  # referer: https://github.com/itsXactlY/ariadne   # the app's URL: the identifier upstream
+  # referer: https://github.com/ITERFORM/ariadne   # the app's URL: the identifier upstream
   # app_title: Ariadne                             # display name in the rankings
   # app_categories: cli-agent                      # OpenRouter's own list; other names drop
   # attribution: off                               # false | off | none = send no header at all
