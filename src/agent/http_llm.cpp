@@ -461,6 +461,9 @@ Json HttpLLM::body(const std::vector<core::Message>& messages, const Json& tools
     if (effort)
         if (const std::string e = effort(); !e.empty()) core::obj_set(b, "reasoning_effort", core::json_str(e));
     if (shape) shape(b);
+    // A band asks the server for a home of its own. The hook's id_slot pins the main conversation's slot, and limbo never
+    // overrules a pin: a child that kept it queued behind the parent's slot, so a wave of eight decoded one at a time.
+    if (band > 0) std::erase_if(b.obj, [](const auto& kv) { return kv.first == "id_slot"; });
     return b;
 }
 

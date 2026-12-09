@@ -737,6 +737,25 @@ int main() {
             "a child's band rides the request");
     }
 
+    // ── A band replaces the endpoint hook's slot pin ──
+    // The hook pins the main conversation to its slot (id_slot). limbo never overrules a pin, so a child that kept it
+    // would queue behind the parent's slot and a wave of eight would decode one at a time.
+    {
+        HttpLLM llm;
+        llm.model = "m";
+        llm.shape = [](dd::core::Json& b) {
+            dd::core::obj_set(b, "id_slot", dd::core::json_num(1));
+            dd::core::obj_set(b, "n_cache_reuse", dd::core::json_num(256));
+        };
+        std::string wire = dd::core::json_dump(llm.body({user("hi")}, json_arr()));
+        chk(wire.find("\"id_slot\":1") != std::string::npos, "without a band the hook's pin stays: the main conversation keeps its slot");
+        llm.band = 7;
+        wire = dd::core::json_dump(llm.body({user("hi")}, json_arr()));
+        chk(wire.find("\"id_slot\"") == std::string::npos && wire.find("\"band\":7") != std::string::npos,
+            "a child's band goes out without the slot pin, so the server may give it a slot of its own");
+        chk(wire.find("\"n_cache_reuse\":256") != std::string::npos, "the hook's other fields still ride a banded request");
+    }
+
     // ── App attribution: the identity a provider files the call under ──
     // A provider that files usage by app (OpenRouter) shows "Unknown" for a call with no
     // Referer and creates no app page for it, so the headers are the whole difference between
