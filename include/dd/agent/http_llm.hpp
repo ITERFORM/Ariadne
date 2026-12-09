@@ -81,6 +81,7 @@ public:
     // must still stop every child of every job. Either one ends the wire call.
     const std::atomic<bool>* cancel = nullptr;
     const std::atomic<bool>* cancel2 = nullptr;
+    int band = 0;   // > 0: a sticky home on a server that keeps bands (limbo): one conversation, one slot; others ignore it
     std::function<std::string()> effort;          // reasoning_effort to send, "" = the server's default
     std::function<void(core::Json& body)> shape;  // endpoint fields (dd/context Endpoint)
     std::function<void()> on_begin;

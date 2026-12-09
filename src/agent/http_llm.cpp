@@ -423,6 +423,7 @@ Json HttpLLM::body(const std::vector<core::Message>& messages, const Json& tools
     if (extra.type == Json::Obj)
         for (const auto& [k, v] : extra.obj) core::obj_set(b, k, *v);
     core::obj_set(b, "model", core::json_str(model));
+    if (band > 0) core::obj_set(b, "band", core::json_num(static_cast<double>(band)));
 
     // Exactly one system message, at index 0 — the shape a chat template may insist on (Qwen3.5
     // raises "System message must be at the beginning." otherwise, and llama-server turns that

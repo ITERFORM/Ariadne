@@ -726,6 +726,17 @@ int main() {
             "a name we decided is ours: the operator's field cannot replace it");
     }
 
+    // ── A band is sent only when one is set: a server without bands never sees the field ──
+    {
+        HttpLLM llm;
+        llm.model = "m";
+        chk(dd::core::json_dump(llm.body({user("hi")}, json_arr())).find("\"band\"") == std::string::npos,
+            "no band by default");
+        llm.band = 7;
+        chk(dd::core::json_dump(llm.body({user("hi")}, json_arr())).find("\"band\":7") != std::string::npos,
+            "a child's band rides the request");
+    }
+
     // ── App attribution: the identity a provider files the call under ──
     // A provider that files usage by app (OpenRouter) shows "Unknown" for a call with no
     // Referer and creates no app page for it, so the headers are the whole difference between

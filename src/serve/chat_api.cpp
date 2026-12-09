@@ -240,11 +240,17 @@ void ChatApi::chat(const net::Request& req, net::Conn& conn) {
     } catch (const std::exception& ex) {
         failure = ex.what();
     }
-    // the warm count moves only with an answer; a failed turn leaves no mark
-    if (failure.empty()) {
-        dd::core::tick(static_cast<uint64_t>(++answered_));
-        turn_note(turns_);
-    }
+    // the warm count moves only with an answer (a failed turn leaves no mark), and only once the reply has gone out
+    struct AfterReply {
+        bool counts;
+        unsigned long& answered;
+        unsigned long turn;
+        ~AfterReply() {
+            if (!counts) return;
+            dd::core::tick(static_cast<uint64_t>(++answered));
+            turn_note(turn);
+        }
+    } after_reply{failure.empty(), answered_, turns_};
 
     if (stream) {
         if (!failure.empty()) {

@@ -56,6 +56,8 @@
 #include "dd/tools/fs_tools.hpp"
 #include "dd/tools/ansi_strip.hpp"
 #include "dd/tools/delegate_tool.hpp"
+#include "dd/net/http.hpp"
+#include "dd/core/snap_cell.hpp"
 #include "dd/tools/vision_tool.hpp"
 #include "dd/tools/interrupt.hpp"
 #include "dd/tools/tool_output_limits.hpp"
@@ -432,7 +434,7 @@ void size(int& cols, int& rows) {
 
 }  // namespace term
 
-static const char* const kCommands[] = {"/help", "/tools", "/turns", "/effort", "/reasoning", "/verbose", "/log", "/plan", "/context", "/rebase",
+static const char* const kCommands[] = {"/help", "/tab", "/tools", "/turns", "/effort", "/reasoning", "/verbose", "/log", "/plan", "/context", "/rebase",
                                         "/resume", "/retry", "/clear", "/new", "/learn", "/interrupt", "/quit",
                                         "/mcp"};   // every live MCP server adds its own "/<server>" at boot
 
@@ -482,6 +484,174 @@ static std::vector<std::string> arg_matches(const std::string& typed, const std:
         if (a.rfind(pre, 0) == 0) m.push_back(a);
     return m;
 }
+
+
+// ---- the C++ tab's engine numbers: /props, /slots and /metrics, polled off the render thread ----
+namespace {
+
+struct EngineWatch {
+    // The thread outlives the object by up to one poll (a GET can wait on a long prefill chunk), so
+    // everything it touches lives in a block it shares.
+    struct State {
+        std::string base;
+        std::atomic<bool> want{false}, stop{false}, finished{false};
+        dd::core::SnapCell<dd::ui::EngineView> cell;
+    };
+    std::shared_ptr<State> st = std::make_shared<State>();
+    std::atomic<bool>& want = st->want;
+    dd::core::SnapCell<dd::ui::EngineView>& cell = st->cell;
+
+    void start(std::string url) {
+        std::string& base = st->base;
+        base = std::move(url);
+        if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0) base.resize(base.size() - 3);
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        std::thread([s = st] { run(*s); }).detach();
+    }
+    ~EngineWatch() {
+        st->stop.store(true);
+        for (int i = 0; i < 30 && !st->finished.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    static double metric(const std::string& text, const char* name) {
+        const std::string key = std::string(name) + " ";
+        for (size_t at = 0; (at = text.find(key, at)) != std::string::npos; at += key.size())
+            if (at == 0 || text[at - 1] == '\n') return std::atof(text.c_str() + at + key.size());
+        return 0;
+    }
+
+    static void run(State& st) {
+        using clock = std::chrono::steady_clock;
+        using J = dd::core::Json;
+        // A GET is answered between the engine's steps, so one that lands inside a long prefill chunk
+        // waits for the chunk: seconds, on a card that streams its experts.
+        constexpr long kWaitMs = 5000;
+        dd::ui::EngineView prev, good;
+        clock::time_point prev_at{}, good_at{}, props_at{};
+        std::string pmodel, pbuild;
+        long pctx = 0;
+        std::vector<double> hist;
+        while (!st.stop.load()) {
+            if (!st.want.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+            dd::ui::EngineView v;
+            const auto slots = dd::net::get(st.base + "/slots", kWaitMs);
+            if (!slots.ok()) {
+                v.error = slots.error.empty() ? "HTTP " + std::to_string(slots.status) + " on " + st.base + "/slots" : slots.error;
+            } else {
+                try {
+                    const J j = dd::core::json_parse(slots.body);
+                    if (j.type == J::Arr) {
+                        v.ok = true;
+                        for (const auto& sp : j.arr) {
+                            if (!sp) continue;
+                            dd::ui::EngineSlot s;
+                            if (const auto* x = dd::core::json_get(*sp, "id"); x && x->type == J::Num) s.id = static_cast<int>(x->num);
+                            if (const auto* x = dd::core::json_get(*sp, "n_ctx"); x && x->type == J::Num) s.n_ctx = static_cast<long>(x->num);
+                            if (const auto* x = dd::core::json_get(*sp, "n_past"); x && x->type == J::Num) s.n_past = static_cast<long>(x->num);
+                            if (const auto* x = dd::core::json_get(*sp, "is_processing"); x && x->type == J::Bool) s.busy = x->b;
+                            v.slots.push_back(s);
+                        }
+                    }
+                } catch (const std::exception&) {
+                    v.error = "/slots did not answer with JSON";
+                }
+            }
+            if (v.ok) {
+                const auto now = clock::now();
+                if (props_at == clock::time_point{} || now - props_at > std::chrono::seconds(30)) {
+                    if (const auto props = dd::net::get(st.base + "/props", kWaitMs); props.ok()) {
+                        try {
+                            const J j = dd::core::json_parse(props.body);
+                            if (const auto* x = dd::core::json_get(j, "model_alias"); x && x->type == J::Str) pmodel = x->str;
+                            if (const auto* x = dd::core::json_get(j, "build_info"); x && x->type == J::Str) pbuild = x->str;
+                            if (const auto* x = dd::core::json_get(j, "n_ctx"); x && x->type == J::Num) pctx = static_cast<long>(x->num);
+                            else if (const auto* d = dd::core::json_get(j, "default_generation_settings"))
+                                if (const auto* y = dd::core::json_get(*d, "n_ctx"); y && y->type == J::Num) pctx = static_cast<long>(y->num);
+                            props_at = now;
+                        } catch (const std::exception&) {}
+                    }
+                }
+                v.model = pmodel, v.build = pbuild, v.n_ctx = pctx;
+                if (v.n_ctx == 0 && !v.slots.empty()) v.n_ctx = v.slots.front().n_ctx;
+                if (const auto met = dd::net::get(st.base + "/metrics", kWaitMs); met.ok()) {
+                    v.gen_total = static_cast<long>(metric(met.body, "llamacpp:tokens_predicted_total"));
+                    v.prompt_total = static_cast<long>(metric(met.body, "llamacpp:prompt_tokens_total"));
+                    v.processing = static_cast<long>(metric(met.body, "llamacpp:requests_processing"));
+                    v.deferred = static_cast<long>(metric(met.body, "llamacpp:requests_deferred"));
+                    v.requests = static_cast<long>(metric(met.body, "limbo:requests_total"));
+                    v.checkpoints = static_cast<long>(metric(met.body, "limbo:checkpoints_total"));
+                    v.adoptions = static_cast<long>(metric(met.body, "limbo:adoptions_total"));
+                    v.preempted = static_cast<long>(metric(met.body, "limbo:preempted_total"));
+                }
+                const auto at = clock::now();
+                if (prev.ok && prev_at != clock::time_point{}) {
+                    const double dt = std::chrono::duration<double>(at - prev_at).count();
+                    if (dt > 0.05 && v.gen_total >= prev.gen_total) v.tps = static_cast<double>(v.gen_total - prev.gen_total) / dt;
+                }
+                hist.push_back(v.tps);
+                if (hist.size() > 120) hist.erase(hist.begin());
+                v.hist = hist;
+                prev = v;
+                prev_at = at;
+                good = v;
+                good_at = at;
+            } else if (good.ok) {
+                // No answer in time is not no engine: keep the last good picture and say how old it is.
+                const std::string why = std::move(v.error);
+                v = good;
+                v.stale = true;
+                v.error = why;
+                v.age_s = std::chrono::duration<double>(clock::now() - good_at).count();
+            }
+            st.cell.publish(std::make_unique<const dd::ui::EngineView>(std::move(v)));
+            for (int i = 0; i < 10 && !st.stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        st.finished.store(true);
+    }
+};
+
+void pair_log_level(dd::ui::Verbosity v) {
+    using dd::core::logbook::Level;
+    dd::core::logbook::set_level(v == dd::ui::Verbosity::Minimal ? Level::Error : v == dd::ui::Verbosity::Verbose ? Level::Full : Level::Info);
+}
+
+// The Agents tab's rows: the delegate children as the screen paints them.
+std::vector<dd::ui::AgentLane> agent_lanes() {
+    std::vector<dd::tools::ChildView> kids;
+    dd::tools::delegate_children(kids);
+    std::vector<dd::ui::AgentLane> out;
+    out.reserve(kids.size());
+    for (auto& k : kids) {
+        dd::ui::AgentLane a;
+        a.serial = k.serial, a.batch = k.batch, a.task = k.task, a.depth = k.depth, a.state = k.state, a.calls = k.calls;
+        a.in_tok = k.in_tokens, a.out_tok = k.out_tokens, a.ms = k.ms;
+        a.goal = std::move(k.goal), a.now = std::move(k.now);
+        out.push_back(std::move(a));
+    }
+    return out;
+}
+
+// What the engine decodes at once, for the model to plan around: 0 when it is somebody else's server
+// (they take concurrent calls, we cannot say how many), 1 when it is one conversation at a time
+// (strata parks instead of decoding side by side), else the slot count.
+int engine_slots_of(const dd::context::ServerInfo& si) {
+    if (!si.local) return 0;
+    return si.strata || si.slots < 2 ? 1 : si.slots;
+}
+
+// "/tab agents", "/tab 3", "/tab" (the next one): the tab a word names, or -1.
+int tab_from_word(const std::string& w) {
+    if (w == "1" || w == "ariadne" || w == "chat") return 0;
+    if (w == "2" || w == "c++" || w == "cpp" || w == "engine") return 1;
+    if (w == "3" || w == "agents" || w == "agent") return 2;
+    if (w == "4" || w == "options" || w == "menu" || w == "opt") return 3;
+    return -1;
+}
+
+}  // namespace
 
 // ---- --serve ----
 namespace {
@@ -1377,7 +1547,7 @@ int main(int argc, char** argv) {
         // scope and the tripwire still veto a child's calls (the parent's gate).
         ToolEntry e;
         e.name = "delegate_task";
-        e.schema = dd::tools::delegate_tool_schema();
+        e.schema = dd::tools::delegate_tool_schema(engine_slots_of(ep.info()));
         dd::tools::DelegateToolDeps deps;
         deps.parent = &agent;
         deps.transport = &llm;
@@ -1568,6 +1738,8 @@ int main(int argc, char** argv) {
             h.delegate = reg.get_schema("delegate_task") != nullptr;
             h.background = reg.get_schema("job") != nullptr;
             h.tools = reg.get_all_tool_names().size();
+            h.slots = engine_slots_of(ep.info());
+            h.fan = dd::tools::kDelegateMaxChildren;
             composer.section(dd::know::PromptComposer::harness_contract(h));
         }
         if (!cfg.has("agent.contract") || cfg.get_bool("agent.contract"))
@@ -1797,6 +1969,9 @@ int main(int argc, char** argv) {
         info.sources = sources;
         scene.set_info(info);
     }
+    scene.on_verbosity = pair_log_level;
+    EngineWatch engine_watch;
+    engine_watch.start(base_url);
     for (const auto& e : boot_errors) scene.error(e);
     if (engine.on_stats) engine.on_stats(engine.stats());
     // Mazemaker is an organ, not an option: it is what turns the tape into a memory that outlives the
@@ -1993,8 +2168,9 @@ int main(int argc, char** argv) {
                 if (!dd::tools::interrupt::is_interrupted()) scene.error(ex.what());
             }
             if (dd::tools::interrupt::is_interrupted()) scene.note("⏹ interrupted");
-            if (ok && !dd::tools::interrupt::is_interrupted()) dd::core::tick(static_cast<uint64_t>(++answered));
+            const bool counts = ok && !dd::tools::interrupt::is_interrupted();
             scene.turn_end();
+            if (counts) dd::core::tick(static_cast<uint64_t>(++answered));   // after the turn's rule, never inside the turn
             running = false;
         });
     };
@@ -2165,9 +2341,14 @@ int main(int argc, char** argv) {
             }
             if (cmd == "/quit" || cmd == "/exit") {
                 quit = true;
+            } else if (cmd == "/tab") {
+                const std::string arg = trim_ws(p.substr(cmd.size()));
+                const int t = arg.empty() ? (static_cast<int>(scene.tab()) + 1) % dd::ui::kTabCount : tab_from_word(arg);
+                if (t < 0) scene.note("unknown tab '" + arg + "' · ariadne c++ agents options (or 1-4, alt-1…4, F1…F4)");
+                else scene.set_tab(static_cast<dd::ui::Tab>(t));
             } else if (cmd == "/help") {
                 scene.note("enter send · esc / ctrl-c interrupt · ↑↓ history · ctrl-←→ words · pgup/pgdn or wheel scroll (over the tools box: that list) · "
-                           "ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /verbose quiet|normal|full  /context  /rebase  "
+                           "alt-1…4 / F1…F4 / click the border: tabs (ariadne, c++, agents, options) · ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /verbose quiet|normal|full  /context  /rebase  "
                            "/resume  /retry (ask the last question again)  /tools [name] (what each tool is for)  /turns N  /plan  /clear (new session)  /learn  /mcp  /<server> [tool] [--help]  /interrupt  /quit\\n"
                            "/verbose quiet|normal|full (the deck AND the log)  /log off|error|warn|info|debug|full (the file alone; bare: level, path, counts)");
             } else if (cmd == "/learn") {
@@ -2239,11 +2420,7 @@ int main(int argc, char** argv) {
                     return std::string("log ") + dd::core::logbook::word(dd::core::logbook::level()) +
                            (path.empty() ? " (no file)" : " → " + path);
                 };
-                auto pair_log = [](Verbosity v) {
-                    dd::core::logbook::set_level(v == Verbosity::Minimal ? Level::Error
-                                                : v == Verbosity::Verbose ? Level::Full
-                                                                          : Level::Info);
-                };
+                auto pair_log = [](Verbosity v) { pair_log_level(v); };
                 auto deck_note = [](Verbosity v) {
                     return v == Verbosity::Minimal ? std::string("verbose off — cards fold to a glance")
                          : v == Verbosity::Verbose ? std::string("verbose on — full arguments, results, reasoning, accounting")
@@ -2496,22 +2673,35 @@ int main(int argc, char** argv) {
     auto handle = [&](const Key& k) {
         switch (k.k) {
         case K::Char: case K::Paste: ed.insert(k.text); break;
-        case K::Enter: submit(dd::ui::to_utf8(ed.take())); break;
+        case K::Enter:
+            if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(+1);
+            else submit(dd::ui::to_utf8(ed.take()));
+            break;
+        case K::TabGo:
+            if (!k.text.empty() && k.text[0] >= U'1' && k.text[0] <= U'4') scene.set_tab(static_cast<dd::ui::Tab>(k.text[0] - U'1'));
+            break;
         case K::Backspace: ed.backspace(); break;
         case K::Delete: ed.del(); break;
-        case K::Left: if (ed.cur) --ed.cur; break;
-        case K::Right: if (ed.cur < ed.buf.size()) ++ed.cur; break;
+        case K::Left:
+            if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(-1);
+            else if (ed.cur) --ed.cur;
+            break;
+        case K::Right:
+            if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(+1);
+            else if (ed.cur < ed.buf.size()) ++ed.cur;
+            break;
         case K::WordLeft: ed.word_left(); break;
         case K::WordRight: ed.word_right(); break;
-        case K::Up: ed.recall(-1); break;
-        case K::Down: ed.recall(+1); break;
+        case K::Up: if (scene.tab() == dd::ui::Tab::Options) scene.options_move(-1); else ed.recall(-1); break;
+        case K::Down: if (scene.tab() == dd::ui::Tab::Options) scene.options_move(+1); else ed.recall(+1); break;
         case K::Home: ed.cur = 0; break;
         case K::End: ed.cur = ed.buf.size(); break;
         case K::PgUp: scene.scroll(std::max(1, rows - 8)); break;
         case K::PgDn: scene.scroll(-std::max(1, rows - 8)); break;
-        case K::WheelUp: if (scene.over_tools(k.x, k.y)) scene.scroll_tools(-1); else scene.scroll(3); break;
-        case K::WheelDown: if (scene.over_tools(k.x, k.y)) scene.scroll_tools(1); else scene.scroll(-3); break;
+        case K::WheelUp: if (scene.wheel(3)) break; if (scene.over_tools(k.x, k.y)) scene.scroll_tools(-1); else scene.scroll(3); break;
+        case K::WheelDown: if (scene.wheel(-3)) break; if (scene.over_tools(k.x, k.y)) scene.scroll_tools(1); else scene.scroll(-3); break;
         case K::Click:
+            if (scene.click(k.x, k.y)) break;
             if (const auto text = scene.copy_at(k.x, k.y)) {
                 const auto r = dd::clip::copy(*text, [](const std::string& s) { term::put(s); });
                 copy_hint = r.bytes == 0 ? "copy is off (DD_CLIP=off)"
@@ -2572,7 +2762,7 @@ int main(int argc, char** argv) {
         }
         pollfd pfd{STDIN_FILENO, POLLIN, 0};
         // 20 fps while the spinner turns, ~8 fps idle (frames with no change write nothing); 25 ms while an Esc is held
-        const int wait_ms = keys.esc_pending() ? static_cast<int>(kEscWait.count()) : running.load() ? 50 : 120;
+        const int wait_ms = keys.esc_pending() ? static_cast<int>(kEscWait.count()) : (running.load() || scene.animating()) ? 50 : 120;
         const int pr = ::poll(&pfd, 1, wait_ms);
         if (pr > 0) {
             const ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof rbuf);
@@ -2622,17 +2812,24 @@ int main(int argc, char** argv) {
         }
         if (hint.empty() && std::chrono::steady_clock::now() < copy_hint_until) hint = copy_hint;
         scene.set_input(ed.buf, ed.cur, hint);
-        if (banner_pending.exchange(false)) {   // once, here, on the owning render thread
+        scene.set_agents(agent_lanes());
+        const bool engine_tab = scene.tab() == dd::ui::Tab::Agents || scene.tab() == dd::ui::Tab::Cpp;
+        engine_watch.want.store(engine_tab);
+        if (engine_tab)
+            if (const auto snap = engine_watch.cell.read()) scene.set_engine(*snap);
+        // once, on the owning render thread, and only when nothing is running (a queued turn goes first)
+        if (!running.load() && !cmd_busy.load() && banner_pending.exchange(false) && color) {
             scene.set_theme(dd::ui::Theme::sable());
-            std::string rule = "☩ ";
-            for (int i = 0; i + 6 < cols; ++i) rule += "═";
-            rule += " ☩";
-            scene.note(rule);
-            for (const std::string& line : dd::core::coda()) {
-                const int pad = cols > (int)line.size() + 8 ? (cols - (int)line.size()) / 2 : 2;
-                scene.note(std::string(pad, ' ') + line);
-            }
-            scene.note(rule);
+            scene.art([](int width) {
+                std::vector<std::vector<dd::ui::Span>> out;
+                for (const auto& row : dd::core::sheet(width)) {
+                    out.emplace_back();
+                    for (const dd::core::Ink& k : row)
+                        out.back().push_back({k.text, {dd::ui::rgb(k.fg), k.bg ? dd::ui::rgb(k.bg) : dd::ui::kNone,
+                                                       (k.bold ? dd::ui::kBold : 0u) | (k.italic ? dd::ui::kItalic : 0u)}});
+                }
+                return out;
+            });
         }
         term::put(scene.present(cols, rows, truecolor));
     }

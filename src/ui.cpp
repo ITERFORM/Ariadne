@@ -145,6 +145,13 @@ std::string fmt_ms(double ms) {
     return b;
 }
 
+bool repdigit_six(int n) {
+    if (n <= 0) return false;
+    for (; n > 0; n /= 10)
+        if (n % 10 != 6) return false;
+    return true;
+}
+
 std::string fmt_tok(long n) {
     if (n < 1000) return std::to_string(n);
     char b[32];
@@ -1071,6 +1078,7 @@ void Scene::doc(const std::string& title, const std::string& markdown) {
     post(std::move(e));
 }
 void Scene::note(const std::string& text) { Event e; e.ev = Ev::Note; e.a = text; post(std::move(e)); }
+void Scene::art(Painter paint) { Event e; e.ev = Ev::Art; e.art = std::make_shared<const Painter>(std::move(paint)); post(std::move(e)); }
 void Scene::recalled(const RecallView& v) {
     Event e;
     e.ev = Ev::Memory;
@@ -1720,7 +1728,13 @@ void Scene::apply(Event& e) {
         info_.effort = e.a;
         break;
     case Ev::Tape:
-        if (e.tape) tape_ = *e.tape;
+        if (e.tape) {
+            if (e.tape->epoch != tape_.epoch && repdigit_six(e.tape->epoch)) {
+                note_epoch_ = e.tape->epoch;
+                note_at_ = clock::now();
+            }
+            tape_ = *e.tape;
+        }
         break;
     case Ev::Plan:
         if (e.plan) plan_ = *e.plan;
@@ -1737,6 +1751,12 @@ void Scene::apply(Event& e) {
     case Ev::Note:
         push(Kind::Note, e.a);
         break;
+    case Ev::Art: {
+        Entry& t = push(Kind::Art, "");
+        t.art = e.art;
+        t.resolved = true;
+        break;
+    }
     case Ev::Memory: {
         Entry& t = push(Kind::Memory, "");
         t.recall = e.recall;
@@ -2313,6 +2333,15 @@ Canvas Scene::render(const Entry& e, int w, std::vector<CopySpot>* spots) const 
         for (size_t k = 0; k < lines.size(); ++k) c.text(2, static_cast<int>(k), lines[k], Style{th_.muted});
         return c;
     }
+    case Kind::Art: {
+        const auto rows = e.art ? (*e.art)(w) : std::vector<std::vector<Span>>{};
+        Canvas c(w, static_cast<int>(rows.size()));
+        for (size_t y = 0; y < rows.size(); ++y) {
+            int x = 0;
+            for (const Span& s : rows[y]) x += c.text(x, static_cast<int>(y), s.text, s.st);
+        }
+        return c;
+    }
     case Kind::Wire: {
         // A measurement, not part of the conversation: dim, with the wire's own mark, so a row
         // that names an HTTP status can never be read as something the model said.
@@ -2493,18 +2522,395 @@ std::optional<std::string> Scene::copy_at(int col, int row) {
     return std::nullopt;
 }
 
+// ---- tabs: the main panel's top border is the tab bar ----
+
+void Scene::paint_tabbar(Frame& f, int x, int y, int w) {
+    const Style b{th_.border};
+    tab_hits_.clear();
+    int running = 0;
+    for (const AgentLane& a : agents_)
+        if (a.state == 'r') ++running;
+    struct Label { Tab t; std::string text; };
+    const Label labels[] = {{Tab::Chat, "⟁ ARIADNE"},
+                            {Tab::Cpp, "C++"},
+                            {Tab::Agents, running ? "AGENTS ●" + std::to_string(running) : std::string("AGENTS")},
+                            {Tab::Options, "OPTIONS"}};
+    int cx = x + 2;
+    for (const Label& l : labels) {
+        const int lw = text_width(l.text), tw = lw + 4;
+        if (cx + tw > x + w - 2) break;
+        const bool on = l.t == tab_;
+        f.put(cx, y, U'┤', b);
+        f.put(cx + 1, y, U' ', b);
+        if (on) f.gradient(cx + 2, y, l.text, th_.border, th_.title, th_.gold, kBold);
+        else f.text(cx + 2, y, l.text, Style{l.t == Tab::Agents && running ? th_.ok : th_.muted});
+        f.put(cx + 2 + lw, y, U' ', b);
+        f.put(cx + 3 + lw, y, U'├', b);
+        tab_hits_.push_back({cx, cx + tw, l.t});
+        cx += tw;
+        if (cx < x + w - 2) f.put(cx++, y, U'─', b);
+    }
+    tab_end_ = cx;
+}
+
+void Scene::paint_epoch_note(Frame& f, int x, int y, int w) {
+    if (note_epoch_ <= 0) return;
+    constexpr double kHoldMs = 9000, kFadeMs = 1600, kTypeMs = 55;
+    const double age = std::chrono::duration<double, std::milli>(clock::now() - note_at_).count();
+    if (age >= kHoldMs) {
+        note_epoch_ = 0;
+        return;
+    }
+    const std::u32string full = from_utf8("... by three they come");
+    const int total = static_cast<int>(full.size());
+    const int shown = std::clamp(static_cast<int>(age / kTypeMs), 0, total);
+    const double fade = age > kHoldMs - kFadeMs ? (age - (kHoldMs - kFadeMs)) / kFadeMs : 0.0;
+    const bool dip = static_cast<int>(age / 110.0) % 13 == 7;
+    const uint32_t col = mix(dip ? th_.dim : th_.error, th_.border, fade);
+    const int slot = total + 4, x0 = x + w - 2 - slot;
+    if (x0 <= tab_end_ + 1) return;
+    const Style b{th_.border}, t{col, kNone, kBold};
+    f.put(x0, y, U'┤', b);
+    f.put(x0 + 1, y, U' ', t);
+    for (int i = 0; i < total; ++i) f.put(x0 + 2 + i, y, i < shown ? full[static_cast<size_t>(i)] : U' ', t);
+    f.put(x0 + 2 + total, y, U' ', t);
+    f.put(x0 + 3 + total, y, U'├', b);
+}
+
+bool Scene::animating() const {
+    if (note_epoch_ > 0) return true;
+    if (tab_ == Tab::Agents || tab_ == Tab::Cpp)
+        for (const AgentLane& a : agents_)
+            if (a.state == 'r') return true;
+    return false;
+}
+
+bool Scene::click(int col, int row) {
+    if (row == 0)
+        for (const TabHit& h : tab_hits_)
+            if (col >= h.x0 && col < h.x1) {
+                set_tab(h.t);
+                return true;
+            }
+    if (tab_ == Tab::Agents) {
+        for (const LaneHit& h : lane_hits_)
+            if (col >= h.x && col < h.x + h.w && row >= h.y && row < h.y + h.h) {
+                focus_serial_ = focus_serial_ == h.serial ? 0 : h.serial;
+                return true;
+            }
+        if (focus_serial_) {
+            focus_serial_ = 0;
+            return true;
+        }
+    }
+    if (tab_ == Tab::Options && opt_y0_ >= 0 && row >= opt_y0_ && (row - opt_y0_) % 3 < 2 && (row - opt_y0_) / 3 < opt_n_) {
+        opt_sel_ = (row - opt_y0_) / 3;
+        options_change(+1);
+        return true;
+    }
+    return false;
+}
+
+bool Scene::wheel(int rows) {
+    if (tab_ == Tab::Chat) return false;
+    if (tab_ == Tab::Agents && !focus_serial_) agents_scroll_ = std::max(0, agents_scroll_ - (rows > 0 ? 1 : -1));
+    return true;
+}
+
+namespace {
+constexpr int kOptCount = 4;
+}
+
+void Scene::options_move(int d) { opt_sel_ = ((opt_sel_ + d) % kOptCount + kOptCount) % kOptCount; }
+
+void Scene::options_change(int d) {
+    auto step = [d](int v, int n) { return ((v + d) % n + n) % n; };
+    switch (opt_sel_) {
+    case 0: {
+        const int i = step(verb_ == Verbosity::Minimal ? 0 : verb_ == Verbosity::Normal ? 1 : 2, 3);
+        const Verbosity v = i == 0 ? Verbosity::Minimal : i == 1 ? Verbosity::Normal : Verbosity::Verbose;
+        set_verbosity(v);
+        if (on_verbosity) on_verbosity(v);
+        break;
+    }
+    case 1: {
+        const int i = step(view_ == ReasonView::Tail ? 0 : view_ == ReasonView::Full ? 1 : 2, 3);
+        view_ = i == 0 ? ReasonView::Tail : i == 1 ? ReasonView::Full : ReasonView::Hide;
+        break;
+    }
+    case 2:
+        sidebar_off_ = !sidebar_off_;
+        invalidate_all();
+        break;
+    case 3: agents_view_ = step(agents_view_, 2); break;
+    default: break;
+    }
+}
+
+void Scene::paint_options(Frame& f, int x, int y, int w, int h) const {
+    const Style mut{th_.muted}, val{th_.text}, lab{th_.label};
+    f.text(x, y, clip("↑↓ choose · ←→ or enter changes · click a row · alt-1…4 or F1…F4 switch tabs", w), mut);
+    struct Opt { const char* name; std::vector<std::string> choices; int cur; const char* help; };
+    const std::vector<Opt> opts = {
+        {"verbosity", {"off", "normal", "on"}, verb_ == Verbosity::Minimal ? 0 : verb_ == Verbosity::Normal ? 1 : 2,
+         "cards fold to a glance · the default glance · full arguments, results and accounting (the log level follows)"},
+        {"reasoning", {"tail", "full", "hide"}, view_ == ReasonView::Tail ? 0 : view_ == ReasonView::Full ? 1 : 2,
+         "a live tail of the thinking · every line · one line"},
+        {"sidebar", {"auto", "hidden"}, sidebar_off_ ? 1 : 0, "the session panel on the right, when the terminal is wide enough"},
+        {"agents", {"tiles", "list"}, agents_view_, "the Agents tab: a wall of tiles, or one row per agent"},
+    };
+    opt_y0_ = y + 2;
+    opt_n_ = static_cast<int>(opts.size());
+    for (size_t i = 0; i < opts.size(); ++i) {
+        const int ry = y + 2 + static_cast<int>(i) * 3;
+        if (ry + 1 >= y + h) break;
+        const bool sel = static_cast<int>(i) == opt_sel_;
+        f.text(x, ry, sel ? "▸" : " ", Style{th_.hot, kNone, kBold});
+        f.text(x + 2, ry, opts[i].name, sel ? Style{th_.text, kNone, kBold} : lab);
+        int cx = x + 16;
+        for (size_t c = 0; c < opts[i].choices.size(); ++c) {
+            const bool on = static_cast<int>(c) == opts[i].cur;
+            const std::string chip = " " + opts[i].choices[c] + " ";
+            cx += f.text(cx, ry, chip, on ? Style{th_.status_bg, th_.accent, kBold} : mut) + 1;
+        }
+        f.text(x + 16, ry + 1, clip(opts[i].help, w - 16), Style{th_.dim});
+    }
+    const int ay = y + 2 + static_cast<int>(opts.size()) * 3 + 1;
+    if (ay + 5 < y + h) {
+        f.text(x, ay, "about", Style{th_.session_label, kNone, kBold});
+        auto kv = [&](int row, const char* k, const std::string& v) {
+            f.text(x + 2, row, k, lab);
+            f.text(x + 12, row, clip(v, w - 12), val);
+        };
+        kv(ay + 1, "model", info_.model);
+        kv(ay + 2, "endpoint", info_.endpoint);
+        kv(ay + 3, "tools", std::to_string(info_.tools) + " · max " + std::to_string(info_.max_turns) + " turns");
+        kv(ay + 4, "context", info_.n_ctx > 0 ? fmt_tok(info_.n_ctx) + " tokens" : std::string("unknown"));
+    }
+}
+
+void Scene::paint_cpp(Frame& f, int x, int y, int w, int h) const {
+    const Style b{th_.session_border}, lab{th_.label}, val{th_.text}, mut{th_.muted};
+    const Style head{th_.session_label, kNone, kBold};
+    const bool wide = w >= 84;
+    const int ew = wide ? w * 3 / 5 : w;
+    const int eh = wide ? h : std::max(8, h * 3 / 5);
+    f.box(x, y, ew, eh, b, true);
+    f.title(x + 2, y, "engine", head, b);
+    if (engine_.ok && engine_.stale)
+        f.title_right(x + ew - 2, y, "busy · last answer " + fmt_ms(engine_.age_s * 1000.0) + " ago", Style{th_.warn}, b);
+    const int ix = x + 2, iw = ew - 4;
+    auto kv = [&](int bx, int row, int bw, const std::string& k, const std::string& v, Style vs) {
+        f.text(bx, row, k, lab);
+        f.text(bx + 13, row, clip(v, std::max(1, bw - 13)), vs);
+    };
+    if (!engine_.ok) {
+        f.text(ix, y + 1, clip("no answer from the engine's /slots", iw), Style{th_.warn});
+        if (!engine_.error.empty()) f.text(ix, y + 2, clip(engine_.error, iw), mut);
+        f.text(ix, y + 4, clip("a llama-server shaped engine (Limbo, llama.cpp) answers /slots and /metrics; a cloud endpoint does not", iw), mut);
+    } else {
+        int r = y + 1;
+        kv(ix, r++, iw, "model", engine_.model, val);
+        kv(ix, r++, iw, "build", engine_.build, val);
+        kv(ix, r++, iw, "context", fmt_tok(engine_.n_ctx) + " per slot", val);
+        kv(ix, r, iw, "gen", engine_.tps > 0 ? std::to_string(static_cast<long>(engine_.tps + 0.5)) + " t/s" : std::string("idle"),
+           engine_.tps > 0 ? Style{th_.hot, kNone, kBold} : mut);
+        if (!engine_.hist.empty()) {
+            static const char32_t bars[] = {U'▁', U'▂', U'▃', U'▄', U'▅', U'▆', U'▇', U'█'};
+            const int n = std::min<int>(static_cast<int>(engine_.hist.size()), std::max(1, iw - 24));
+            const double mx = *std::max_element(engine_.hist.begin(), engine_.hist.end());
+            for (int i = 0; i < n; ++i) {
+                const double v = engine_.hist[engine_.hist.size() - static_cast<size_t>(n) + static_cast<size_t>(i)];
+                const int lvl = mx > 0 ? std::clamp(static_cast<int>(v / mx * 7.0 + 0.5), 0, 7) : 0;
+                f.put(ix + iw - n + i, r, bars[lvl], Style{tri(th_.dim, th_.title, th_.gold, lvl / 7.0)});
+            }
+        }
+        ++r;
+        const std::pair<const char*, long> cnt[] = {{"generated", engine_.gen_total}, {"prefilled", engine_.prompt_total},
+                                                    {"requests", engine_.requests}, {"checkpoints", engine_.checkpoints},
+                                                    {"adoptions", engine_.adoptions}, {"preempted", engine_.preempted}};
+        const int half = iw / 2;
+        for (size_t i = 0; i < 6; ++i) {
+            const int cx = ix + (i % 2 ? half : 0), cr = r + static_cast<int>(i / 2);
+            f.text(cx, cr, cnt[i].first, lab);
+            f.text(cx + 13, cr, clip(fmt_tok(cnt[i].second), std::max(1, half - 14)), val);
+        }
+        r += 3;
+        f.text(ix, r, clip("busy " + std::to_string(engine_.processing) + " · waiting " + std::to_string(engine_.deferred), iw), mut);
+        r += 2;
+        const int busy = static_cast<int>(std::count_if(engine_.slots.begin(), engine_.slots.end(), [](const EngineSlot& s) { return s.busy; }));
+        f.text(ix, r++, clip("slots " + std::to_string(busy) + "/" + std::to_string(engine_.slots.size()) + " decoding", iw), head);
+        const int cw = 17, cols = std::max(1, iw / cw);
+        for (size_t i = 0; i < engine_.slots.size(); ++i) {
+            const EngineSlot& s = engine_.slots[i];
+            const int cx = ix + static_cast<int>(i % static_cast<size_t>(cols)) * cw, cr = r + static_cast<int>(i / static_cast<size_t>(cols));
+            if (cr >= y + eh - 1) break;
+            const double frac = s.n_ctx > 0 ? std::clamp(static_cast<double>(s.n_past) / static_cast<double>(s.n_ctx), 0.0, 1.0) : 0.0;
+            const int fill = std::min(6, static_cast<int>(frac * 6) + (s.n_past > 0 ? 1 : 0));
+            std::string bar;
+            for (int k = 0; k < 6; ++k) bar += k < fill ? "▮" : "▯";
+            char num[8];
+            std::snprintf(num, sizeof num, "%02d", s.id);
+            f.text(cx, cr, num, Style{s.busy ? th_.hot : th_.dim, kNone, kBold});
+            f.text(cx + 3, cr, bar, Style{s.busy ? th_.gold : th_.muted});
+            f.text(cx + 10, cr, clip(s.busy ? "busy" : fmt_tok(s.n_past), 6), Style{s.busy ? th_.hot : th_.muted});
+        }
+    }
+    const int hx = wide ? x + ew : x, hy = wide ? y : y + eh, hw = wide ? w - ew : w, hh = wide ? h : h - eh;
+    if (hh < 6) return;
+    f.box(hx, hy, hw, hh, b, true);
+    f.title(hx + 2, hy, "harness", head, b);
+    const int jx = hx + 2, jw = hw - 4;
+    int r = hy + 1;
+    int running = 0;
+    for (const AgentLane& a : agents_)
+        if (a.state == 'r') ++running;
+    kv(jx, r++, jw, "epoch", tape_.on ? std::to_string(tape_.epoch) : std::string("tape off"), val);
+    kv(jx, r++, jw, "tape", fmt_tok(tape_.tokens) + " of " + fmt_tok(tape_.window) + " window", val);
+    kv(jx, r++, jw, "rebase at", tape_.rebase_at > 0 ? fmt_tok(tape_.rebase_at) : std::string("—"), val);
+    kv(jx, r++, jw, "rebases", std::to_string(tape_.rebases) + (tape_.rebases_skipped ? " (" + std::to_string(tape_.rebases_skipped) + " skipped)" : std::string()), val);
+    kv(jx, r++, jw, "reused",
+       tape_.prompt > 0 ? std::to_string(static_cast<int>(100.0 * static_cast<double>(tape_.reused) / static_cast<double>(tape_.prompt) + 0.5)) + "% of " + fmt_tok(tape_.prompt)
+                        : std::string("—"), val);
+    kv(jx, r++, jw, "calls", std::to_string(calls_total_) + " · " + std::to_string(turns_) + " turns", val);
+    kv(jx, r++, jw, "agents", std::to_string(running) + " running · " + std::to_string(agents_.size()) + " in the wave", running ? Style{th_.ok, kNone, kBold} : val);
+    kv(jx, r++, jw, "threads", std::to_string(par_threads()) + " (openmp)", val);
+    kv(jx, r++, jw, "rings", std::to_string(dropped_events()) + " events · " + fmt_bytes(static_cast<long>(dropped_live_bytes())) + " refused",
+       (dropped_events() || dropped_live_bytes()) ? Style{th_.warn} : val);
+}
+
+void Scene::paint_agents(Frame& f, int x, int y, int w, int h) {
+    static const char32_t spin[] = {U'⠋', U'⠙', U'⠹', U'⠸', U'⠼', U'⠴', U'⠦', U'⠧', U'⠇', U'⠏'};
+    lane_hits_.clear();
+    const Style mut{th_.muted};
+    int run = 0, ok = 0, bad = 0;
+    long in = 0, out = 0;
+    double wall = 0;
+    for (const AgentLane& a : agents_) {
+        (a.state == 'r' ? run : a.state == 'd' ? ok : bad) += 1;
+        in += a.in_tok, out += a.out_tok;
+        wall = std::max(wall, a.ms);
+    }
+    std::string head = std::to_string(agents_.size()) + (agents_.size() == 1 ? " agent" : " agents") + " · " + std::to_string(run) + " running · " +
+                       std::to_string(ok) + " done" + (bad ? " · " + std::to_string(bad) + " failed" : std::string()) + " · ↓" + fmt_tok(in) + " ↑" +
+                       fmt_tok(out) + " · " + fmt_ms(wall);
+    if (engine_.ok) {
+        const int busy = static_cast<int>(std::count_if(engine_.slots.begin(), engine_.slots.end(), [](const EngineSlot& s) { return s.busy; }));
+        head += " · engine " + std::to_string(busy) + "/" + std::to_string(engine_.slots.size()) + " slots" + (engine_.stale ? " (busy, last answer " + fmt_ms(engine_.age_s * 1000.0) + " ago)" : std::string());
+    }
+    f.text(x, y, clip(head, w), run ? Style{th_.hot, kNone, kBold} : mut);
+    const int by = y + 1, bh = h - 1;
+    if (bh < 3) return;
+    if (agents_.empty()) {
+        f.text(x + 1, by + 1, clip("no agents running", w - 2), Style{th_.text, kNone, kBold});
+        f.text(x + 1, by + 3, clip("delegate_task starts them: tasks=[…] runs the whole batch at once, one slot each.", w - 2), mut);
+        f.text(x + 1, by + 4, clip("Every child shows here while it works, and stays until the next batch starts.", w - 2), mut);
+        return;
+    }
+    using Glyph = std::pair<char32_t, uint32_t>;
+    auto glyph = [&](const AgentLane& a) -> Glyph {
+        if (a.state == 'r') return {spin[(static_cast<size_t>(tick_) / 2 + static_cast<size_t>(a.serial)) % 10], th_.accent};
+        return a.state == 'd' ? Glyph{U'✓', th_.ok} : a.state == 'f' ? Glyph{U'✗', th_.error} : Glyph{U'⊘', th_.muted};
+    };
+    auto tile = [&](int tx, int ty, int tw, int th, const AgentLane& a, bool zoom) {
+        const Glyph gl = glyph(a);
+        const double pulse = 0.5 + 0.5 * std::sin(tick_ * 0.35 + static_cast<double>(a.serial));
+        const Style b{a.state == 'r' ? mix(th_.dim, th_.accent, 0.35 + 0.65 * pulse) : mix(th_.dim, gl.second, 0.55)};
+        f.box(tx, ty, tw, th, b, true);
+        const std::string tm = fmt_ms(a.ms);
+        const std::string name = "#" + std::to_string(a.task + 1) + " " + a.goal;
+        f.put(tx + 2, ty, U'┤', b);
+        f.put(tx + 3, ty, U' ', b);
+        f.put(tx + 4, ty, gl.first, Style{gl.second, kNone, kBold});
+        f.put(tx + 5, ty, U' ', b);
+        const int n = f.text(tx + 6, ty, clip(name, std::max(1, tw - 10)), Style{th_.text, kNone, kBold});
+        f.put(tx + 6 + n, ty, U' ', b);
+        f.put(tx + 7 + n, ty, U'├', b);
+        if (tw >= text_width(tm) + 8) f.title_right(tx + tw - 2, ty + th - 1, tm, Style{a.state == 'r' ? th_.hot : th_.muted}, b);
+        lane_hits_.push_back({tx, ty, tw, th, a.serial});
+        const int iw = tw - 4, ih = th - 2;
+        if (iw < 4 || ih < 1) return;
+        const std::string st = (a.depth > 1 ? "depth " + std::to_string(a.depth) + " · " : std::string()) + std::to_string(a.calls) +
+                               (a.calls == 1 ? " call" : " calls") + " · ↓" + fmt_tok(a.in_tok) + " ↑" + fmt_tok(a.out_tok);
+        f.text(tx + 2, ty + 1, clip(st, iw), mut);
+        int row = 1;
+        if (zoom || ih >= 6) {
+            for (const std::string& l : wrap(a.goal, iw, zoom ? std::max(1, ih / 3) : 2))
+                if (row < ih) f.text(tx + 2, ty + 1 + row++, l, Style{th_.label});
+            if (row < ih) ++row;
+        }
+        const Style ns{a.state == 'r' ? th_.text : th_.muted};
+        for (const std::string& l : wrap(a.now, iw, std::max(1, ih - row)))
+            if (row < ih) f.text(tx + 2, ty + 1 + row++, l, ns);
+    };
+    if (focus_serial_) {
+        for (const AgentLane& a : agents_)
+            if (a.serial == focus_serial_) {
+                tile(x, by, w, bh, a, true);
+                return;
+            }
+        focus_serial_ = 0;
+    }
+    const int n = static_cast<int>(agents_.size());
+    int bc = 0;
+    double bs = 1e9;
+    if (agents_view_ == 0)
+        for (int c = 1; c <= n; ++c) {
+            const int r = (n + c - 1) / c, tw = w / c, th = bh / r;
+            if (tw < 24 || th < 5) continue;
+            const double sc = std::fabs(std::log(static_cast<double>(tw) / (th * 2.1))) + (c * r - n) * 0.05;
+            if (sc < bs) bs = sc, bc = c;
+        }
+    if (bc > 0) {
+        const int rows = (n + bc - 1) / bc;
+        for (int i = 0; i < n; ++i) {
+            const int cx = i % bc, cy = i / bc;
+            const int x0 = x + cx * w / bc, x1 = x + (cx + 1) * w / bc, y0 = by + cy * bh / rows, y1 = by + (cy + 1) * bh / rows;
+            tile(x0, y0, x1 - x0, y1 - y0, agents_[static_cast<size_t>(i)], false);
+        }
+        return;
+    }
+    const int lc = std::max(1, std::min(3, w / 56)), cap = lc * bh;
+    const int maxscroll = std::max(0, (n - cap + lc - 1) / lc);
+    agents_scroll_ = std::min(agents_scroll_, maxscroll);
+    const int first = agents_scroll_ * lc;
+    for (int i = first; i < n && i < first + cap; ++i) {
+        const AgentLane& a = agents_[static_cast<size_t>(i)];
+        const int k = i - first, cx = x + (k / bh) * (w / lc), cr = by + k % bh, cw = w / lc - 1;
+        const Glyph gl = glyph(a);
+        f.put(cx, cr, gl.first, Style{gl.second, kNone, kBold});
+        const std::string tm = fmt_ms(a.ms), no = "#" + std::to_string(a.task + 1) + " ";
+        const int gw = std::max(8, cw / 3);
+        f.text(cx + 2, cr, clip(no + a.goal, gw), Style{th_.text, kNone, kBold});
+        const int nx = cx + 3 + gw, nw = cw - gw - 3 - text_width(tm) - 1;
+        if (nw > 3) f.text(nx, cr, clip(a.now, nw), Style{a.state == 'r' ? th_.accent : th_.muted});
+        f.text(cx + cw - text_width(tm), cr, tm, mut);
+        lane_hits_.push_back({cx, cr, cw, 1, a.serial});
+    }
+    if (n > cap) f.text(std::max(x, x + w - 30), y, clip("↕ wheel · " + std::to_string(n - std::min(n, first + cap)) + " below", 30), Style{th_.warn});
+}
+
 void Scene::paint_transcript(Frame& f, int x, int y, int w, int h) {
     const Style b{th_.border};
     f.box(x, y, w, h, b, true);
-    f.put(x + 2, y, U'┤', b);
-    f.put(x + 3, y, U' ', b);
-    const int n = f.gradient(x + 4, y, "⟁ ARIADNE", th_.border, th_.title, th_.gold, kBold);
-    f.put(x + 4 + n, y, U' ', b);
-    f.put(x + 5 + n, y, U'├', b);
-    f.title(x + 6 + n, y, "c++", Style{th_.muted}, b);
-
+    paint_tabbar(f, x, y, w);
     const int ix = x + 2, iy = y + 1, iw = w - 4, ih = h - 2;
-    if (ih <= 0 || iw <= 4) return;
+    if (ih > 0 && iw > 4) {
+        if (tab_ != Tab::Chat) copy_hits_.clear();   // no badge is on screen to be clicked
+        if (tab_ != Tab::Agents) lane_hits_.clear();
+        switch (tab_) {
+        case Tab::Cpp: paint_cpp(f, ix, iy, iw, ih); break;
+        case Tab::Agents: paint_agents(f, ix, iy, iw, ih); break;
+        case Tab::Options: paint_options(f, ix, iy, iw, ih); break;
+        case Tab::Chat: paint_chat(f, x, y, w, h); break;
+        }
+    }
+    paint_epoch_note(f, x, y, w);
+}
+
+void Scene::paint_chat(Frame& f, int x, int y, int w, int h) {
+    const Style b{th_.border};
+    const int ix = x + 2, iy = y + 1, iw = w - 4, ih = h - 2;
     if (entries_.empty()) {
         paint_splash(f, ix, iy, iw, ih);
         return;
@@ -3006,7 +3412,7 @@ std::string Scene::present(int cols, int rows, bool truecolor) {
     } else {
         const int body_h = rows - 4;
         tools_box_ = {};   // set again if the sidebar paints a tools box this frame
-        const int side = cols >= 100 ? kSidebarW : 0;
+        const int side = cols >= 100 && !sidebar_off_ ? kSidebarW : 0;
         // No sidebar, no plan panel: a narrow terminal would never show the ledger. It rides a strip
         // above the prompt instead, as many rows as leave the transcript its reading room.
         const int strip = (side || plan_.items.empty()) ? 0
@@ -3020,6 +3426,7 @@ std::string Scene::present(int cols, int rows, bool truecolor) {
         paint_status(f, rows - 1, cols);
         tail = "\x1b[" + std::to_string(body_h + 2) + ";" + std::to_string(cur_x + 1) + "H\x1b[?25h";
     }
+    if (th_.bg != kNone) f.ground(th_.bg);
     std::string body = f.present(truecolor);
     if (body.empty() && tail == last_tail_) return {};
     last_tail_ = tail;

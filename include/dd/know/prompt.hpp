@@ -44,6 +44,8 @@ public:
         bool background = true;     // the job tool is registered
         int depth = 0;              // 0: a top-level turn; >0: a delegate child
         size_t tools = 0;           // how many tools this turn's model can see
+        int slots = 0;              // conversations the engine decodes at once: 0 unknown (remote), 1 one at a time, N side by side
+        int fan = 0;                // the widest delegate batch
     };
     static std::string harness_contract(const Harness& h);
 

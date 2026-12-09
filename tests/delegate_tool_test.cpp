@@ -266,11 +266,50 @@ int main() {
         agent::Agent parent;
         ScriptPool pool;
         Json tasks = json_arr();
-        for (int i = 0; i < 5; ++i) arr_push(tasks, json_obj({{"goal", jsp(json_str("t" + std::to_string(i)))}}));
+        const int over = tools::kDelegateMaxChildren + 2;
+        for (int i = 0; i < over; ++i) arr_push(tasks, json_obj({{"goal", jsp(json_str("t" + std::to_string(i)))}}));
         const Json out = run_delegate(parent, pool, json_obj({{"tasks", jsp(std::move(tasks))}}));
         const Json* rs = json_get(out, "results");
-        chk(rs && rs->arr.size() == 3, "batch caps at kDelegateMaxChildren");
-        chk(pool.scripts.size() == 3, "no child beyond the cap was ever built");
+        chk(rs && static_cast<int>(rs->arr.size()) == tools::kDelegateMaxChildren, "batch caps at kDelegateMaxChildren");
+        chk(static_cast<int>(pool.scripts.size()) == tools::kDelegateMaxChildren, "no child beyond the cap was ever built");
+        chk(tools::kDelegateMaxChildren > 16, "a batch is wider than one engine pass");
+    }
+
+    // ---- the lanes: every child of a wide batch is visible while it runs ----
+    {
+        agent::Agent parent;
+        ScriptPool pool;
+        const int n = 20;
+        Json tasks = json_arr();
+        for (int i = 0; i < n; ++i) {
+            auto sc = std::make_shared<Script>();
+            sc->replies = {text_reply("lane " + std::to_string(i))};
+            sc->delay_ms = 400;
+            pool.scripts.push_back(sc);
+            arr_push(tasks, json_obj({{"goal", jsp(json_str("goal number " + std::to_string(i)))}}));
+        }
+        const Json started = run_delegate(parent, pool, json_obj({{"tasks", jsp(std::move(tasks))},
+                                                                  {"action", jsp(json_str("start"))}}));
+        const Json* jid = json_get(started, "job_id");
+        std::vector<tools::ChildView> v;
+        int running = 0;
+        for (int t = 0; t < 200 && running < n; ++t) {
+            running = tools::delegate_children(v);
+            if (running < n) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        chk(running == n, "lanes: all " + std::to_string(n) + " children show as running at once (" + std::to_string(running) + ")");
+        bool goals = static_cast<int>(v.size()) >= n;
+        for (const auto& c : v) goals = goals && c.goal.rfind("goal number ", 0) == 0 && c.state == 'r' && !c.now.empty();
+        chk(goals, "lanes: each running child carries its goal and a status line");
+        bool ordered = true;
+        for (size_t i = 1; i < v.size(); ++i)
+            ordered = ordered && (v[i - 1].batch < v[i].batch || (v[i - 1].batch == v[i].batch && v[i - 1].task < v[i].task));
+        chk(ordered, "lanes: in batch and task order, whichever thread started first");
+        if (jid) run_delegate(parent, pool, json_obj({{"action", jsp(json_str("collect"))}, {"job_id", jsp(json_num(jid->num))}}));
+        running = tools::delegate_children(v);
+        bool all_done = running == 0 && static_cast<int>(v.size()) >= n;
+        for (const auto& c : v) all_done = all_done && c.state == 'd' && c.ms >= 300.0;
+        chk(all_done, "lanes: the finished wave stays visible, settled as completed with its wall time");
     }
 
     // ---- toolsets: the child gets the named set, nothing else ----
@@ -362,6 +401,17 @@ int main() {
             chk(st && st->type == Json::Str && st->str == "error",
                 "wire copy: the unreachable endpoint is an error entry, not a crash");
         }
+    }
+
+    // ---- the schema carries what the engine can do side by side ----
+    {
+        const std::string wide = core::json_dump(tools::delegate_tool_schema(8));
+        const std::string one = core::json_dump(tools::delegate_tool_schema(1));
+        const std::string unknown = core::json_dump(tools::delegate_tool_schema());
+        chk(wide.find("decodes 8 conversations at once") != std::string::npos && wide.find("ONE batch") != std::string::npos,
+            "schema: a wide engine is named and the batch is asked for");
+        chk(one.find("one conversation at a time") != std::string::npos, "schema: one slot says so");
+        chk(unknown.find("decodes") == std::string::npos, "schema: an engine we cannot ask is not described");
     }
 
     // ---- the schema tells the model the background route exists ----

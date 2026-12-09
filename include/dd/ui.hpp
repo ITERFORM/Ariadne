@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -92,6 +93,8 @@ public:
     // Per-column gradient a -> b -> c.
     int gradient(int x, int y, const std::string& s, uint32_t a, uint32_t b, uint32_t c, uint32_t at = 0);
     void fill(int x, int y, int w, int h, Style st, char32_t ch = U' ');
+    // Every cell that names no background of its own takes this one.
+    void ground(uint32_t bg) { for (Cell& c : cells_) if (c.st.bg == kNone) c.st.bg = bg; }
     void box(int x, int y, int w, int h, Style border, bool rounded = true);
     // "┤ label ├" set into a border row; returns columns used.
     int title(int x, int y, const std::string& label, Style label_st, Style border);
@@ -281,7 +284,9 @@ int paint_row(Canvas& c, int x, int y, const std::string& row, const Theme& th, 
 // Wire is the accounting line a call leaves at /verbose verbose: what answered, what the sends
 // cost, the prompt and how much of it was cached. It exists only in that mode, so a normal run
 // keeps the same transcript it always had.
-enum class Kind { User, Say, Tool, Note, Error, Rule, Reason, Memory, Wire };
+// An Art card paints itself: rows of styled runs for the width the pane has now.
+enum class Kind { User, Say, Tool, Note, Error, Rule, Reason, Memory, Wire, Art };
+using Painter = std::function<std::vector<std::vector<Span>>(int width)>;
 // How reasoning cards show: a fixed-height live tail, every line, or one line.
 enum class ReasonView { Tail, Full, Hide };
 
@@ -363,6 +368,7 @@ struct Entry {
     long n = 0;              // tokens on this card: every run's estimate added, then the endpoint's real number
     unsigned ver = 0;
     std::shared_ptr<const RecallView> recall;   // memory card
+    std::shared_ptr<const Painter> art;         // art card
 };
 
 struct LlmStats {
@@ -414,6 +420,40 @@ struct Info {
 // tested without a terminal.
 std::string wire_line(const LlmStats& s, const TapeView& tape, long in_total, long out_total, long cached_total);
 
+// The panel's tabs. The tab bar is the top border of the main panel.
+enum class Tab { Chat, Cpp, Agents, Options };
+inline constexpr int kTabCount = 4;
+
+// One delegate child as the Agents tab shows it (dd_tui maps tools::ChildView onto this).
+struct AgentLane {
+    long serial = 0;
+    int batch = 0, task = 0, depth = 0;
+    char state = 'r';   // r running, d completed, f failed, k killed
+    int calls = 0;
+    long in_tok = 0, out_tok = 0;
+    double ms = 0;
+    std::string goal, now;
+};
+
+// The engine's own view, polled off its /slots and /metrics (llama-server shaped; Limbo answers both).
+struct EngineSlot {
+    int id = 0;
+    bool busy = false;
+    long n_past = 0, n_ctx = 0;
+};
+struct EngineView {
+    bool ok = false;
+    bool stale = false;   // the last poll got no answer in time: this is the last good one, age_s old
+    double age_s = 0;
+    std::string error, model, build;
+    long n_ctx = 0;
+    std::vector<EngineSlot> slots;
+    double tps = 0;   // generated tokens per second over the last poll
+    std::vector<double> hist;   // oldest first
+    long gen_total = 0, prompt_total = 0, requests = 0, processing = 0, deferred = 0;
+    long checkpoints = 0, adoptions = 0, preempted = 0;
+};
+
 class Scene {
 public:
     explicit Scene(Theme th);
@@ -434,6 +474,7 @@ public:
     void tool_end(uint64_t token, double ms, bool ok);
     void tool_result(const std::string& id, const std::string& text);
     void note(const std::string& text);
+    void art(Painter paint);
     void recalled(const RecallView& v);   // a memory card
     void error(const std::string& text);
     void clear();
@@ -470,6 +511,25 @@ public:
     void set_verbosity(Verbosity v) { verb_ = v; }
     Verbosity verbosity() const { return verb_; }
     void redraw() { invalidate_all(); }
+
+    // ---- tabs (render thread) ----
+    Tab tab() const { return tab_; }
+    void set_tab(Tab t) { tab_ = t; agents_scroll_ = 0; }
+    void tab_step(int d) { set_tab(static_cast<Tab>(((static_cast<int>(tab_) + d) % kTabCount + kTabCount) % kTabCount)); }
+    // A click: on a tab in the border, or on an agent tile (zoom in/out). True when it was one of those.
+    bool click(int col, int row);
+    // A wheel over the Agents tab scrolls its tiles; true when it did.
+    bool wheel(int rows);
+    // The Options tab: the cursor, and a change to the setting under it.
+    void options_move(int d);
+    void options_change(int d);
+    void set_agents(std::vector<AgentLane> v) { agents_ = std::move(v); }
+    void set_engine(EngineView v) { engine_ = std::move(v); }
+    bool animating() const;   // something on screen moves by itself: the frame rate stays up
+    // Set by the owner: the display level and the log level move together (as /verbose does).
+    std::function<void(Verbosity)> on_verbosity;
+    bool sidebar_hidden() const { return sidebar_off_; }
+
     // Drop every cached card block: geometry changed around the cards, so
     // all of them must go through render() again.
     void invalidate_all() {
@@ -503,7 +563,7 @@ private:
     // Everything but the streamed text: a delta is bytes in a stream slot, not an event.
     enum class Ev : uint8_t { Info, MaxTurns, User, Say, ToolCall, ToolBegin, ToolEnd, ToolResult,
                               Note, Error, Clear, LlmBegin, LlmEnd, Effort,
-                              Tape, Recall, Memory, TurnBegin, TurnEnd, Plan };
+                              Tape, Recall, Memory, TurnBegin, TurnEnd, Plan, Art };
     struct Event {
         Ev ev = Ev::Note;
         uint64_t stamp = 0;      // order_ stamp: where this event sits against the streamed runs
@@ -513,6 +573,7 @@ private:
         bool ok = false;
         LlmStats llm;
         std::shared_ptr<const Info> info;
+        std::shared_ptr<const Painter> art;
         std::shared_ptr<const TapeView> tape;
         std::shared_ptr<const RecallView> recall;
         std::shared_ptr<const PlanView> plan;
@@ -602,6 +663,22 @@ private:
     std::unique_ptr<Frame> frame_;
     std::string last_tail_;
 
+    Tab tab_ = Tab::Chat;
+    struct TabHit { int x0, x1; Tab t; };
+    std::vector<TabHit> tab_hits_;
+    int tab_end_ = 0;   // the column the tab bar's last tab ends on
+    std::vector<AgentLane> agents_;
+    EngineView engine_;
+    int agents_scroll_ = 0, agents_view_ = 0;   // view: 0 tiles, 1 list
+    long focus_serial_ = 0;                     // the tile shown alone; 0 = the wall
+    struct LaneHit { int x, y, w, h; long serial; };
+    std::vector<LaneHit> lane_hits_;
+    int opt_sel_ = 0;
+    mutable int opt_y0_ = -1, opt_n_ = 0;   // where the settings rows last landed
+    bool sidebar_off_ = false;
+    int note_epoch_ = 0;
+    clock::time_point note_at_{};
+
     void post(Event e);
     void stream(LiveBuf& b, const std::string& delta);   // the streaming thread's side
     // The render thread's side: flush whole runs, oldest feed-order first, never past `stamp`.
@@ -619,6 +696,12 @@ private:
     void paint_splash(Frame& f, int x, int y, int w, int h) const;
     void paint_sidebar(Frame& f, int x, int y, int w, int h) const;
     void paint_plan(Frame& f, int x, int y, int w, int shown) const;
+    void paint_tabbar(Frame& f, int x, int y, int w);
+    void paint_epoch_note(Frame& f, int x, int y, int w);
+    void paint_chat(Frame& f, int x, int y, int w, int h);
+    void paint_cpp(Frame& f, int x, int y, int w, int h) const;
+    void paint_agents(Frame& f, int x, int y, int w, int h);
+    void paint_options(Frame& f, int x, int y, int w, int h) const;
     void paint_prompt(Frame& f, int x, int y, int w, int& cur_x) const;
     void paint_status(Frame& f, int y, int w) const;
 };

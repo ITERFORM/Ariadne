@@ -31,6 +31,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "dd/core/json.hpp"
 #include "dd/tools/shell.hpp"
@@ -44,18 +45,36 @@ struct LLMClient;
 
 namespace tools {
 
-constexpr int kDelegateMaxChildren = 3;    // delegate_tool.py MAX_CONCURRENT_CHILDREN
+constexpr int kDelegateMaxChildren = 32;   // children per call (the Python tool stops at 3); the engine's slots decide how many decode at once
 constexpr int kDelegateMaxDepth = 2;       // delegate_tool.py MAX_DEPTH
 constexpr int kDelegateMaxIterations = 50; // delegate_tool.py DEFAULT_MAX_ITERATIONS
 constexpr int kDelegateMaxJobs = 8;        // background jobs alive at once; a slot is reused when collected
+
+// The children alive or lately ended, as the screen shows them. A fixed table the child threads
+// write and the render thread reads: no lock, no allocation on a child's side.
+constexpr int kDelegateLanes = 128;
+struct ChildView {
+    long serial = 0;       // claim order across the whole run
+    int batch = 0;         // the delegate_task call that started it
+    int task = 0, depth = 0;
+    char state = 'r';      // r running, d completed, f failed, k killed or interrupted
+    int calls = 0;
+    long in_tokens = 0, out_tokens = 0;
+    double ms = 0;         // running: so far; ended: the child's wall
+    std::string goal, now; // what it was told; what it is doing
+};
+// The newest wave: every child still running, and the finished siblings of the oldest running batch
+// (or of the last batch when none runs), in batch and task order. Returns how many are running.
+int delegate_children(std::vector<ChildView>& out);
 
 // The focused prompt a child runs on (delegate_tool.py::_build_child_system_prompt).
 // `workspace_path` empty means the paragraph is left out.
 std::string delegate_child_prompt(const std::string& goal, const std::string& context,
                                   const std::string& workspace_path);
 
-// The delegate_task tool schema, for register_tool at the call site.
-core::Json delegate_tool_schema();
+// The delegate_task tool schema, for register_tool at the call site. `slots` is what the engine decodes at
+// once: 0 unknown (a remote endpoint), 1 one conversation at a time, N that many side by side.
+core::Json delegate_tool_schema(int slots = 0);
 
 struct DelegateToolDeps {
     agent::Agent* parent = nullptr;             // depth source; must outlive the handler

@@ -7,6 +7,12 @@
 namespace dd {
 namespace core {
 
+struct Ink {
+    std::string text;
+    uint32_t fg = 0, bg = 0;
+    bool bold = false, italic = false;
+};
+
 void tick(uint64_t completed);
 void base(uint64_t seed);
 /// Short cadence: the first four ticks step onto the positions themselves instead of only passing
@@ -22,9 +28,8 @@ const char* accent();
 /// empty sink restores the stderr path. The sink runs under the module lock — it must not call
 /// back into this one.
 void set_sink(std::function<void(int, const std::string&)> sink);
-/// The module's fixed closing lines, decoded on demand for a display surface that posts them
-/// through its own event ring.
-std::vector<std::string> coda();
+/// The closing card, `cols` columns at most, decoded on demand: one row of coloured runs per line (0xRRGGBB; bg 0: none).
+std::vector<std::vector<Ink>> sheet(int cols);
 
 }  // namespace core
 }  // namespace dd

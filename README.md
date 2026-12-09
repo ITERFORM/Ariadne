@@ -390,6 +390,10 @@ It includes:
 - UTF-8 input and line editing.
 - Command history and bracketed paste.
 - Mouse-wheel support.
+- Tabs in the main panel's top border: the conversation, **C++** (the engine's own slots, counters and
+  tokens per second, and the harness's tape and rings), **Agents** (every `delegate_task` child at once, tiled,
+  one slot each; click a tile to zoom it) and **Options**. Switch with alt-1…4, F1…F4, a click on the border,
+  or `/tab`.
 - Terminal restoration.
 - Runtime syntax highlighting.
 - Theme reconciliation using WCAG relative luminance.

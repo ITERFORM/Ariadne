@@ -36,6 +36,7 @@ static std::string name(const Key& k) {
     case K::Click: return "Click";
     case K::MiddleClick: return "MiddleClick";
     case K::Tab: return "Tab";
+    case K::TabGo: return "TabGo:" + to_utf8(k.text);
     case K::Esc: return "Esc";
     case K::CtrlC: return "CtrlC";
     case K::CtrlD: return "CtrlD";
@@ -88,6 +89,13 @@ static void all_splits(const std::string& s, const std::string& want) {
 int main() {
     // ---- every split point of the sequences a terminal sends ----
     all_splits("\x1b[A", "Up ");
+    // the tab keys: F1-F4 in both encodings, and alt-1..4
+    all_splits("\x1bOP", "TabGo:1 ");
+    all_splits("\x1bOS", "TabGo:4 ");
+    all_splits("\x1b[12~", "TabGo:2 ");
+    all_splits("\x1b[13~", "TabGo:3 ");
+    all_splits("\x1b" "1", "TabGo:1 ");
+    all_splits("\x1b" "4", "TabGo:4 ");
     all_splits("\x1b[B", "Down ");
     all_splits("\x1b[1;5C", "WordRight ");
     all_splits("\x1b[1;5D", "WordLeft ");

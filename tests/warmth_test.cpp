@@ -140,7 +140,30 @@ int main() {
         check(got.size() == 3, "short cadence: three marks in four counts");
         check(w::warm(), "short cadence: the ladder's end is reached");
     }
-    if (g_fail == 0) { std::printf("warmth ok\\n"); return 0; }
+    {
+        const auto width = [](const std::vector<w::Ink>& row) {
+            size_t n = 0;
+            for (const w::Ink& k : row)
+                for (const char c : k.text) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+            return n;
+        };
+        const auto card = w::sheet(100);
+        bool even = card.size() > 20;
+        for (const auto& row : card) even = even && width(row) == 18 + 64;
+        check(even, "every card row is as wide as the frame, centred in 100 columns");
+        bool fits = true;
+        for (const auto& row : w::sheet(50)) fits = fits && width(row) <= 50;
+        check(fits && w::sheet(50).size() < 10, "a narrow pane gets the words alone, nothing wraps");
+        std::vector<std::string> got;
+        w::set_sink([&](int, const std::string& s) { got.push_back(s); });
+        w::base(666 - 1);
+        w::base(0);
+        w::tick(666);
+        w::set_sink(nullptr);
+        check(got.size() == 3 && got[2].find('\x1b') != std::string::npos && got[2].find("\\x1b") == std::string::npos, "the escapes are real escape bytes");
+        w::base(0);
+    }
+    if (g_fail == 0) { std::printf("warmth ok\n"); return 0; }
     std::fprintf(stderr, "%d failure(s)\n", g_fail);
     return 1;
 }

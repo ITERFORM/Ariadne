@@ -9,11 +9,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -191,6 +193,7 @@ struct ParentFacts {
     std::string model;
     agent::ToolGate* gate = nullptr;
     int depth = 0;
+    int batch = 0;   // which delegate_task call started the child
 };
 
 ParentFacts facts_of(const DelegateToolDeps& deps) {
@@ -340,6 +343,120 @@ Json job_view(const Job& j) {
     return o;
 }
 
+// ---- the lanes: what the screen shows of the children ----
+// A child claims a lane when it starts and settles it when it ends. Every field is an atomic and each
+// text is a seqlock over atomic words, so the render thread reads while the child writes, and a
+// reader that loses the race to a recycled lane drops that lane for one frame.
+struct LaneText {
+    static constexpr size_t kWords = 16;   // 127 bytes and a NUL
+    std::atomic<uint32_t> seq{0};
+    std::array<std::atomic<uint64_t>, kWords> w{};
+    void set(std::string_view s) {   // one writer at a time: the child that owns the lane
+        char buf[kWords * 8] = {};
+        size_t n = std::min(s.size(), sizeof buf - 1);
+        while (n > 0 && n < s.size() && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;   // never cut a glyph
+        std::memcpy(buf, s.data(), n);
+        // Release words, acquire reads: a reader that sees a new word also sees the odd mark before it,
+        // so no fence is needed (and ThreadSanitizer, which has none, can check it).
+        const uint32_t q = seq.load(std::memory_order_relaxed);
+        seq.store(q + 1, std::memory_order_relaxed);
+        for (size_t i = 0; i < kWords; ++i) {
+            uint64_t v;
+            std::memcpy(&v, buf + 8 * i, 8);
+            w[i].store(v, std::memory_order_release);
+        }
+        seq.store(q + 2, std::memory_order_release);
+    }
+    bool get(std::string& out) const {
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint32_t a = seq.load(std::memory_order_acquire);
+            if (a & 1u) continue;
+            char buf[kWords * 8];
+            for (size_t i = 0; i < kWords; ++i) {
+                const uint64_t v = w[i].load(std::memory_order_acquire);
+                std::memcpy(buf + 8 * i, &v, 8);
+            }
+            if (seq.load(std::memory_order_acquire) == a) {
+                out.assign(buf, strnlen(buf, sizeof buf));
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+constexpr int kLaneFree = 0, kLaneRun = 1, kLaneDone = 2, kLaneFail = 3, kLaneKill = 4, kLaneSetup = 5;
+struct Lane {
+    std::atomic<int> state{kLaneFree};
+    std::atomic<long> serial{0};
+    std::atomic<int> batch{0}, task{0}, depth{0}, calls{0};
+    std::atomic<long> in_tok{0}, out_tok{0};
+    std::atomic<long long> t0{0}, t1{0};
+    LaneText goal, now;
+};
+struct LaneTable {
+    std::array<Lane, kDelegateLanes> lane;
+    std::atomic<long> next_serial{0};
+    std::atomic<unsigned> cursor{0};
+};
+LaneTable& lanes() {
+    static LaneTable t;
+    return t;
+}
+std::atomic<int> g_batch{0};
+
+// A free or settled lane, never a running one; null when every lane runs (the child then runs unseen).
+Lane* claim_lane(int batch, int task, int depth, std::string_view goal) {
+    LaneTable& t = lanes();
+    const unsigned start = t.cursor.fetch_add(1, std::memory_order_relaxed);
+    for (int k = 0; k < kDelegateLanes; ++k) {
+        Lane& l = t.lane[(start + static_cast<unsigned>(k)) % kDelegateLanes];
+        int st = l.state.load(std::memory_order_acquire);
+        if (st == kLaneRun || st == kLaneSetup) continue;
+        if (!l.state.compare_exchange_strong(st, kLaneSetup, std::memory_order_acq_rel)) continue;
+        l.batch.store(batch, std::memory_order_relaxed);
+        l.task.store(task, std::memory_order_relaxed);
+        l.depth.store(depth, std::memory_order_relaxed);
+        l.calls.store(0, std::memory_order_relaxed);
+        l.in_tok.store(0, std::memory_order_relaxed);
+        l.out_tok.store(0, std::memory_order_relaxed);
+        l.t0.store(now_ms(), std::memory_order_relaxed);
+        l.t1.store(0, std::memory_order_relaxed);
+        l.goal.set(goal);
+        l.now.set("starting");
+        l.serial.store(t.next_serial.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        l.state.store(kLaneRun, std::memory_order_release);
+        return &l;
+    }
+    return nullptr;
+}
+
+// Settles a lane when the child leaves, however it leaves.
+struct LaneGuard {
+    Lane* l;
+    int verdict = kLaneFail;
+    ~LaneGuard() {
+        if (!l) return;
+        l->t1.store(now_ms(), std::memory_order_relaxed);
+        l->state.store(verdict, std::memory_order_release);
+    }
+};
+
+std::string step_line(const core::Message& m) {
+    if (m.role == "assistant") {
+        if (!m.tool_calls.empty()) {
+            const auto& c = m.tool_calls.front();
+            std::string a = c.arguments;
+            for (char& ch : a) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+            return "▸ " + c.name + " " + a;
+        }
+        std::string t = m.content;
+        for (char& ch : t) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        return t.empty() ? std::string("thinking") : t;
+    }
+    return std::string();
+}
+
 // ---- one child, start to report ----
 
 Json child_entry(int task_index, const std::string& status, const std::string& summary,
@@ -381,10 +498,15 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
                        {"goal", logbook::S(logbook::head(goal, 200))}});
     }
 
-    if (interrupt::current() && interrupt::is_interrupted())
+    LaneGuard lane{claim_lane(facts.batch, task_index, child_depth, goal)};
+    if (interrupt::current() && interrupt::is_interrupted()) {
+        lane.verdict = kLaneKill;
         return child_entry(task_index, "interrupted", "", 0, 0.0, "", "interrupted", 0, 0, "");
-    if (job_stop && job_stop->load(std::memory_order_acquire))
+    }
+    if (job_stop && job_stop->load(std::memory_order_acquire)) {
+        lane.verdict = kLaneKill;
         return child_entry(task_index, "killed", "", 0, 0.0, "", "killed", 0, 0, "");
+    }
 
     // Fresh child: own transcript (no ContextEngine), own transport and registry.
     agent::Agent child;
@@ -400,6 +522,7 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
         llm.effort = deps.transport->effort;
         llm.shape = deps.transport->shape;
         llm.attribution = deps.transport->attribution;
+        if (lane.l) llm.band = static_cast<int>(lane.l->serial.load(std::memory_order_relaxed) % 1000000) + 1;   // one home slot per child
         llm.stall_timeout_s = deps.transport->stall_timeout_s;
         llm.retry_attempts = deps.transport->retry_attempts;
         llm.retry_budget_ms = deps.transport->retry_budget_ms;
@@ -417,9 +540,14 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
     // that started it — and without touching the other batches.
     llm.cancel = interrupt::current();
     llm.cancel2 = job_stop;
-    llm.on_stats = [&prompt_tokens, &completion_tokens](const agent::CallStats& s) {
+    llm.on_stats = [&prompt_tokens, &completion_tokens, l = lane.l](const agent::CallStats& s) {
         prompt_tokens += s.prompt_tokens;
         completion_tokens += s.completion_tokens;
+        if (l) {
+            l->calls.fetch_add(1, std::memory_order_relaxed);
+            l->in_tok.fetch_add(s.prompt_tokens, std::memory_order_relaxed);
+            l->out_tok.fetch_add(s.completion_tokens, std::memory_order_relaxed);
+        }
     };
 
     ToolRegistry reg;
@@ -436,12 +564,17 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
     child.gate = facts.gate;   // the parent's scope holds for children
     child.delegate_depth = child_depth;
     child.ephemeral_system_prompt = delegate_child_prompt(goal, context, deps.workspace_hint);
+    if (lane.l) child.step_hook = [l = lane.l](const core::Message& m) {
+        const std::string line = step_line(m);
+        if (!line.empty()) l->now.set(line);
+    };
 
     try {
         const std::string summary = child.run(goal);
         const double dur = std::chrono::duration<double>(clock::now() - t0).count();
         const bool interrupted = interrupt::current() && interrupt::is_interrupted();
         const bool killed = !interrupted && job_stop && job_stop->load(std::memory_order_acquire);
+        lane.verdict = interrupted || killed ? kLaneKill : (summary.empty() ? kLaneFail : kLaneDone);
         {
             using namespace dd::core;
             logbook::emit(logbook::Level::Info, "delegate", "child.end",
@@ -510,7 +643,7 @@ std::string delegate_child_prompt(const std::string& goal, const std::string& co
     return out;
 }
 
-Json delegate_tool_schema() {
+Json delegate_tool_schema(int slots) {
     auto str_prop = [](const std::string& desc) {
         return json_obj({{"type", jsp(json_str("string"))}, {"description", jsp(json_str(desc))}});
     };
@@ -554,7 +687,7 @@ Json delegate_tool_schema() {
         obj_set(tasks, "type", json_str("array"));
         obj_set(tasks, "items", task);
         obj_set(tasks, "description",
-                json_str("batch mode: up to 3 tasks, run concurrently; results come back in task order"));
+                json_str("batch mode: up to " + std::to_string(kDelegateMaxChildren) + " tasks, run concurrently; results come back in task order"));
         obj_set(props, "tasks", tasks);
     }
     obj_set(props, "max_iterations", json_obj({{"type", jsp(json_str("integer"))},
@@ -584,7 +717,13 @@ Json delegate_tool_schema() {
     Json schema = json_obj();
     obj_set(schema, "description", json_str(
         "Spawn one or more focused sub-agents. One task: goal (+context). Several: tasks=[{goal,context},...] "
-        "up to 3, run concurrently. Each sub-agent is a fresh agent loop with its own transcript and its own "
+        "up to " + std::to_string(kDelegateMaxChildren) + ", run concurrently. " +
+        (slots >= 2 ? "This engine decodes " + std::to_string(slots) + " conversations at once, one slot each: send every independent "
+                      "task in ONE batch and they decode side by side. "
+                    : slots == 1 ? std::string("This engine decodes one conversation at a time: children take turns on it, so delegate to keep "
+                                               "a long read out of your context, not for speed. ")
+                                 : std::string()) +
+        "Each sub-agent is a fresh agent loop with its own transcript and its own "
         "todo ledger, holding the file and terminal tools; it cannot see this conversation and reports back a "
         "summary only. Delegation ends " + std::to_string(kDelegateMaxDepth) + " levels deep. "
         "By default this call BLOCKS until every child is done; with action:\"start\" (or background:true) it "
@@ -595,6 +734,43 @@ Json delegate_tool_schema() {
         "results[{task_index,status,summary,api_calls,duration_seconds,exit_reason,tokens}], total_duration_seconds."));
     obj_set(schema, "parameters", params);
     return schema;
+}
+
+int delegate_children(std::vector<ChildView>& out) {
+    out.clear();
+    LaneTable& t = lanes();
+    int running = 0, run_min = 0, last = 0;
+    const long long now = now_ms();
+    for (Lane& l : t.lane) {
+        const long ser = l.serial.load(std::memory_order_relaxed);
+        const int st = l.state.load(std::memory_order_acquire);
+        if (ser <= 0 || st < kLaneRun || st > kLaneKill) continue;
+        ChildView v;
+        v.serial = ser;
+        v.batch = l.batch.load(std::memory_order_relaxed);
+        v.task = l.task.load(std::memory_order_relaxed);
+        v.depth = l.depth.load(std::memory_order_relaxed);
+        v.calls = l.calls.load(std::memory_order_relaxed);
+        v.in_tokens = l.in_tok.load(std::memory_order_relaxed);
+        v.out_tokens = l.out_tok.load(std::memory_order_relaxed);
+        const long long t0 = l.t0.load(std::memory_order_relaxed), t1 = l.t1.load(std::memory_order_relaxed);
+        v.ms = static_cast<double>((st == kLaneRun || !t1 ? now : t1) - t0);
+        v.state = st == kLaneRun ? 'r' : st == kLaneDone ? 'd' : st == kLaneFail ? 'f' : 'k';
+        if (!l.goal.get(v.goal) || !l.now.get(v.now)) continue;
+        if (l.serial.load(std::memory_order_relaxed) != ser || l.state.load(std::memory_order_acquire) != st) continue;   // recycled under us
+        if (st == kLaneRun) {
+            ++running;
+            run_min = run_min == 0 ? v.batch : std::min(run_min, v.batch);
+        }
+        last = std::max(last, v.batch);
+        out.push_back(std::move(v));
+    }
+    const int from = running ? run_min : last;
+    out.erase(std::remove_if(out.begin(), out.end(), [&](const ChildView& v) { return v.state != 'r' && v.batch < from; }), out.end());
+    std::sort(out.begin(), out.end(), [](const ChildView& a, const ChildView& b) {
+        return a.batch != b.batch ? a.batch < b.batch : a.task != b.task ? a.task < b.task : a.serial < b.serial;
+    });
+    return running;
 }
 
 std::function<std::string(const Json&)> make_delegate_tool(const DelegateToolDeps& deps) {
@@ -617,7 +793,8 @@ std::function<std::string(const Json&)> make_delegate_tool(const DelegateToolDep
             for (const auto& sp : ts->arr)
                 if (sp && sp->type == Json::Str && sp->str != "delegation") wanted.insert(sp->str);
 
-        const ParentFacts facts = facts_of(deps);
+        ParentFacts facts = facts_of(deps);
+        facts.batch = g_batch.fetch_add(1, std::memory_order_relaxed) + 1;
         const int child_depth = facts.depth + 1;
         const std::string action = str_arg(args, "action");
         const Json* bg_flag = json_get(args, "background");

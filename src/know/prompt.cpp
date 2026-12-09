@@ -99,14 +99,26 @@ std::string PromptComposer::harness_contract(const Harness& h) {
     if (h.skills)
         s += "- Skills: the catalogue map below names what exists; find(\"what you are doing\") ranks skills, "
              "memories and deferred tools, skills_list(\"<group>\") names them, read_file(\"skill://<name>\") opens one.\n";
-    if (h.delegate)
-        s += "- Delegation: delegate_task with tasks:[{goal,context},…] (up to three) runs children in "
+    if (h.delegate) {
+        const std::string fan = h.fan > 0 ? "up to " + std::to_string(h.fan) : std::string("several");
+        if (h.slots >= 2)
+            s += "- Parallel decoding: this engine decodes " + std::to_string(h.slots) + " conversations at once, one slot each, so "
+                 "independent work belongs in a batch. delegate_task with tasks:[{goal,context},…] (" + fan + ") runs the "
+                 "children side by side, " + std::to_string(h.slots) + " decoding at the same moment and any beyond that waiting "
+                 "for a free slot. Split anything with independent parts — modules to audit, files to read, questions to "
+                 "research, checks to run — into ONE batch instead of walking through them one after another; steps that "
+                 "depend on an earlier result, and a task you could finish in one call, stay with you.\n";
+        else if (h.slots == 1)
+            s += "- Delegation and the engine: this engine decodes one conversation at a time, so children take turns on "
+                 "it. Delegate to keep a long read out of your own context, not to go faster.\n";
+        s += "- Delegation: delegate_task with tasks:[{goal,context},…] (" + fan + ") runs children in "
              "PARALLEL, each with its own transcript, the same working directory and the same tools; read "
              "the same files twice rather than delegating a task you could finish in one call. Results "
              "come back in task order; a child cannot delegate further. A batch holds the turn until it "
              "finishes unless you say action:\"start\": that returns a job_id at once, and the children run "
              "on while you do other work — action:\"status\" polls, \"wait\" blocks, \"collect\" takes the "
              "results, \"kill\" stops them. Collect before the turn ends; the results are all that survives it.\n";
+    }
     if (h.depth == 0)
         s += "- You are the top-level turn: the operator reads your answer, so make it the finding, not a "
              "log of the steps.\n";
