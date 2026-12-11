@@ -329,9 +329,9 @@ termios g_orig{};
 std::atomic<bool> g_active{false};
 
 // alt screen, no autowrap, bracketed paste, bar cursor
-constexpr char kEnter[] = "\x1b[?1049h\x1b[?7l\x1b[?2004h\x1b[6 q\x1b[?25l";
+constexpr char kEnter[] = "\x1b[?1049h\x1b[?7l\x1b[8l\x1b[?2004h\x1b[6 q\x1b[?25l";
 constexpr char kMouseOn[] = "\x1b[?1000h\x1b[?1006h";   // wheel, SGR coordinates
-constexpr char kLeave[] = "\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?7h\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l";
+constexpr char kLeave[] = "\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[8h\x1b[?7h\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l";
 
 void put(const char* s, size_t n) {
     while (n) {

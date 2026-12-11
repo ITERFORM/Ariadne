@@ -8,7 +8,9 @@
 #include "dd/ui_simd.hpp"
 
 #include <algorithm>
+#include <clocale>
 #include <cmath>
+#include <cwchar>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -415,18 +417,42 @@ uint32_t mix(uint32_t a, uint32_t b, double t) {
     return rgb(ch(16) | ch(8) | ch(0));
 }
 
+namespace {
+bool ensure_utf8_ctype() {
+    static const bool ok = []() {
+        if (const char* cur = std::setlocale(LC_CTYPE, nullptr); cur && (std::strstr(cur, "UTF-8") || std::strstr(cur, "utf8")))
+            return true;
+        if (const char* loc = std::setlocale(LC_CTYPE, ""); loc && (std::strstr(loc, "UTF-8") || std::strstr(loc, "utf8")))
+            return true;
+        if (std::setlocale(LC_CTYPE, "C.UTF-8")) return true;
+        if (std::setlocale(LC_CTYPE, "en_US.UTF-8")) return true;
+        return false;
+    }();
+    return ok;
+}
+}  // namespace
+
 int cp_width(char32_t c) {
-    if (c < 0x20 || (c >= 0x7F && c < 0xA0)) return 0;
-    if ((c >= 0x300 && c <= 0x36F) || (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) ||
-        (c >= 0x200B && c <= 0x200F) || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE00 && c <= 0xFE0F) ||
+    if (c >= 0x20 && c < 0x7F) return 1;
+    if (c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0xAD || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF) return 0;
+    // Combining marks, zero-width joiners, BiDi override/isolate controls, and variation selectors.
+    if ((c >= 0x300 && c <= 0x36F) || c == 0x061C || (c >= 0x0610 && c <= 0x061A) ||
+        (c >= 0x064B && c <= 0x065F) || c == 0x0670 || (c >= 0x06D6 && c <= 0x06ED) ||
+        (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) ||
+        (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) ||
+        (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE00 && c <= 0xFE0F) ||
         c == 0xFEFF || (c >= 0xE0100 && c <= 0xE01EF))
         return 0;
+    if (ensure_utf8_ctype()) {
+        const int w = ::wcwidth(static_cast<wchar_t>(c));
+        if (w >= 0 && w <= 2) return w;
+    }
     if ((c >= 0x1100 && c <= 0x115F) || c == 0x2329 || c == 0x232A || (c >= 0x2E80 && c <= 0x303E) ||
         (c >= 0x3041 && c <= 0x33FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) ||
         (c >= 0xA000 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) ||
-        (c >= 0xFE30 && c <= 0xFE4F) || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) ||
-        (c >= 0x1F300 && c <= 0x1F64F) || (c >= 0x1F680 && c <= 0x1F6FF) || (c >= 0x1F900 && c <= 0x1F9FF) ||
-        (c >= 0x1FA70 && c <= 0x1FAFF) || (c >= 0x20000 && c <= 0x3FFFD))
+        (c >= 0xFE10 && c <= 0xFE19) || (c >= 0xFE30 && c <= 0xFE6B) || (c >= 0xFF00 && c <= 0xFF60) ||
+        (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x1F000 && c <= 0x1F6FF) || (c >= 0x1F900 && c <= 0x1FAFF) ||
+        (c >= 0x20000 && c <= 0x3FFFD))
         return 2;
     return 1;
 }
@@ -698,6 +724,23 @@ Frame::Frame(int w, int h) : Canvas(w, h) {}
 // Pass 1 diffs the grid with the widest SIMD unit; pass 2 encodes the dirty
 // rows, each self-contained (own cursor move + SGR), so rows go to OpenMP
 // threads when a frame is big and are joined in order.
+namespace {
+bool allow_complex_scripts() {
+    static const bool allow = []() {
+        const char* v = std::getenv("ARIADNE_ALLOW_COMPLEX_SCRIPTS");
+        return v && v[0] != 0 && std::strcmp(v, "0") != 0;
+    }();
+    return allow;
+}
+
+bool is_complex_script(char32_t c) {
+    return (c >= 0x0590 && c <= 0x109F) ||   // Hebrew, Arabic, Syriac, Indic, Thai, Lao, Tibetan, Myanmar
+           (c >= 0x1780 && c <= 0x18AF) ||   // Khmer, Mongolian
+           (c >= 0xFB1D && c <= 0xFDFF) ||   // Hebrew/Arabic Presentation Forms A
+           (c >= 0xFE70 && c <= 0xFEFC);     // Arabic Presentation Forms B
+}
+}  // namespace
+
 std::string Frame::present(bool truecolor) {
     std::string head;
     if (full_ || prev_.size() != cells_.size()) {
@@ -737,8 +780,12 @@ std::string Frame::present(bool truecolor) {
                 cur = c.st;
                 styled = true;
             }
-            encode(out, c.ch);
-            cx = x + cp_width(c.ch);
+            const char32_t draw_ch = (!allow_complex_scripts() && is_complex_script(c.ch)) ? char32_t(0x00B7) : c.ch;
+            encode(out, draw_ch);
+            // Re-anchor cursor after non-ASCII (except box/block drawing) so terminal-specific
+            // Unicode width or BiDi differences (CJK, Arabic, emoji) can never shift TUI borders.
+            const bool fast_ascii_or_box = draw_ch < 0x80 || (draw_ch >= 0x2500 && draw_ch <= 0x259F);
+            cx = fast_ascii_or_box ? (x + cp_width(draw_ch)) : -1;
             if (cx >= w_) cx = -1;   // pending wrap: position explicitly next time
         }
         if (styled) out += "\x1b[0m";
