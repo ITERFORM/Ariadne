@@ -101,7 +101,7 @@ int main() {
     p2.schedule = "every 1h";
     p2.skills = std::vector<std::string>{"a", "b", "a", ""};
     Json job2 = create_job(p2);
-    assert(arr_of(job2, "skills") == std::vector<std::string>{"a", "b"});
+    assert((arr_of(job2, "skills") == std::vector<std::string>{"a", "b"}));
     assert(sget(job2, "skill") == "a");
     assert(load_jobs().size() == 2);
 
