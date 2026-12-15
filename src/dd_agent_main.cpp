@@ -20,6 +20,7 @@
 #include "dd/tools/todo_tool.hpp"
 #include "dd/tools/delegate_tool.hpp"
 #include "dd/tools/vision_tool.hpp"
+#include "dd/context/endpoint.hpp"   // the slot gate: what the engine decodes at once
 #include "dd/tools/fs_tools.hpp"
 #include "dd/tools/tool_output_limits.hpp"
 #include "dd/tools/registry.hpp"
@@ -180,6 +181,7 @@ int main(int argc, char** argv) {
     {
         // Sub-agents: the headless run delegates exactly like the screen does —
         // a child is a fresh agent loop with its own transcript and this run's wire.
+        // The slot gate is here too: a batch starts only when the engine has a slot for it.
         ToolEntry e;
         e.name = "delegate_task";
         e.schema = dd::tools::delegate_tool_schema();
@@ -190,6 +192,16 @@ int main(int argc, char** argv) {
         if (const Json* d = cfg.get_list("command_denylist"); d && d->type == Json::Arr)
             for (const auto& sp : d->arr)
                 if (sp && sp->type == Json::Str) deps.shell_policy.extra_deny.push_back(sp->str);
+        auto slot_ep = std::make_shared<dd::context::Endpoint>(base_url);   // shared: the depot is joined after this frame
+        deps.free_slots = [slot_ep] {
+            const std::vector<dd::context::Endpoint::Slot> s = slot_ep->slots();
+            if (s.size() < 2) return -1;
+            const int m = slot_ep->main_slot();
+            int taken = 0;
+            for (const auto& sl : s)
+                if (sl.busy || sl.id == m) ++taken;
+            return static_cast<int>(s.size()) - taken;
+        };
         e.handler = dd::tools::make_delegate_tool(deps);
         reg.register_tool(e);
     }

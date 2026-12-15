@@ -56,6 +56,30 @@ void TurnStartTrigger::plan(const Signal& s, const PlanContext& c, Plan& out) co
     // about: a recall that hears only the sentence cannot know which task the sentence is a
     // step of, and the memory the turn most needs is the one about the item it is on.
     if (!t->plan.empty()) in.query.text += "\nworking on: " + t->plan;
+    // ... and the ledger's TERMS join the local query at half weight: a skill that fits the work
+    // in flight must be offerable even when the asked sentence alone is too thin to match it.
+    // The question keeps its own weights, so the topic still outranks the ledger.
+    if (!t->plan.empty()) {
+        Query plan_q = c.distill.text(t->plan, c.idf);
+        for (auto& term : plan_q.terms) {
+            term.weight *= 0.5f;
+            bool dup = false;
+            for (const auto& have : in.query.terms)
+                if (have.text == term.text) { dup = true; break; }
+            if (!dup) in.query.terms.push_back(term);
+        }
+        // The merge may pass the distiller's ceiling: keep the rarest-and-heaviest, the same
+        // ordering pick() would have used, so a long ledger cannot buy the whole query.
+        const size_t cap = c.distill.options().max_terms;
+        if (in.query.terms.size() > cap) {
+            std::stable_sort(in.query.terms.begin(), in.query.terms.end(), [&](const Term& a, const Term& b) {
+                const float va = a.weight * (c.idf ? c.idf(a.text) : 0.1f);
+                const float vb = b.weight * (c.idf ? c.idf(b.text) : 0.1f);
+                return va > vb;
+            });
+            in.query.terms.resize(cap);
+        }
+    }
     in.deep = !t->skip_deep;
     in.wait_ms = asks_about_the_past(t->text) ? c.policy.deep_recall_ms : c.policy.deep_ms;
     in.where = Placement::QuestionNote;

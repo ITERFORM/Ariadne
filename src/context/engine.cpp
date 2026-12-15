@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 
@@ -164,6 +165,24 @@ bool parse_overflow(const std::string& what, long* prompt, long* window) {
     std::string t;
     for (char c : what) t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     const auto has = [&](const char* s) { return t.find(s) != std::string::npos; };
+    // Limbo's own cache-limit refusal (serve.cpp admit): "the prompt needs N positions[: and leaves none
+    // to answer in]: the K/V pool holds M positions in all and the other slots take X of them". The engine
+    // evicted every idle slot before refusing, so the pool total is the window this endpoint offers; X
+    // (shared/other-slot pages) comes off it. Recognizing this turns limbo's terminal 400 into the same
+    // rebase-and-send-again as a provider's context overflow.
+    if (has("k/v pool holds")) {
+        const auto digits_after = [&](const char* key) -> long {
+            const size_t k = t.find(key);
+            if (k == std::string::npos) return 0;
+            size_t b = k + std::strlen(key), e = b;
+            while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
+            return e > b ? std::atol(t.substr(b, e - b).c_str()) : 0;
+        };
+        const long p = digits_after("prompt needs "), m = digits_after("holds "), x = digits_after("other slots take ");
+        if (prompt) *prompt = p;
+        if (window) *window = m > 0 ? std::max(0L, m - x) : 0;
+        return p > 0 || m > 0;
+    }
     if (!has("context") || !(has("exceed") || has("too long") || has("too large") || has("maximum context length")))
         return false;
     long p = 0, w = 0;
@@ -642,7 +661,9 @@ std::vector<ItemPtr> TapeEngine::retrieval_base(const std::vector<ItemPtr>& item
     } else if (mem_ && mem_->up()) {
         blocks.push_back("[recall required] The rebase returned no prefetched memories. Do NOT assume this "
                          "conversation started here. Call mazemaker_recall on the question above BEFORE answering, "
-                         "re-reading files, or redoing any prior work.");
+                         "re-reading files, or redoing any prior work. Skills are not optional: if one matches the "
+                         "topic, the premise or the open ledger, open it with read_file(skill://<name>) before "
+                         "acting on this turn.");
     } else {
         blocks.push_back("[memory unreachable] mazemaker did not answer, so nothing could be recalled: the turns "
                          "before this point are not in this window. Re-read the files or ask before assuming what "

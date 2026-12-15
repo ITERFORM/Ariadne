@@ -3,13 +3,13 @@ $(BUILD)/dd_agent_run_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) include/dd/agen
 
 TEST_BINS += $(BUILD)/dd_agent_run_tests
 
-$(BUILD)/dd_delegate_tests: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) tests/delegate_tool_test.cpp
-	$(CXX) $(CXXFLAGS) $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS)) tests/delegate_tool_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_tests
+$(BUILD)/dd_delegate_tests: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) tests/delegate_tool_test.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) tests/delegate_tool_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_tests
 
 TEST_BINS += $(BUILD)/dd_delegate_tests
 
-$(BUILD)/dd_delegate_tsan: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) tests/delegate_tool_test.cpp
-	$(CXX) $(CXXFLAGS) -pipe -g -fsanitize=thread $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS)) tests/delegate_tool_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_tsan
+$(BUILD)/dd_delegate_tsan: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) tests/delegate_tool_test.cpp
+	$(CXX) $(CXXFLAGS) -pipe -g -fsanitize=thread $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) tests/delegate_tool_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_tsan
 
 TSAN_BINS += $(BUILD)/dd_delegate_tsan
 
@@ -20,12 +20,12 @@ TSAN_BINS += $(BUILD)/dd_delegate_tsan
 # by reference; the fix keeps children from ever reaching it. The tsan twin runs
 # the same thing under -fsanitize=thread, where a child reaching the parent's
 # unsynchronized recorder is a race report.
-$(BUILD)/dd_delegate_batch_race_tests: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) tests/delegate_batch_race_test.cpp
-	$(CXX) $(CXXFLAGS) $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS)) tests/delegate_batch_race_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_batch_race_tests
+$(BUILD)/dd_delegate_batch_race_tests: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) tests/delegate_batch_race_test.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) tests/delegate_batch_race_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_batch_race_tests
 
 TEST_BINS += $(BUILD)/dd_delegate_batch_race_tests
 
-$(BUILD)/dd_delegate_batch_race_tsan: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) tests/delegate_batch_race_test.cpp
-	$(CXX) $(CXXFLAGS) -pipe -g -fsanitize=thread $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS)) tests/delegate_batch_race_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_batch_race_tsan
+$(BUILD)/dd_delegate_batch_race_tsan: $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) tests/delegate_batch_race_test.cpp
+	$(CXX) $(CXXFLAGS) -pipe -g -fsanitize=thread $(sort $(CORE) $(TOOLS) $(TOOLRUN) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(THINTS) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) tests/delegate_batch_race_test.cpp -pthread -lcurl -o $(BUILD)/dd_delegate_batch_race_tsan
 
 TSAN_BINS += $(BUILD)/dd_delegate_batch_race_tsan

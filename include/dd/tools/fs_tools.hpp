@@ -28,6 +28,11 @@ std::string fs_list(const core::Json& args, const FsLimits& limits = {});
 // reason, not with empty content. The patch applier needs the file exactly as it is; this is the
 // only place the binary probe lives, so the two readers cannot drift apart.
 std::string fs_read_raw(const std::string& path, std::size_t cap, std::string& err);
+// "did you mean" for a missing path: the closest existing sibling names in the nearest existing
+// ancestor directory (case-insensitive edit distance), as " (did you mean: a, b)" or "". Error
+// paths call this so a one-character mistake self-corrects in a single turn instead of costing a
+// whole read-list-edit round trip.
+std::string nearest_sibling_hint(const std::string& missing_path);
 // The OpenAI-style schema of a tool with these string properties (plus the optional `intent`).
 core::Json fs_tool_schema(const std::vector<std::string>& props, const std::string& desc);
 // The file tools as the model sees them, one definition for the TUI, the headless agent and sub-agents: what each

@@ -46,6 +46,7 @@ public:
     };
     Distiller() = default;
     explicit Distiller(Options o) : opt_(o) {}
+    const Options& options() const { return opt_; }   // the ceiling a caller merging queries must respect
 
     // What a person wrote. idf (optional) picks the rarest terms when there are too many.
     Query text(const std::string& s, const IdfFn& idf = {}) const;

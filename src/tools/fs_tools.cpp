@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -58,7 +59,53 @@ mode_t current_umask() {   // /proc/self/status: umask() itself can only be read
     return 022;
 }
 
+std::string to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+size_t edit_distance(const std::string& a, const std::string& b) {
+    std::vector<size_t> prev(b.size() + 1), cur(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) prev[j] = j;
+    for (size_t i = 1; i <= a.size(); ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= b.size(); ++j)
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
+        std::swap(prev, cur);
+    }
+    return prev[b.size()];
+}
+
 }  // namespace
+
+std::string nearest_sibling_hint(const std::string& missing_path) {
+    std::error_code ec;
+    const fs::path p(missing_path);
+    const std::string base = p.filename().string();
+    if (base.empty()) return {};
+    fs::path dir = p.parent_path();
+    while (!dir.empty() && !fs::is_directory(dir, ec)) dir = dir.parent_path();   // nearest existing ancestor
+    if (dir.empty() || !fs::is_directory(dir, ec)) return {};
+    const std::string want = to_lower(base);
+    const size_t tol = std::max<size_t>(2, base.size() / 3);
+    struct Cand { size_t d; std::string name; };
+    std::vector<Cand> cands;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        std::string name = e.path().filename().string();
+        if (name == base) continue;
+        size_t d = edit_distance(to_lower(name), want);
+        if (d <= tol) cands.push_back({d, (dir / name).string()});
+    }
+    if (cands.empty()) return {};
+    std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.d < y.d; });
+    std::string out = " (did you mean: ";
+    for (size_t i = 0; i < cands.size() && i < 2; ++i) {
+        if (i) out += ", ";
+        out += cands[i].name;
+    }
+    return out + ")";
+}
 
 std::string fs_read(const Json& args, const FsLimits& limits) {
     const Json* p = json_get(args, "path");
@@ -66,7 +113,8 @@ std::string fs_read(const Json& args, const FsLimits& limits) {
     const std::string& path = p->str;
     if (has_traversal_component(path)) return jerr("path contains '..': " + path);
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    if (fd < 0) return jerr("cannot open " + path + ": " + errno_text());
+    if (fd < 0) return jerr("cannot open " + path + ": " + errno_text() +
+                            (errno == ENOENT ? nearest_sibling_hint(path) : ""));
     struct stat st {};
     if (::fstat(fd, &st) != 0) {
         const std::string why = errno_text();
@@ -218,7 +266,8 @@ std::string fs_write(const Json& args) {
     }
     fs::path dir = target.parent_path();
     if (dir.empty()) dir = ".";
-    if (!fs::is_directory(dir, ec)) return jerr("parent directory missing: " + dir.string());
+    if (!fs::is_directory(dir, ec))
+        return jerr("parent directory missing: " + dir.string() + nearest_sibling_hint(dir.string()));
 
     if (exists && !S_ISREG(st.st_mode)) {   // a device or fifo: no temp file, no rename
         const int fd = ::open(target.c_str(), O_WRONLY | O_CLOEXEC | O_NOCTTY);

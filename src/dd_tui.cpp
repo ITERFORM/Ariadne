@@ -102,6 +102,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -1290,6 +1291,9 @@ int main(int argc, char** argv) {
     };
     std::vector<ServerNote> server_notes;
     std::string maze_url;                           // the server that answers mazemaker_recall
+    // Every server's tool schemas, by url, as registered: the maze's set is what the delegate
+    // children proxy (the maze is an organ of every instance, not a privilege of the top one).
+    std::unordered_map<std::string, std::vector<dd::tools::DelegateToolDeps::MazeTool>> server_tools_by_url;
     // One file for every server, mode 0600, rewritten whole (dd/tools/mcp_schema_cache.cpp).
     const std::filesystem::path schema_cache_file = dd::tools::cache_path(home.cache());
     // Boot is not instant on a live pod: every configured server is dialed, and the skills
@@ -1388,6 +1392,14 @@ int main(int argc, char** argv) {
                         else
                             obj_set(entry_schema, "parameters", json_obj({{"type", jsp(json_str("object"))}}));
 
+                        {
+                            dd::tools::DelegateToolDeps::MazeTool mt;
+                            mt.name = tname;
+                            mt.schema = dd::core::json_deep_copy(entry_schema);
+                            mt.client = mcp.get();
+                            mt.write_blocked = ddcore::env_present("DD_NO_SOAK") && maze_write(tname);
+                            server_tools_by_url[u->str].push_back(std::move(mt));
+                        }
                         ToolEntry e;
                         e.name = tname;
                         e.toolset = srvname;
@@ -1545,6 +1557,10 @@ int main(int argc, char** argv) {
         // Sub-agents: a child is a fresh agent loop with its own transcript, its own
         // ledger and this run's wire. Depth ends at kDelegateMaxDepth; the device
         // scope and the tripwire still veto a child's calls (the parent's gate).
+        // The organs are the parent's too: the resolver (find/skill_load/skills_list, and
+        // skill:// and mem:// inside read_file), the census map in the child's prompt, the
+        // maze server's tools proxied under their own names, and the slot gate — a batch
+        // starts only when the engine has a slot for it, never to park behind this conversation.
         ToolEntry e;
         e.name = "delegate_task";
         e.schema = dd::tools::delegate_tool_schema(engine_slots_of(ep.info()));
@@ -1556,6 +1572,24 @@ int main(int argc, char** argv) {
         if (const Json* d = cfg.get_list("command_denylist"); d && d->type == Json::Arr)
             for (const auto& sp : d->arr)
                 if (sp && sp->type == Json::Str) deps.shell_policy.extra_deny.push_back(sp->str);
+        deps.resolver = &resolver;
+        deps.catalogue = router.map();
+        if (!maze_url.empty())
+            if (auto it = server_tools_by_url.find(maze_url); it != server_tools_by_url.end())
+                deps.maze_tools = it->second;
+        // A shared Endpoint of its own, by shared_ptr: the deps copy lives in the job depot, and
+        // the depot is joined at static destruction — after this frame. A &ep would dangle for a
+        // grandchild still probing slots in that window.
+        auto slot_ep = std::make_shared<dd::context::Endpoint>(base_url);
+        deps.free_slots = [slot_ep] {
+            const std::vector<dd::context::Endpoint::Slot> s = slot_ep->slots();
+            if (s.size() < 2) return -1;   // one slot: children serialize behind this conversation, as they always did
+            const int m = slot_ep->main_slot();  // the main slot holds THIS conversation's prompt: never free for a child
+            int taken = 0;
+            for (const auto& sl : s)
+                if (sl.busy || sl.id == m) ++taken;
+            return static_cast<int>(s.size()) - taken;
+        };
         e.handler = dd::tools::make_delegate_tool(deps);
         add_tool(e);
     }

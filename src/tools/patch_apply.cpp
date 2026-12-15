@@ -270,7 +270,9 @@ std::optional<std::string> plan_one(const PatchOperation& op, Planned& pl, const
             if (pl.staged.count(dest)) content = pl.staged[dest];   // a second op on this file continues from the first
             else {
                 content = fs_read_raw(dest, opt.max_bytes, err);
-                if (!err.empty()) return "Update File: " + dest + ": " + err;
+                if (!err.empty())
+                    return "Update File: " + dest + ": " + err +
+                           (fs::exists(dest, ec) ? "" : nearest_sibling_hint(dest));
             }
             for (size_t i = 0; i < op.hunks.size(); ++i)
                 if (const auto e = apply_hunk(content, op.hunks[i], i, dest, notes)) return *e;
@@ -280,7 +282,8 @@ std::optional<std::string> plan_one(const PatchOperation& op, Planned& pl, const
         }
         case OperationType::DELETE: {
             const auto st = fs::status(op.file_path, ec);
-            if (ec || !fs::exists(st)) return "Delete File: " + op.file_path + " does not exist";
+            if (ec || !fs::exists(st))
+                return "Delete File: " + op.file_path + " does not exist" + nearest_sibling_hint(op.file_path);
             if (fs::is_directory(st)) return "Delete File: " + op.file_path + " is a directory, not a file";
             if (pl.staged.count(op.file_path)) return "the patch deletes and writes " + op.file_path + "; split them";
             pl.removes.push_back(op.file_path);
@@ -288,7 +291,8 @@ std::optional<std::string> plan_one(const PatchOperation& op, Planned& pl, const
             return std::nullopt;
         }
         case OperationType::MOVE: {
-            if (!fs::exists(op.file_path, ec)) return "Move File: " + op.file_path + " does not exist";
+            if (!fs::exists(op.file_path, ec))
+                return "Move File: " + op.file_path + " does not exist" + nearest_sibling_hint(op.file_path);
             if (fs::exists(dest, ec)) return "Move File: destination " + dest + " already exists";
             std::string content = fs_read_raw(op.file_path, opt.max_bytes, err);
             if (!err.empty()) return "Move File: " + op.file_path + ": " + err;

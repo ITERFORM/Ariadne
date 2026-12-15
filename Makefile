@@ -176,8 +176,11 @@ $(BUILD)/ariadne-skills: $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(
 
 # $(HTTPLLM) and $(NET) are here because this binary runs the harness's own transport, not a
 # copy of it: one send policy, one Retry-After parser, one place a 429 is understood.
-$(BUILD)/ariadne-agent: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_agent_main.cpp
-	$(CXX) $(CXXFLAGS) $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET)) src/dd_agent_main.cpp -lcurl -o $(BUILD)/ariadne-agent
+# The know pod and the context organs are here for the same reason as in ariadne: the delegate
+# children are the parent's instances now -- they carry the resolver (find/skills_list/skill_load),
+# the proxied maze tools and the slot probe, so this binary links the machinery those need.
+$(BUILD)/ariadne-agent: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_agent_main.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) src/dd_agent_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-agent
 
 # The sidegag: built first and built alone — one translation unit, bare $(CXX), no other
 # target in the tree — then it compiles the harness and installs it. `make install`

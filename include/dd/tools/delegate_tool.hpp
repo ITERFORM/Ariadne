@@ -30,10 +30,12 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "dd/core/json.hpp"
+#include "dd/tools/mcp.hpp"
 #include "dd/tools/shell.hpp"
 
 namespace dd {
@@ -42,6 +44,9 @@ class Agent;
 class HttpLLM;
 struct LLMClient;
 }  // namespace agent
+namespace know {
+class Resolver;
+}  // namespace know
 
 namespace tools {
 
@@ -68,9 +73,12 @@ struct ChildView {
 int delegate_children(std::vector<ChildView>& out);
 
 // The focused prompt a child runs on (delegate_tool.py::_build_child_system_prompt).
-// `workspace_path` empty means the paragraph is left out.
+// `workspace_path` empty means the paragraph is left out. `catalogue` is the census map the
+// parent's router prints (one line per catalogue); non-empty, the prompt carries it with the
+// mandatory-skill paragraph — skills are organs of every instance, not privileges of the top.
 std::string delegate_child_prompt(const std::string& goal, const std::string& context,
-                                  const std::string& workspace_path);
+                                  const std::string& workspace_path,
+                                  const std::vector<std::string>& catalogue = {});
 
 // The delegate_task tool schema, for register_tool at the call site. `slots` is what the engine decodes at
 // once: 0 unknown (a remote endpoint), 1 one conversation at a time, N that many side by side.
@@ -87,6 +95,29 @@ struct DelegateToolDeps {
     std::string workspace_hint;                 // absolute dir named in the child prompt; "" = none
     std::string skills_root;                    // edit_file's learned-skill annotation root; "" = none
     ShellPolicy shell_policy;                   // the same denylist the parent's terminal runs under
+    // ---- the organs the parent has, the children get too (all optional; null/empty = off) ----
+    // The parent's know resolver: children register find/skill_load/skills_list with the same
+    // schemas, and their read_file resolves skill:// and mem:// through it. Without it a child
+    // is amnesiac about the catalogues and cannot open a skill at all.
+    know::Resolver* resolver = nullptr;
+    // The census map (Router::map(), one line per catalogue), snapshotted at registration: the
+    // child prompt names it so "globally available" is true of the child's window too.
+    std::vector<std::string> catalogue;
+    // The maze server's tools, proxied: each child registers them under the same names and
+    // schemas the parent's model sees, forwarding to the same MCPClient. This is what makes
+    // mazemaker recall/get an organ of the sub-agent, not a privilege of the top level.
+    struct MazeTool {
+        std::string name;
+        core::Json schema;          // as the parent registered it: description + parameters
+        MCPClient* client = nullptr;
+        bool write_blocked = false; // this run writes nothing to the maze (DD_NO_SOAK)
+    };
+    std::vector<MazeTool> maze_tools;
+    // Live slot probe: how many decode slots are free now, -1 when unknown (a remote endpoint,
+    // or an engine with a single slot where children merely serialize). Set, the handler starts
+    // no child while none is free — a batch that would only park behind this conversation is
+    // refused with a message the model can act on.
+    std::function<int()> free_slots;
 };
 
 // The delegate_task handler. Never throws: every failure is a result entry or

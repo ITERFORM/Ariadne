@@ -870,6 +870,15 @@ int main() {
             "llama-server");
         chk(parse_overflow("This model's maximum context length is 8192 tokens.", &p, &w) && p == 0 && w == 0,
             "a wording without the counts is still the context");
+        chk(parse_overflow("HTTP 400: the prompt needs 61447 positions: the K/V pool holds 65536 positions in all "
+                           "and the other slots take 8192 of them (--ctx sizes the pool; there is no host tier yet)",
+                           &p, &w) &&
+                    p == 61447 && w == 65536 - 8192,
+            "limbo: the cache-limit refusal is the window");
+        chk(parse_overflow("HTTP 400: the prompt needs 70000 positions and leaves none to answer in: the K/V pool "
+                           "holds 65536 positions in all and the other slots take 0 of them", &p, &w) &&
+                    p == 70000 && w == 65536,
+            "limbo: nothing left to answer in");
         chk(!parse_overflow("HTTP 400: invalid tool arguments", &p, &w), "another 400 is not the window");
         chk(!parse_overflow("curl: Timeout was reached", &p, &w), "a transport error is not the window");
     }

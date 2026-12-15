@@ -22,6 +22,7 @@
 #include "dd/agent/agent.hpp"
 #include "dd/agent/http_llm.hpp"
 #include "dd/core/logbook.hpp"
+#include "dd/know/resolver.hpp"
 #include "dd/tools/interrupt.hpp"
 #include "dd/tools/fs_tools.hpp"
 #include "dd/tools/patch_apply.hpp"
@@ -62,7 +63,15 @@ void register_child_tools(ToolRegistry& reg, const ChildToolDeps& d) {
         e.name = "read_file";
         e.toolset = "file";
         e.schema = read_file_schema();
-        e.handler = [](const Json& a) { return fs_read(a); };
+        // The parent's read_file resolves skill:// and mem:// through the know resolver; the
+        // child gets the same organ: a skill the catalogue names is one read_file away.
+        e.handler = [r = (d.delegate ? d.delegate->resolver : nullptr)](const Json& a) {
+            if (r) {
+                if (const Json* p = json_get(a, "path"); p && p->type == Json::Str)
+                    if (auto internal = r->read(p->str)) return *internal;
+            }
+            return fs_read(a);
+        };
         reg.register_tool(e);
 
         e.name = "write_file";
@@ -172,6 +181,46 @@ void register_child_tools(ToolRegistry& reg, const ChildToolDeps& d) {
         return todo_tool(t ? *t : Json{}, todo_merge_flag(m), *store);
     };
     reg.register_tool(e);
+
+    // ---- the know verbs, when the parent has a resolver: the catalogues are global ----
+    // find / skills_list / skill_load with the parent's own schemas, so a child can search the
+    // census, name the skills behind the counts and open one — the same three verbs the top
+    // level has. Registered unconditionally like todo: not a toolset the caller filters.
+    if (d.delegate && d.delegate->resolver) {
+        know::Resolver* r = d.delegate->resolver;
+        e.name = "find";
+        e.toolset = "";
+        e.schema = know::Resolver::find_schema();
+        e.handler = [r](const Json& a) { return r->find(a); };
+        reg.register_tool(e);
+        e.name = "skills_list";
+        e.toolset = "";
+        e.schema = know::Resolver::skills_list_schema();
+        e.handler = [r](const Json& a) { return r->skills_list(a); };
+        reg.register_tool(e);
+        e.name = "skill_load";
+        e.toolset = "";
+        e.schema = know::Resolver::skill_load_schema();
+        e.handler = [r](const Json& a) { return r->skill_load(a); };
+        reg.register_tool(e);
+    }
+
+    // ---- the maze, proxied: recall/get/remember as organs of the sub-agent, not privileges ----
+    // Same names, same schemas, same client as the parent's registration; a write the parent
+    // blocked (DD_NO_SOAK) stays blocked here. call_ex never throws, so a dead pod is a tool
+    // result, not a dead child.
+    if (d.delegate) {
+        for (const auto& mt : d.delegate->maze_tools) {
+            e.name = mt.name;
+            e.toolset = "";
+            e.schema = mt.schema;
+            e.handler = [client = mt.client, name = mt.name, blocked = mt.write_blocked](const Json& a) {
+                if (blocked) return std::string("{\"error\":\"DD_NO_SOAK: this run writes nothing to the maze\",\"isError\":true}");
+                return client->call(name, a);
+            };
+            reg.register_tool(e);
+        }
+    }
 
     // Delegation, one hop under the ceiling: a child at depth kDelegateMaxDepth
     // gets no delegate_task, so the tree ends there (delegate_tool.py checks
@@ -563,7 +612,7 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
     if (!assigned) child.llm = &llm;
     child.gate = facts.gate;   // the parent's scope holds for children
     child.delegate_depth = child_depth;
-    child.ephemeral_system_prompt = delegate_child_prompt(goal, context, deps.workspace_hint);
+    child.ephemeral_system_prompt = delegate_child_prompt(goal, context, deps.workspace_hint, deps.catalogue);
     if (lane.l) child.step_hook = [l = lane.l](const core::Message& m) {
         const std::string line = step_line(m);
         if (!line.empty()) l->now.set(line);
@@ -618,7 +667,8 @@ std::string str_arg(const Json& o, const char* key) {
 }  // namespace
 
 std::string delegate_child_prompt(const std::string& goal, const std::string& context,
-                                  const std::string& workspace_path) {
+                                  const std::string& workspace_path,
+                                  const std::vector<std::string>& catalogue) {
     std::string out =
         "You are a focused subagent working on a specific delegated task.\n"
         "\n"
@@ -627,6 +677,16 @@ std::string delegate_child_prompt(const std::string& goal, const std::string& co
     if (!workspace_path.empty())
         out += "\n\nWORKSPACE PATH:\n" + workspace_path + "\n"
                "Use this exact path for local repository/workdir operations unless the task explicitly says otherwise.";
+    if (!catalogue.empty()) {
+        out += "\n\nCATALOGUES (the census every instance sees -- global, always available):\n";
+        for (const auto& line : catalogue) out += "- " + line + "\n";
+        out += "\nSKILLS ARE NOT OPTIONAL. If a skill matches this task's topic, the premise or the ledger, "
+               "it must be opened and followed BEFORE acting: find(query) names the candidates, "
+               "read_file(\"skill://<name>\") opens one (a page at a time; skill_load does the same). "
+               "A matching skill is a requirement, not a suggestion. If mazemaker tools are present "
+               "(find, mazemaker_recall, mazemaker_get, ...), the maze is yours too: recall what this "
+               "work built on before redoing it.\n";
+    }
     out +=
         "\n\nComplete this task using the tools available to you. "
         "When finished, provide a clear, concise summary of:\n"
@@ -915,6 +975,23 @@ std::function<std::string(const Json&)> make_delegate_tool(const DelegateToolDep
         for (size_t i = 0; i < tasks.size(); ++i)
             if (tasks[i].goal.empty())
                 return tool_error("Task " + std::to_string(i) + " is missing a 'goal'.");
+
+        // ---- the slot gate: a child works, or it parks; never both at once ----
+        // The engine decodes `free_slots` conversations beside this one. A batch started while
+        // none is free does not run faster than inline — it queues behind this very conversation,
+        // holding threads and KV for the privilege of waiting. Refuse instead, with the number the
+        // model can act on: wait for the running batch, or shrink the batch to what fits.
+        if (deps.free_slots) {
+            const int free = deps.free_slots();
+            if (free == 0)
+                return tool_error("no decode slot is free: every slot is busy or holds this conversation. "
+                                  "Children would park, not work. Look at delegate_task(action:\"list\") for the "
+                                  "running batch, wait for it, or do this task inline.");
+            if (free > 0 && static_cast<size_t>(free) < tasks.size())
+                return tool_error("the engine has " + std::to_string(free) + " free decode slot(s) but " +
+                                  std::to_string(tasks.size()) + " tasks were requested. Start a batch of at most " +
+                                  std::to_string(free) + ", or run the rest inline.");
+        }
 
         // ---- start: the batch runs in the background and this call returns at once ----
         if (action == "start" || ((action.empty() || action == "run") && background)) {
