@@ -269,6 +269,11 @@ void Server::serve(const std::atomic<int>& stop) {
                      rig_->live.load(std::memory_order_acquire));
 }
 
+std::atomic<uint64_t>& tls_handshake_fails() {
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
+
 void Server::handle(int fd, const std::string& peer, std::shared_ptr<Rig> rig) {
     timeval tv{30, 0};   // a client that stops sending mid-request (or mid-handshake) does not hold a thread
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -283,6 +288,19 @@ void Server::handle(int fd, const std::string& peer, std::shared_ptr<Rig> rig) {
         SSL_set_fd(s, fd);
         if (SSL_accept(s) != 1) {   // a scanner, a client that does not pin us, plain HTTP on the TLS port
             ERR_clear_error();
+            // W13: never silent. A phone holding a stale pin fails here exactly
+            // like a port scanner — before, both vanished with the socket. Count
+            // every failure (surfaced unauthenticated on the gateway's /health);
+            // log at most one line per 10 s so a scan cannot flood the journal.
+            const auto hs_n = tls_handshake_fails().fetch_add(1, std::memory_order_relaxed) + 1;
+            static std::atomic<int64_t> last_hs_log{0};
+            const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+            int64_t prev = last_hs_log.load(std::memory_order_relaxed);
+            if (now_ns - prev > 10'000'000'000LL && last_hs_log.compare_exchange_strong(prev, now_ns))
+                std::fprintf(stderr,
+                             "ariadne serve: TLS handshake failed from %s — peer does not trust this "
+                             "certificate (%llu since start; stale pin on a phone? run: mazemaker chain-doctor)\n",
+                             peer.c_str(), static_cast<unsigned long long>(hs_n));
             SSL_free(s);
             ::close(fd);
             return;

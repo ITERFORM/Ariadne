@@ -11,6 +11,7 @@
 // without OpenSSL (-DDD_NO_TLS, the Android NDK one) keeps the plain server only.
 
 #include <atomic>
+#include <cstdint>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -103,6 +104,13 @@ private:
 };
 
 const char* reason_phrase(int status);
+
+// W13: TLS handshake failures since process start, across all Server instances.
+// A client that cannot verify the gateway certificate (stale pin after a cert
+// re-mint, rotation, or MITM) fails at SSL_accept and — historically — vanished
+// with the socket: no log, no counter, nothing for the operator or the chain
+// doctor to see. The gateway exposes this count on its unauthenticated /health.
+std::atomic<uint64_t>& tls_handshake_fails();
 
 }  // namespace net
 }  // namespace dd
