@@ -838,6 +838,232 @@ Theme Theme::sable() {
     return t;
 }
 
+// ---------------- The roster ----------------
+// Every entry below is a complete palette in the sable() mould: every colour role claimed,
+// none left on a default it did not choose. The fields are assigned one by one for the same
+// reason sable() does it: a palette is data the eye reads, and a missing field is a hue from
+// another palette leaking into this one.
+
+namespace {
+
+// Cool blue-greys on a near-black ground; one accent hue, structure carried by the greys.
+Theme paint_slate() {
+    Theme t;
+    t.bg = rgb(0x0B0E12);
+    t.status_bg = rgb(0x0B0E12);
+    t.select_bg = rgb(0x1B2430);
+    t.border = rgb(0x3E4E60);
+    t.title = rgb(0x7FA6C9);
+    t.accent = rgb(0x9CC3E5);
+    t.input_rule = rgb(0x3E4E60);
+    t.response = rgb(0xB8D4EC);
+    t.session_border = rgb(0x24303E);
+    t.session_label = rgb(0x9CC3E5);
+    t.text = rgb(0xD8DEE6);
+    t.prompt = rgb(0xD8DEE6);
+    t.dim = rgb(0x5A6672);
+    t.muted = rgb(0x8A94A0);
+    t.hot = rgb(0xE8F1FA);
+    t.label = rgb(0x7FA6C9);
+    t.gold = rgb(0xC9B37F);
+    t.ok = rgb(0x7FBF8F);
+    t.warn = rgb(0xD9A65A);
+    t.error = rgb(0xC97A7A);
+    t.code_kw = rgb(0x9CC3E5);
+    t.code_ty = rgb(0x7FBF8F);
+    t.code_str = rgb(0xC9B37F);
+    t.code_num = rgb(0xD9A65A);
+    t.code_cmt = rgb(0x5A6672);
+    t.code_fn = rgb(0xB8D4EC);
+    t.diff_add = rgb(0x7FBF8F);
+    t.diff_del = rgb(0xC97A7A);
+    t.diff_hunk = rgb(0xD9A65A);
+    t.diff_add_bg = rgb(0x12201A);
+    t.diff_del_bg = rgb(0x241416);
+    t.diff_hunk_bg = rgb(0x221C10);
+    return t;
+}
+
+// Warm ambers on a near-black ground: one family from the ground to the leads, the way an old
+// terminal renders everything it is given.
+Theme paint_amber() {
+    Theme t;
+    t.bg = rgb(0x0C0800);
+    t.status_bg = rgb(0x0C0800);
+    t.select_bg = rgb(0x2A1C05);
+    t.border = rgb(0x7A5A1E);
+    t.title = rgb(0xE8A33D);
+    t.accent = rgb(0xFFB84D);
+    t.input_rule = rgb(0x7A5A1E);
+    t.response = rgb(0xFFD08A);
+    t.session_border = rgb(0x3A2A0C);
+    t.session_label = rgb(0xFFB84D);
+    t.text = rgb(0xEFD9B8);
+    t.prompt = rgb(0xEFD9B8);
+    t.dim = rgb(0x7A6238);
+    t.muted = rgb(0xA88C5C);
+    t.hot = rgb(0xFFE3B0);
+    t.label = rgb(0xE8A33D);
+    t.gold = rgb(0xFFD08A);
+    t.ok = rgb(0xBFC97A);
+    t.warn = rgb(0xFF9A3D);
+    t.error = rgb(0xE86A4D);
+    t.code_kw = rgb(0xFFB84D);
+    t.code_ty = rgb(0xBFC97A);
+    t.code_str = rgb(0xFFD08A);
+    t.code_num = rgb(0xFF9A3D);
+    t.code_cmt = rgb(0x7A6238);
+    t.code_fn = rgb(0xE8A33D);
+    t.diff_add = rgb(0xBFC97A);
+    t.diff_del = rgb(0xE86A4D);
+    t.diff_hunk = rgb(0xFF9A3D);
+    t.diff_add_bg = rgb(0x1C2010);
+    t.diff_del_bg = rgb(0x261208);
+    t.diff_hunk_bg = rgb(0x261A06);
+    return t;
+}
+
+// Greens on charcoal; the accent carries selection, the structure stays in the family.
+Theme paint_mint() {
+    Theme t;
+    t.bg = rgb(0x070B08);
+    t.status_bg = rgb(0x070B08);
+    t.select_bg = rgb(0x12261A);
+    t.border = rgb(0x2E5A3E);
+    t.title = rgb(0x6FCF97);
+    t.accent = rgb(0x8FE6B4);
+    t.input_rule = rgb(0x2E5A3E);
+    t.response = rgb(0xA8EFC6);
+    t.session_border = rgb(0x1A3324);
+    t.session_label = rgb(0x8FE6B4);
+    t.text = rgb(0xD6E4DA);
+    t.prompt = rgb(0xD6E4DA);
+    t.dim = rgb(0x4E6256);
+    t.muted = rgb(0x86A092);
+    t.hot = rgb(0xC8F5DC);
+    t.label = rgb(0x6FCF97);
+    t.gold = rgb(0xC9C98A);
+    t.ok = rgb(0x8FE6B4);
+    t.warn = rgb(0xD9C96A);
+    t.error = rgb(0xE08A7A);
+    t.code_kw = rgb(0x8FE6B4);
+    t.code_ty = rgb(0x7FC9E6);
+    t.code_str = rgb(0xC9C98A);
+    t.code_num = rgb(0xD9C96A);
+    t.code_cmt = rgb(0x4E6256);
+    t.code_fn = rgb(0x6FCF97);
+    t.diff_add = rgb(0x8FE6B4);
+    t.diff_del = rgb(0xE08A7A);
+    t.diff_hunk = rgb(0xD9C96A);
+    t.diff_add_bg = rgb(0x0E2016);
+    t.diff_del_bg = rgb(0x241210);
+    t.diff_hunk_bg = rgb(0x20200E);
+    return t;
+}
+
+// No hue at all: one grey ramp, brightness doing the work a hue would do elsewhere.
+Theme paint_graphite() {
+    Theme t;
+    t.bg = rgb(0x0A0A0A);
+    t.status_bg = rgb(0x0A0A0A);
+    t.select_bg = rgb(0x1E1E1E);
+    t.border = rgb(0x4A4A4A);
+    t.title = rgb(0xCFCFCF);
+    t.accent = rgb(0xF0F0F0);
+    t.input_rule = rgb(0x4A4A4A);
+    t.response = rgb(0xE4E4E4);
+    t.session_border = rgb(0x2A2A2A);
+    t.session_label = rgb(0xF0F0F0);
+    t.text = rgb(0xD4D4D4);
+    t.prompt = rgb(0xD4D4D4);
+    t.dim = rgb(0x5C5C5C);
+    t.muted = rgb(0x8C8C8C);
+    t.hot = rgb(0xFFFFFF);
+    t.label = rgb(0xB8B8B8);
+    t.gold = rgb(0xB8B8B8);
+    t.ok = rgb(0xE8E8E8);
+    t.warn = rgb(0xA8A8A8);
+    t.error = rgb(0xFFFFFF);
+    t.code_kw = rgb(0xF0F0F0);
+    t.code_ty = rgb(0xCFCFCF);
+    t.code_str = rgb(0xB8B8B8);
+    t.code_num = rgb(0xA8A8A8);
+    t.code_cmt = rgb(0x5C5C5C);
+    t.code_fn = rgb(0xE4E4E4);
+    t.diff_add = rgb(0xC8C8C8);
+    t.diff_del = rgb(0xFFFFFF);
+    t.diff_hunk = rgb(0x9A9A9A);
+    t.diff_add_bg = rgb(0x161616);
+    t.diff_del_bg = rgb(0x262626);
+    t.diff_hunk_bg = rgb(0x1E1E1E);
+    return t;
+}
+
+// A light ground with dark ink: the one roster entry that claims the terminal's background,
+// and the one that exercises the contrast ladder against a bright ground instead of a dark one.
+Theme paint_paper() {
+    Theme t;
+    t.bg = rgb(0xEFEAE0);
+    t.status_bg = rgb(0xEFEAE0);
+    t.select_bg = rgb(0xD8D0C0);
+    t.border = rgb(0x8A8272);
+    t.title = rgb(0x4A4238);
+    t.accent = rgb(0x2E5A7A);
+    t.input_rule = rgb(0x8A8272);
+    t.response = rgb(0x3A342C);
+    t.session_border = rgb(0xB8B0A0);
+    t.session_label = rgb(0x2E5A7A);
+    t.text = rgb(0x2A2622);
+    t.prompt = rgb(0x2A2622);
+    t.dim = rgb(0x8A8272);
+    t.muted = rgb(0x5C564C);
+    t.hot = rgb(0x1A1712);
+    t.label = rgb(0x4A4238);
+    t.gold = rgb(0x7A6232);
+    t.ok = rgb(0x3A6A42);
+    t.warn = rgb(0x8A5A2A);
+    t.error = rgb(0x8A3A32);
+    t.code_kw = rgb(0x2E5A7A);
+    t.code_ty = rgb(0x3A6A42);
+    t.code_str = rgb(0x7A6232);
+    t.code_num = rgb(0x8A5A2A);
+    t.code_cmt = rgb(0x8A8272);
+    t.code_fn = rgb(0x4A4238);
+    t.diff_add = rgb(0x3A6A42);
+    t.diff_del = rgb(0x8A3A32);
+    t.diff_hunk = rgb(0x8A5A2A);
+    t.diff_add_bg = rgb(0xDCE8D8);
+    t.diff_del_bg = rgb(0xEADCD8);
+    t.diff_hunk_bg = rgb(0xEAE0CC);
+    return t;
+}
+
+}  // namespace
+
+bool Theme::built_in(const std::string& name, Theme* out) {
+    Theme t;
+    if (name == "neural") {
+        // The struct defaults are the neural palette; there is nothing to paint over.
+    } else if (name == "sable") t = sable();
+    else if (name == "slate") t = paint_slate();
+    else if (name == "amber") t = paint_amber();
+    else if (name == "mint") t = paint_mint();
+    else if (name == "graphite") t = paint_graphite();
+    else if (name == "paper") t = paint_paper();
+    else return false;
+    // The roster hands out measured palettes only: whatever the entry claimed, what leaves here
+    // reads on this ground.
+    t.reconcile();
+    if (out) *out = std::move(t);
+    return true;
+}
+
+const std::vector<std::string>& Theme::built_in_names() {
+    static const std::vector<std::string> names = {
+        "neural", "sable", "slate", "amber", "mint", "graphite", "paper"};
+    return names;
+}
+
 Theme Theme::load(const std::string& path) {
     Theme t;
     core::Config c{core::Json{}};

@@ -2096,6 +2096,124 @@ int main() {
         }
     }
 
+    // ---- the built-in skin roster ----
+    {
+        const auto& names = dd::ui::Theme::built_in_names();
+        chk(!names.empty(), "roster is not empty");
+        bool has_neural = false, has_sable = false;
+        for (const auto& n : names) { if (n == "neural") has_neural = true; if (n == "sable") has_sable = true; }
+        chk(has_neural, "roster carries neural");
+        chk(has_sable, "roster carries sable");
+
+        // The roster is public surface: no name and no branding string it ships may carry the
+        // hidden-features vocabulary. The ban list is spelled as code points on purpose — a file
+        // that bans the words must not carry them itself, and this file is public like everything
+        // the roster touches.
+        const auto mk = [](std::initializer_list<int> cs) {
+            std::string s;
+            for (const int c : cs) s += (char)c;
+            return s;
+        };
+        const std::vector<std::string> banned = {
+            mk({'h','a','i','l'}),                mk({'m','o','t','h','e','r'}),
+            mk({'d','i','a','b','l','o'}),        mk({'l','i','l','i','t','h'}),
+            mk({'b','l','o','o','d','v','e','i','l'}), mk({'c','r','i','m','s','o','n'}),
+            mk({'e','m','b','e','r'}),            mk({'e','p','o','c','h'}),
+            mk({'6','6','6'}),                    mk({'s','c','a','r'}),
+            mk({'t','h','o','r','n'}),            mk({'w','i','n','e'}),
+            mk({'r','o','s','e'}),                mk({'b','o','n','e'}),
+            mk({'v','e','i','l'}),                mk({'t','h','r','e','a','d'}),
+        };
+        const auto lower = [](std::string s) {
+            for (auto& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            return s;
+        };
+        // Whole-word matching: "remembers" carries no "ember", "threading" no "thread" — the ban
+        // is about the words, and honest prose that happens to contain them is not a leak.
+        const auto carries = [&](const std::string& s) {
+            const std::string ls = lower(s);
+            const auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+            for (const std::string& b : banned) {
+                size_t at = 0;
+                bool hit = false;
+                while ((at = ls.find(b, at)) != std::string::npos) {
+                    const bool word_start = at == 0 || !alnum(ls[at - 1]);
+                    const bool word_end = at + b.size() >= ls.size() || !alnum(ls[at + b.size()]);
+                    if (word_start && word_end) { hit = true; break; }
+                    ++at;
+                }
+                chk(!hit, "no whole-word marker in: " + s);
+            }
+        };
+        for (const auto& n : names) carries(n);
+
+        for (const auto& n : names) {
+            dd::ui::Theme t;
+            chk(dd::ui::Theme::built_in(n, &t), std::string("built_in('") + n + "') resolves");
+            carries(t.response_label); carries(t.welcome); carries(t.goodbye); carries(t.agent_name);
+            for (const std::string& v : t.verbs) carries(v);
+            for (const auto& w : t.wings) { carries(w.first); carries(w.second); }
+            // A roster entry is measured before it leaves: text and the response lead both read
+            // on the palette's own ground.
+            chk(dd::ui::Theme::contrast(t.text, t.status_bg) >= 3.0,
+                std::string("text of '") + n + "' reads on its ground");
+            chk(dd::ui::Theme::contrast(t.response, t.status_bg) >= 3.0,
+                std::string("response hue of '") + n + "' reads on its ground");
+        }
+
+        // neural is the default palette: exactly the reconciled struct defaults.
+        dd::ui::Theme def; def.reconcile();
+        dd::ui::Theme n;
+        chk(dd::ui::Theme::built_in("neural", &n), "neural resolves");
+        chk(n.border == def.border && n.title == def.title && n.accent == def.accent &&
+            n.dim == def.dim && n.text == def.text && n.hot == def.hot && n.status_bg == def.status_bg &&
+            n.select_bg == def.select_bg && n.response == def.response && n.bg == def.bg &&
+            n.welcome == def.welcome && n.goodbye == def.goodbye,
+            "neural is the default palette");
+        // sable is the second shipped palette, end to end (reconcile is idempotent, so both
+        // sides measure the same).
+        dd::ui::Theme s2 = dd::ui::Theme::sable(); s2.reconcile();
+        dd::ui::Theme s1;
+        chk(dd::ui::Theme::built_in("sable", &s1), "sable resolves");
+        chk(s1.border == s2.border && s1.text == s2.text && s1.response == s2.response &&
+            s1.response_label == s2.response_label && s1.welcome == s2.welcome,
+            "built_in('sable') is sable()");
+        // An unknown name fails and leaves the out-param untouched.
+        dd::ui::Theme untouch;
+        const uint32_t probe = untouch.border;
+        chk(!dd::ui::Theme::built_in("no-such-skin", &untouch), "unknown name fails");
+        chk(untouch.border == probe, "unknown name leaves the out-param untouched");
+    }
+
+    // ---- grammar word lists survive the YAML typer ----
+    {
+        // true/false/null are words some languages spell; the loader must not lose them to the
+        // parser's own booleans, in an inline list or a block list.
+        auto set = dd::ui::GrammarSet::from_yaml(
+            "languages:\n"
+            "  js:\n"
+            "    keywords: [true, false, null, if, else]\n"
+            "  py:\n"
+            "    keywords:\n"
+            "      - True\n"
+            "      - False\n"
+            "      - None\n",
+            "typer-test");
+        const dd::ui::Grammar* js = set.find("js");
+        chk(js && js->keywords.size() == 5, "inline true/false/null/if/else all load");
+        if (js) {
+            bool has_t = false, has_f = false, has_n = false;
+            for (const auto& k : js->keywords) {
+                if (k == "true") has_t = true;
+                if (k == "false") has_f = true;
+                if (k == "null") has_n = true;
+            }
+            chk(has_t && has_f && has_n, "the booleans arrived as words");
+        }
+        const dd::ui::Grammar* py = set.find("py");
+        chk(py && py->keywords.size() == 3, "block-list True/False/None all load");
+    }
+
     if (g_fail) std::printf("%d FAILED\n", g_fail);
     else std::printf("ui: all passed (best kernels: %s)\n", best.c_str());
     return g_fail ? 1 : 0;

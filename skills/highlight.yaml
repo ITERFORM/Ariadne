@@ -24,9 +24,10 @@
 #   colors            per-token hues, overruled by the skin's own colors.code_*
 #
 # Words match as whole identifiers and are lowercased, so a macro written `println!` colours by its
-# identifier body and the `!` is punctuation. Lists are one line (`keywords: [a, b]`) or a block
-# list of `- a` lines: this YAML subset has no wrapped inline list, and a wrapped one swallows the
-# lines after it, so a file that wraps one silently loses every language written below it.
+# identifier body and the `!` is punctuation. Lists are one line (`keywords: [a, b]`), wrapped
+# across lines with the continuation indented deeper than the key, or a block list of `- a`
+# lines; a wrapped list folds back into one. Words the YAML typer would read as its own —
+# true, false, null and their spellings — are words here, not booleans.
 #
 # Every hue here is measured against the ground the skin paints before it is ever drawn. A hue that
 # cannot be shown on that ground is moved down the ladder toward the pole the ground is not, so it

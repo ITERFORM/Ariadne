@@ -175,6 +175,13 @@ struct Theme {
     // structure hues, bright leads, warm accents, muted recessives, and a surface ground
     // (bg). Selectable at runtime through set_theme().
     static Theme sable();
+    // The palettes this build carries without a file. Each is a complete Theme with the same
+    // field set, reconciled before it leaves here, so every one of them is readable on every
+    // screen. An unknown name leaves `out` untouched and returns false.
+    static bool built_in(const std::string& name, Theme* out);
+    // The names built_in() accepts, roster order. The skin file lookup uses the same names:
+    // a file in <home>/skins/ outranks a built-in of the same name; a built-in needs no file.
+    static const std::vector<std::string>& built_in_names();
     // The contrast pass, separate from parsing: a palette is measured whether it came from a skin
     // file or from the struct's own defaults, because the defaults are colours too and a shipped
     // hue this screen cannot show is the same defect as a skin that asks for one. Idempotent —

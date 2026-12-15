@@ -119,6 +119,49 @@ int main() {
         CHECK(t.get_int("after") == 1, "keys after the block survive");
     }
 
+    // Wrapped inline collections: a list or map that does not close on its line continues on the
+    // next, deeper-indented lines, and everything written below it survives.
+    {
+        Config t(parse_yaml(
+            "languages:\n"
+            "  cpp:\n"
+            "    keywords: [if, else, for, while,\n"
+            "               return, break]\n"
+            "    types: [int, char]\n"
+            "    block_comment: {open: \"/*\",\n"
+            "                    close: \"*/\"}\n"
+            "  rust:\n"
+            "    keywords: [fn, let]\n"
+            "after: 1\n"));
+        const Json* kw = t.get_list("languages.cpp.keywords");
+        CHECK(kw && kw->type == Json::Arr && kw->arr.size() == 6, "wrapped list carries all six words");
+        if (kw && kw->arr.size() == 6) {
+            bool has_ret = false, has_brk = false;
+            for (const auto& w : kw->arr)
+                if (w && w->type == Json::Str) {
+                    if (w->str == "return") has_ret = true;
+                    if (w->str == "break") has_brk = true;
+                }
+            CHECK(has_ret && has_brk, "the wrapped tail's words are in the list");
+        }
+        const Json* ty = t.get_list("languages.cpp.types");
+        CHECK(ty && ty->arr.size() == 2, "the key after a wrapped list survives");
+        CHECK(t.get_string("languages.cpp.block_comment.open") == "/*", "wrapped flow map opens");
+        CHECK(t.get_string("languages.cpp.block_comment.close") == "*/", "wrapped flow map closes");
+        CHECK(t.get_list("languages.rust.keywords") != nullptr, "the language after a wrapped list survives");
+        CHECK(t.get_int("after") == 1, "keys after the whole block survive");
+    }
+
+    // A `[` that never closes and whose next line is a sibling key at the same indent is no
+    // wrap: the value stays a string and the map keeps going. Pinned so the fold cannot widen.
+    {
+        Config t(parse_yaml(
+            "a:\n"
+            "  keywords: [if, else\n"
+            "  other: kept\n"));
+        CHECK(t.get_string("a.other") == "kept", "an unterminated list does not eat its sibling");
+    }
+
     if (failures == 0) {
         std::cout << "all config tests passed\n";
         return 0;

@@ -293,7 +293,7 @@ static int limbo_main(int argc, char** argv) {
 
 static void usage(FILE* f) {
     std::fputs(
-        "usage: ariadne [--home DIR | --config FILE | FILE] [-- message words...]\n"
+        "usage: ariadne [--home DIR | --config FILE | FILE] [--skin NAME] [-- message words...]\n"
         "       ariadne [--home DIR | --config FILE] --serve [HOST:]PORT   the agent as an OpenAI-compatible server\n"
         "       ariadne [--home DIR] --gateway [HOST:]PORT     the agent, its memory and model for paired phones (TLS)\n"
         "       ariadne [--home DIR] --pair [--name N] [--scopes LIST] [--host HOST:PORT] | --devices | --revoke ID\n"
@@ -435,7 +435,7 @@ void size(int& cols, int& rows) {
 
 }  // namespace term
 
-static const char* const kCommands[] = {"/help", "/tab", "/tools", "/turns", "/effort", "/reasoning", "/verbose", "/log", "/plan", "/context", "/rebase",
+static const char* const kCommands[] = {"/help", "/tab", "/tools", "/turns", "/effort", "/reasoning", "/skin", "/verbose", "/log", "/plan", "/context", "/rebase",
                                         "/resume", "/retry", "/clear", "/new", "/learn", "/interrupt", "/quit",
                                         "/mcp"};   // every live MCP server adds its own "/<server>" at boot
 
@@ -887,7 +887,7 @@ int main(int argc, char** argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);   // before any thread touches curl
     // `doctor` stays as a hidden alias: mazemaker's AFE units and installer still call it.
     if (argc >= 2 && (std::string(argv[1]) == "limbo" || std::string(argv[1]) == "doctor")) return limbo_main(argc, argv);
-    std::string home_flag, config_flag, init_from, serve_addr, gateway_addr, gw_action, gw_arg;
+    std::string home_flag, config_flag, skin_flag, init_from, serve_addr, gateway_addr, gw_action, gw_arg;
     dd::gateway::PairOptions pair_opt;
     bool init = false, init_rules = false, cron_tick = false;
     std::vector<std::string> msg_words;
@@ -911,6 +911,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--home") home_flag = value("--home");
         else if (a == "--config") config_flag = value("--config");
+        else if (a == "--skin") skin_flag = value("--skin");
         else if (a == "--init") init = true;
         else if (a == "--cron-tick") cron_tick = true;
         else if (a == "--rules") init_rules = true;
@@ -1072,8 +1073,16 @@ int main(int argc, char** argv) {
     const bool truecolor = ct && (std::strcmp(ct, "truecolor") == 0 || std::strcmp(ct, "24bit") == 0);
     const bool color = to_tty && !std::getenv("NO_COLOR");
 
-    const std::string skin = cfg.get_string("display.skin");
-    dd::ui::Scene scene(dd::ui::Theme::load((home.skins() / ((skin.empty() ? "neural" : skin) + ".yaml")).string()));
+    // A skin name resolves file first, then the build's own roster: <home>/skins/<name>.yaml
+    // outranks a built-in of the same name; a name with neither leaves the defaults, as before.
+    const std::string skin = skin_flag.empty() ? cfg.get_string("display.skin") : skin_flag;
+    const auto skin_file = home.skins() / ((skin.empty() ? "neural" : skin) + ".yaml");
+    dd::ui::Theme theme;
+    if (!skin.empty() && std::filesystem::exists(skin_file))
+        theme = dd::ui::Theme::load(skin_file.string());
+    else if (skin.empty() || !dd::ui::Theme::built_in(skin, &theme))
+        theme = dd::ui::Theme::load(skin_file.string());
+    dd::ui::Scene scene(std::move(theme));
     {   // verbosity: config, then DD_VERBOSE, then /verbose at runtime
         using dd::ui::Verbosity;
         std::string v = cfg.has("display.verbose") ? cfg.get_string("display.verbose") : "normal";
@@ -2382,7 +2391,7 @@ int main(int argc, char** argv) {
                 else scene.set_tab(static_cast<dd::ui::Tab>(t));
             } else if (cmd == "/help") {
                 scene.note("enter send · esc / ctrl-c interrupt · ↑↓ history · ctrl-←→ words · pgup/pgdn or wheel scroll (over the tools box: that list) · "
-                           "alt-1…4 / F1…F4 / click the border: tabs (ariadne, c++, agents, options) · ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /verbose quiet|normal|full  /context  /rebase  "
+                           "alt-1…4 / F1…F4 / click the border: tabs (ariadne, c++, agents, options) · ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /skin <name> (palette, live)  /verbose quiet|normal|full  /context  /rebase  "
                            "/resume  /retry (ask the last question again)  /tools [name] (what each tool is for)  /turns N  /plan  /clear (new session)  /learn  /mcp  /<server> [tool] [--help]  /interrupt  /quit\\n"
                            "/verbose quiet|normal|full (the deck AND the log)  /log off|error|warn|info|debug|full (the file alone; bare: level, path, counts)");
             } else if (cmd == "/learn") {
@@ -2529,6 +2538,29 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     effort_cmd(arg);
+                }
+            } else if (cmd == "/skin") {
+                // The roster is data this build carries; the skins directory is data the operator
+                // carries. Listing both is the whole command: switching is set_theme(), one call.
+                const std::string arg = trim_ws(p.substr(cmd.size()));
+                if (arg.empty()) {
+                    std::string names;
+                    for (const auto& n : dd::ui::Theme::built_in_names()) names += (names.empty() ? "" : " ") + n;
+                    std::string files;
+                    std::error_code ec;
+                    if (std::filesystem::is_directory(home.skins(), ec))
+                        for (const auto& e : std::filesystem::directory_iterator(home.skins(), ec))
+                            if (e.path().extension() == ".yaml") files += (files.empty() ? "" : " ") + e.path().stem().string();
+                    scene.note("skins: " + names + (files.empty() ? std::string() : "  |  files: " + files) +
+                               "\n/skin <name> switches now · display.skin in the config persists");
+                } else {
+                    dd::ui::Theme t;
+                    if (dd::ui::Theme::built_in(arg, &t)) {
+                        scene.set_theme(std::move(t));
+                        scene.note("skin: " + arg + " · display.skin in the config persists");
+                    } else {
+                        scene.note("no skin '" + arg + "' · /skin lists what this build knows");
+                    }
                 }
             } else if (cmd == "/clear" || cmd == "/new") {
                 if (running.load()) {
@@ -2753,7 +2785,7 @@ int main(int argc, char** argv) {
             if (is_command(typed) && typed.find(' ') == std::string::npos) {
                 const auto m = command_matches(typed);
                 if (m.size() == 1) {
-                    const bool takes_arg = m[0] == "/turns" || m[0] == "/effort" || m[0] == "/reasoning";
+                    const bool takes_arg = m[0] == "/turns" || m[0] == "/effort" || m[0] == "/reasoning" || m[0] == "/skin";
                     ed.buf = dd::ui::from_utf8(m[0] + (takes_arg ? " " : ""));
                     ed.cur = ed.buf.size();
                 }
