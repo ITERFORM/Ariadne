@@ -846,6 +846,46 @@ Theme Theme::sable() {
 
 namespace {
 
+// Sable fur: a warm espresso ground, structure in antiqued bronze, and the leads carry the
+// coat's silvered tips. Distinct on purpose from Theme::sable(), which stays behind the egg
+// door and is never handed out by name.
+Theme paint_sable() {
+    Theme t;
+    t.bg = rgb(0x0D0906);
+    t.status_bg = rgb(0x0D0906);
+    t.select_bg = rgb(0x2A1F12);
+    t.border = rgb(0x6E5636);
+    t.title = rgb(0xC9AE7E);
+    t.accent = rgb(0xE8DCC2);
+    t.input_rule = rgb(0x6E5636);
+    t.response = rgb(0xEFE6D2);
+    t.session_border = rgb(0x3A2C1A);
+    t.session_label = rgb(0xE8DCC2);
+    t.text = rgb(0xE3D9C6);
+    t.prompt = rgb(0xE3D9C6);
+    t.dim = rgb(0x6A5B48);
+    t.muted = rgb(0x9C8C74);
+    t.hot = rgb(0xF7F1E3);
+    t.label = rgb(0xC9AE7E);
+    t.gold = rgb(0xC9AE7E);
+    t.ok = rgb(0x8FB07E);
+    t.warn = rgb(0xD9A45A);
+    t.error = rgb(0xC97E6A);
+    t.code_kw = rgb(0xE8DCC2);
+    t.code_ty = rgb(0x8FB07E);
+    t.code_str = rgb(0xC9AE7E);
+    t.code_num = rgb(0xD9A45A);
+    t.code_cmt = rgb(0x6A5B48);
+    t.code_fn = rgb(0xEFE6D2);
+    t.diff_add = rgb(0x8FB07E);
+    t.diff_del = rgb(0xC97E6A);
+    t.diff_hunk = rgb(0xD9A45A);
+    t.diff_add_bg = rgb(0x141A0E);
+    t.diff_del_bg = rgb(0x261612);
+    t.diff_hunk_bg = rgb(0x241A0C);
+    return t;
+}
+
 // Cool blue-greys on a near-black ground; one accent hue, structure carried by the greys.
 Theme paint_slate() {
     Theme t;
@@ -1044,7 +1084,7 @@ bool Theme::built_in(const std::string& name, Theme* out) {
     Theme t;
     if (name == "neural") {
         // The struct defaults are the neural palette; there is nothing to paint over.
-    } else if (name == "sable") t = sable();
+    } else if (name == "sable") t = paint_sable();
     else if (name == "slate") t = paint_slate();
     else if (name == "amber") t = paint_amber();
     else if (name == "mint") t = paint_mint();

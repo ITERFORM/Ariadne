@@ -2170,14 +2170,13 @@ int main() {
             n.select_bg == def.select_bg && n.response == def.response && n.bg == def.bg &&
             n.welcome == def.welcome && n.goodbye == def.goodbye,
             "neural is the default palette");
-        // sable is the second shipped palette, end to end (reconcile is idempotent, so both
-        // sides measure the same).
-        dd::ui::Theme s2 = dd::ui::Theme::sable(); s2.reconcile();
+        // The roster's sable is the coat, not the secret: it must NOT be the egg palette.
+        dd::ui::Theme egg = dd::ui::Theme::sable(); egg.reconcile();
         dd::ui::Theme s1;
         chk(dd::ui::Theme::built_in("sable", &s1), "sable resolves");
-        chk(s1.border == s2.border && s1.text == s2.text && s1.response == s2.response &&
-            s1.response_label == s2.response_label && s1.welcome == s2.welcome,
-            "built_in('sable') is sable()");
+        chk(s1.border != egg.border && s1.text != egg.text &&
+            s1.response_label != egg.response_label && s1.welcome != egg.welcome,
+            "built_in('sable') is not the egg palette");
         // An unknown name fails and leaves the out-param untouched.
         dd::ui::Theme untouch;
         const uint32_t probe = untouch.border;
