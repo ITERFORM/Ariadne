@@ -191,6 +191,7 @@ private:
     void publish() const;                        // one publisher at a time: the worker in a turn, the caller between turns
     void emit() const;
     void watermark(bool turn_start);
+    void repoll_window(bool force = false);   // re-read /props, throttled: the server behind the URL may have changed under us
     bool rebase(const char* why);   // false: no room could be made, the history stands
     bool adopt(long pool, bool turn_start);
     void start_prep();
@@ -205,6 +206,7 @@ private:
     long prefix_tokens(double ratio) const;   // system prompt + tools array
     long epoch_tokens(const std::vector<ItemPtr>& base, double ratio) const;   // a new epoch, as the server counts it
     std::atomic<long> window_seen_{0};   // the window a refusal named, for a server that does not report it
+    long long last_repoll_ms_ = 0;       // when /props was last re-read, so the tick cannot storm it
     int skipped_gen_ = -1;   // the epoch whose rebase could not make room (said once)
 };
 

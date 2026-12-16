@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -283,13 +284,16 @@ long TapeEngine::window() const {
 
 // The fast layer is a budget inside the server's window, never past it: a server window cut below it (Strata's
 // --max-context) would put the hard mark where the server already refuses. A sixteenth stays free for the reply.
+// 0: the whole live window -- the watermarks then scale with whatever the server reports and follow it when the
+// server behind the URL changes. With the window unknown (no /props, no config, no refusal yet) there is no fast
+// layer and no mark: rebasing is then refusal-driven until the window is named.
 long TapeEngine::fast_layer() const {
     long f = cfg_.fast_layer_tokens;
+    if (f <= 0) f = window();
     if (f <= 0) return 0;
     if (const long w = window(); w > 0) f = std::min(f, w - w / 16);
     return f;
 }
-
 long TapeEngine::rebase_at() const {
     if (const long f = fast_layer(); f > 0) return static_cast<long>(static_cast<double>(f) * cfg_.hard);
     const long ctx = window();
@@ -467,7 +471,27 @@ void TapeEngine::begin_turn(const std::string& user_message) {
     emit();
 }
 
+// The server behind the URL is not necessarily the one that was there at boot: a model swap under a running
+// harness changes n_ctx, and a larger window never refuses, so nothing else would ever re-ask. Once a minute at
+// the watermark tick (and at once when a refusal lands), re-read /props; a probe that cannot reach the server
+// leaves the last good info alone, so a transient outage cannot lose the window.
+void TapeEngine::repoll_window(bool force) {
+    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!force && now - last_repoll_ms_ < 60000) return;
+    last_repoll_ms_ = now;
+    const long before = window();
+    ep_.probe();
+    const long after = window();
+    if (after > 0 && after != before) {
+        window_seen_.store(0, std::memory_order_relaxed);   // the live probe outranks anything a refusal named
+        note("server window " + (before > 0 ? thousands(before) + " → " : std::string("unknown → ")) +
+             thousands(after) + ": watermarks re-anchored (rebase at " + thousands(rebase_at()) + ")");
+    }
+}
+
 void TapeEngine::watermark(bool turn_start) {
+    repoll_window();
     // tokens as the server counted the last call, plus what this round's results add: at the ratio the server
     // measured on the tape (digits, escapes and code tokenize worse than prose), never under chars/4
     const long pending = static_cast<long>(static_cast<double>(tool_chars_) / 4.0 * std::max(1.0, render_.ratio()));
@@ -565,6 +589,7 @@ bool TapeEngine::rebase(const char* why) {
 bool TapeEngine::on_overflow(const std::string& error) {
     long prompt = 0, win = 0;
     if (!parse_overflow(error, &prompt, &win)) return false;
+    repoll_window(true);   // a refusal can mean the server changed under us: re-read /props before trusting either number
     if (win > 0) window_seen_.store(win, std::memory_order_relaxed);
     if (prompt > 0) tokens_ = prompt;
     tool_chars_ = 0;
