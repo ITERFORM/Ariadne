@@ -1645,6 +1645,20 @@ int main(int argc, char** argv) {
     if (learn_on) {
         dd::learn::ServiceOptions lo;
         lo.dir = home.learn();
+        // Local-first: if CWD is not the install dir, use a local ledger there (merge on exit)
+        // This avoids the single-writer flock contention when running multiple instances
+        const std::filesystem::path install_dir = ddcore::get_ariadne_home();
+        const std::filesystem::path cwd = std::filesystem::current_path();
+        if (cwd != install_dir) {
+            // CWD is a temp location — use local ledger there, merge into install's learn on exit
+            // Ensure the local dir exists before setting it
+            std::error_code ec;
+            std::filesystem::create_directories(cwd / "learn", ec);
+            if (!ec) {
+                lo.dir = cwd / "learn";
+                lo.main_dir = install_dir / "learn";
+            }
+        }
         lo.skills_root = home.skills();
         lo.overlay = learn_overlay;
         lo.project_dir = std::filesystem::current_path().string();
@@ -2908,6 +2922,17 @@ int main(int argc, char** argv) {
     if (busy()) {
         dd::tools::shell_kill_all();
         for (int i = 0; i < 10 && busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // Local-first: merge learnings into main ledger on clean exit
+    if (learner) {
+        std::string merge_err;
+        if (!learner->merge_on_exit(&merge_err)) {
+            // Merge failed (main busy or error) — log but don't fail
+            // PENDING_MERGE marker stays, next instance will retry
+            if (!merge_err.empty()) {
+                scene.note("learn: merge failed: " + merge_err + " (will retry on next exit)");
+            }
+        }
     }
     term::leave();
     term::show_stderr(saved_err);

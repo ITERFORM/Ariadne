@@ -17,7 +17,25 @@ std::unique_ptr<LearnService> LearnService::start(ServiceOptions opt, std::strin
     }
     std::unique_ptr<LearnService> s(new LearnService());
     s->opt_ = std::move(opt);
-    s->ledger_ = Ledger::open(s->opt_.dir, s->opt_.ledger, err);
+    // Local-first mode: if main_dir is set and different from dir, open local ledger
+    if (!s->opt_.main_dir.empty() && s->opt_.main_dir != s->opt_.dir) {
+        s->ledger_ = Ledger::open_local(s->opt_.dir, s->opt_.ledger, err);
+        if (!s->ledger_) {
+            // Local ledger failed — try main as fallback
+            s->ledger_ = Ledger::open(s->opt_.main_dir, s->opt_.ledger, err);
+        }
+    } else {
+        s->ledger_ = Ledger::open(s->opt_.dir, s->opt_.ledger, err);
+        // If main ledger is busy and we have a local dir, try local as fallback
+        if (!s->ledger_ && !s->opt_.main_dir.empty() && s->opt_.main_dir != s->opt_.dir) {
+            std::string local_err;
+            s->ledger_ = Ledger::open_local(s->opt_.main_dir, s->opt_.ledger, &local_err);
+            if (s->ledger_) {
+                // Local fallback succeeded — update dir to local for merge on exit
+                s->opt_.dir = s->opt_.main_dir;
+            }
+        }
+    }
     if (!s->ledger_) return nullptr;
     s->sink_ = std::make_shared<QueueSink>();
     s->overlay_ = s->opt_.overlay ? s->opt_.overlay : std::make_shared<LearnOverlay>();
@@ -168,6 +186,16 @@ void LearnService::run() {
     observer_->flush();
     curate();
     ledger_->sync();
+}
+
+bool LearnService::merge_on_exit(std::string* err) {
+    if (!ledger_) return true;  // nothing to merge
+    if (!ledger_->has_pending_merge()) return true;  // not local-first
+    if (opt_.main_dir.empty()) {
+        if (err) *err = "no main_dir set for merge";
+        return false;
+    }
+    return ledger_->merge_into_main(opt_.main_dir, err);
 }
 
 }  // namespace learn
