@@ -1783,6 +1783,16 @@ int main() {
         chk(o.ansi.find(o.kw) == std::string::npos, "a failed call keeps its error colour");
         o = card("run_terminal", R"({"cmd":"make test"})", py_out);
         chk(o.ansi.find(o.kw) == std::string::npos, "a command that names no file says no language");
+        // A read_file result carries its own numbered lines: the path rides the first line, so a
+        // read of a .py colours as python even though the call's path argument is not a plain file.
+        o = card("read_file", R"({"path":"src/app.py"})", R"({"content":"     1|def f():\n     2|    return 1\n"})");
+        chk(o.ansi.find(o.kw) != std::string::npos, "read_file's numbered lines name their language");
+        // A result that carries its own fences colours them: a body with a ```json fence is JSON,
+        // and the fence's language colours the rows inside it (the key `a` is a member name).
+        o = card("run_terminal", R"({"cmd":"cat data.json"})",
+                 R"({"exit":0,"stdout":"```json\n{\"a\": 1}\n```\n"})");
+        chk(o.ansi.find("a") != std::string::npos && o.ansi.find(o.kw) == std::string::npos,
+            "a result's own fence colours its body (json, not python)");
     }
 
     {   // a shell call's command colours in the shell's grammar -- the operator's ask: echo, grep and the
@@ -2025,6 +2035,29 @@ int main() {
             const auto narrow = rows(md("| head one | head two |\n|---|---|\n| alpha beta gamma | delta epsilon |", 16));
             chk(narrow[0] == "head one: alpha" && narrow[1] == "beta gamma", "md: a table with no room becomes records");
             chk(rows(md("| a \\| b | `c|d` |\n|---|---|\n| 1 | 2 |"))[1] == "│ a | b │ c|d │", "md: an escaped pipe and a pipe in code stay in their cell");
+        }
+        {   // streaming tables: a head that could start a table is held, not painted as a table
+            // a stream mid-head: the delimiter may still arrive, so the head is held (raw pipe row)
+            const MdOut o1 = md("| name | type | description |\n", 60, true);
+            chk(rows(o1)[0] == "| name | type | description |",
+                "md: a stream mid-head holds the head, paints raw pipes");
+            // the delimiter arrives: the table is confirmed but body has not, so still held
+            const MdOut o2 = md("| name | type | description |\n|---|---|---|\n", 60, true);
+            chk(rows(o2)[0] == "| name | type | description |",
+                "md: head + delimiter without body still holds");
+            // the body arrives: the table is whole, everything paints
+            const MdOut o3 = md("| name | type | description |\n|---|---|---|\n| alice | human | one |\n", 60, true);
+            const auto r3 = rows(o3);
+            chk(r3.size() == 5 && r3[3].find("alice") != std::string::npos,
+                "md: a whole table paints head, delimiter, body, bottom");
+            // a head that never gets a delimiter is prose, not a table
+            const MdOut o4 = md("here is the plan:\n", 60, true);
+            chk(rows(o4)[0] == "here is the plan:", "md: a colon line is prose, not held");
+        }
+        {   // a delimiter row with no columns is not a table
+            const auto r = rows(md("| a |\n| |\n| b |", 30));
+            chk(r.empty() || r[0].find("╭") == std::string::npos,
+                "md: an empty delimiter cell is not a table");
         }
         {   // fenced code: boxed, titled, its own badge, copies the code without the fence
             const MdOut o = md("Run:\n\n```python\ndef f():\n    return 1\n```\nafter", 30);

@@ -8,6 +8,7 @@
 #include "dd/ui_simd.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2312,6 +2313,21 @@ ResultCode result_code(const std::string& tool, const std::string& args, const s
         if (const std::string e = ext_of(arg("path")); !e.empty()) rc.lang = set.find(e);
         return rc;
     }
+    if (tool == "read_file") {   // a numbered read: the path rides the first line, "     3|const ..."
+        const size_t bar = body.find('|');
+        if (bar != std::string::npos && bar > 0 &&
+            std::all_of(body.begin(), body.begin() + static_cast<long>(bar),
+                        [](char ch) { return std::isspace(static_cast<unsigned char>(ch)) != 0; })) {
+            std::string p;
+            for (char ch : body.substr(0, bar)) {
+                if (ch == '\n') break;
+                p += ch;
+            }
+            if (!p.empty())
+                if (const std::string e = ext_of(p); !e.empty()) rc.lang = set.find(e);
+        }
+        return rc;
+    }
     if (tool == "run_terminal") {
         static const char* const readers[] = {"cat", "sed", "head", "tail", "nl", "bat", "batcat", "less", "more", "tac"};
         static const char* const greps[] = {"grep", "egrep", "fgrep", "rg", "ag", "ack"};
@@ -2533,11 +2549,13 @@ Canvas Scene::render(const Entry& e, int w, std::vector<CopySpot>* spots) const 
             c.text(2, ry++, "◂", Style{err ? th_.error : th_.ok, kNone, kBold});
             CodeCtx res_ctx;
             res_ctx.diff_body = looks_like_diff(f.body);
-            const bool res_code = res_ctx.diff_body || f.body.find("```") != std::string::npos;
+            const bool fenced = f.body.find("```") != std::string::npos;
             const Style base{err ? th_.error : th_.text};
             // A result the call says is code (a file it read, a grep's rows, JSON) colours like a
             // fence of that language. A failed call keeps the error colour: that is its message.
-            const ResultCode rc = res_code || err ? ResultCode{} : result_code(e.name, e.text, f.body, grammars_);
+            const ResultCode rc = fenced || err ? ResultCode{} : result_code(e.name, e.text, f.body, grammars_);
+            // A body that carries its own fences colours them; a bare patch still keeps its rows.
+            const bool res_rows = res_ctx.diff_body && !fenced;
             CodeCtx lang_ctx;
             lang_ctx.fence = true;
             lang_ctx.set = &grammars_;
@@ -2545,8 +2563,8 @@ Canvas Scene::render(const Entry& e, int w, std::vector<CopySpot>* spots) const 
             const Style mut{th_.muted}, sep{th_.dim};
             for (size_t k = 0; k < rlines.size(); ++k) {
                 const int y = ry + static_cast<int>(k);
-                if (res_code) { paint_row(c, 4, y, rlines[k], th_, res_ctx, base, w - 8); continue; }
-                if (!rc.lang && !rc.grep) { c.text(4, y, rlines[k], base); continue; }
+                if (res_rows) { paint_row(c, 4, y, rlines[k], th_, res_ctx, base, w - 8); continue; }
+                if (!rc.lang && !rc.grep && !fenced) { c.text(4, y, rlines[k], base); continue; }
                 std::string row = rlines[k];
                 int x = 4;
                 if (k == 0) {
@@ -2555,6 +2573,8 @@ Canvas Scene::render(const Entry& e, int w, std::vector<CopySpot>* spots) const 
                         row = row.substr(p);
                     }
                 }
+                if (fenced) { paint_row(c, x, y, row, th_, res_ctx, base, std::max(0, w - 4 - x)); continue; }
+                if (!rc.lang && !rc.grep) { c.text(x, y, row, base); continue; }
                 if (rc.grep) {
                     if (const GrepRow g = grep_row(row); g.ok) {
                         if (g.path_end) {
