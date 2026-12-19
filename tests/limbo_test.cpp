@@ -248,9 +248,9 @@ int main() {
                 const int c = ::accept(lfd, nullptr, nullptr);
                 if (c < 0) return;
                 char buf[1024];
-                (void)::read(c, buf, sizeof buf);
+                if (::read(c, buf, sizeof buf) < 0) {}
                 const char* resp = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok";
-                (void)::write(c, resp, std::strlen(resp));
+                if (::write(c, resp, std::strlen(resp)) < 0) {}
                 ::close(c);
             }
         });
