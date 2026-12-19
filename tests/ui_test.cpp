@@ -393,6 +393,29 @@ int main() {
         chk(!s.sidebar_hidden(), "options: and it comes back");
     }
 
+    // ---- options: the skin slider cycles the roster and tells the owner (wired as the app wires it) ----
+    {
+        Scene s{Theme{}};
+        s.skin_roster_ = {"neural", "sable", "slate", "amber", "mint", "graphite", "paper"};
+        std::string seen;
+        s.on_skin = [&](const std::string& n) { seen = n; };
+        s.set_tab(Tab::Options);
+        s.present(140, 40, true);
+        bool listed = false, windowed = false;
+        for (int y = 0; y < 40; ++y) {
+            const std::string r = s.row_text(y);
+            if (r.find("skin") != std::string::npos && r.find("neural") != std::string::npos) listed = true;
+            if (r.find("neural") != std::string::npos && r.find("▸") != std::string::npos) windowed = true;
+        }
+        chk(listed, "options: the skin row shows the palette rail");
+        chk(windowed, "options: a long rail is windowed, not printed whole");
+        for (int i = 0; i < 4; ++i) s.options_move(+1);   // down to the skin row
+        s.options_change(+1);
+        chk(seen == "sable" && s.skin_cur_ == 1, "options: the slider steps the roster and tells the owner");
+        for (int i = 0; i < 6; ++i) s.options_change(+1);   // all the way around the rail
+        chk(seen == "neural" && s.skin_cur_ == 0, "options: and wraps");
+    }
+
     // ---- agents: every child is on the wall, tiled, and a tile zooms ----
     {
         Scene s{Theme{}};

@@ -295,14 +295,18 @@ long TapeEngine::fast_layer() const {
         // every client, so a per-slot window overstates what this session may fill — prewarm fired
         // exactly when the pool could no longer hold the next epoch (Admit::NoRoom). Scale to what is
         // ours: the pool minus what other clients hold (their slots are in the probe's /slots reading),
-        // split over the two slots this session may occupy (main now, the sidekick's prime next epoch).
+        // minus what the sidekick actually holds — the prime is this session's only second copy, and
+        // start_prep() skips it when the free pool cannot hold the epoch, so an empty sidekick leaves
+        // the whole window to the tape instead of a flat half of the pool.
         const Endpoint::PoolSnapshot& snap = ep_.pool_snapshot();
         if (snap.live) {
-            long others = 0;
-            for (const auto& sl : snap.slots)
-                if (sl.first != ep_.main_slot() && sl.first != ep_.sidekick_slot()) others += sl.second;
+            long others = 0, side = 0;
+            for (const auto& sl : snap.slots) {
+                if (sl.first == ep_.sidekick_slot()) side = sl.second;
+                else if (sl.first != ep_.main_slot()) others += sl.second;
+            }
             const long mine = std::max(0L, snap.positions - others);
-            f = std::min(f, ep_.multi_slot() ? mine / 2 : mine);
+            f = std::min(f, ep_.multi_slot() ? std::max(0L, mine - side) : mine);
         }
     }
     if (f <= 0) return 0;
@@ -561,11 +565,18 @@ bool TapeEngine::adopt(long pool, bool turn_start) {
     if (p->snapshot_len <= items.size()) merged.insert(merged.end(), items.begin() + static_cast<long>(p->snapshot_len), items.end());
     const size_t before = items.size();
     session_->replace(std::move(merged));
-    if (p->slot >= 0 && ep_.multi_slot() && p->slot != ep_.main_slot()) {
-        const int old = ep_.main_slot();
-        ep_.promote(p->slot);
-        const bool erased = ep_.erase(old);
-        note("main moved to the prewarmed slot " + std::to_string(p->slot) + (erased ? ", old epoch erased" : ""));
+    if (p->slot >= 0 && ep_.multi_slot()) {
+        // Only a warmed prime takes main over: moving onto a slot the prime never filled trades
+        // main's prefix cache for nothing. A failed or skipped prime can leave partial rows there —
+        // erase those and let main keep its cache; the epoch re-prefills with a partial hit.
+        if (p->warmed && p->slot != ep_.main_slot()) {
+            const int old = ep_.main_slot();
+            ep_.promote(p->slot);
+            const bool erased = ep_.erase(old);
+            note("main moved to the prewarmed slot " + std::to_string(p->slot) + (erased ? ", old epoch erased" : ""));
+        } else if (!p->warmed && p->slot != ep_.main_slot()) {
+            ep_.erase(p->slot);
+        }
     }
     drop_pending_ = ep_.single_sequence();
     if (router_) router_->on(know::Rebased{session_->generation(), question_});
@@ -1034,7 +1045,8 @@ void TapeEngine::start_prep() {
         auto p = std::make_unique<Prep>();
         bool recalled = false;
         p->base = retrieval_base(snapshot, sid, &recalled, ratio, ids, plan, plan_rev);
-        if (high_at() > 0 && epoch_tokens(p->base, ratio) >= high_at()) {   // no room to make: nothing to warm
+        const long next_tokens = epoch_tokens(p->base, ratio);
+        if (high_at() > 0 && next_tokens >= high_at()) {   // no room to make: nothing to warm
             note("⟲ prewarm dropped: the next epoch would not land under the high watermark");
             prep_running_.store(false);
             return;
@@ -1042,6 +1054,7 @@ void TapeEngine::start_prep() {
         p->snapshot_len = snapshot.size();
         p->generation = gen;
         p->slot = slot;
+        std::string cold;   // why the prime did not land, for the note below
         if (!prep_cancel_.load()) {
             // exactly what main sends at the next turn start: the system prompt,
             // the tools array, the epoch render (the question is not current then)
@@ -1058,10 +1071,18 @@ void TapeEngine::start_prep() {
             if (ep_.info().vision_known && !ep_.info().vision) core::drop_image_parts(msgs);
             core::Json body = llm_.body(msgs, deck_.definitions());
             if (slot >= 0) core::obj_set(body, "id_slot", core::json_num(slot));
-            p->warmed = llm_.prime(std::move(body), &prep_cancel_, 900000);
+            // The prime is the pool's second copy: skip it when the free pool cannot hold the epoch.
+            // Limbo would answer Admit::NoRoom and main would cold-reprefill either way — the built
+            // epoch still lands at the next turn start, and main keeps its prefix cache where it is.
+            const Endpoint::PoolSnapshot& snap = ep_.pool_snapshot();
+            if (snap.live && snap.free > 0 && snap.free < next_tokens)
+                cold = "prime skipped: free pool " + thousands(snap.free) + " < next epoch " + thousands(next_tokens);
+            else
+                p->warmed = llm_.prime(std::move(body), &prep_cancel_, 900000);
         }
         if (!prep_cancel_.load()) {
-            note(std::string("⟲ next epoch ") + (p->warmed ? "prewarmed" : "built (warming failed)") + ": " +
+            note(std::string("⟲ next epoch ") +
+                 (p->warmed ? "prewarmed" : cold.empty() ? "built (warming failed)" : "built (" + cold + ")") + ": " +
                  std::to_string(snapshot.size()) + " → " + std::to_string(p->base.size()) + " messages" +
                  (recalled ? " · recall in" : ""));
             delete ready_.exchange(p.release());

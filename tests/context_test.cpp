@@ -910,6 +910,55 @@ int main() {
         chk(roomy.stats().fast_layer == 65536, "a window above the layer changes nothing");
     }
 
+    {   // fast layer against a live pool: the reservation is the sidekick's actual holding, not a flat half
+        tools::ToolRegistry reg;
+        add_tool(reg, "read_file", "", true);
+        ToolDeck deck(reg, tools::ToolSearchConfig::from_raw(core::json_obj({{"enabled", jsp(core::json_str("off"))}})));
+        deck.arrange({"read_file"});
+        agent::HttpLLM llm;
+        EngineConfig cfg;
+        cfg.fast_layer_tokens = 0;   // follow the server
+        cfg.low = 0.7, cfg.high = 0.88, cfg.hard = 0.95;
+        // fake limbo: window 142,000, pool 144,128; main is slot 1 (57,484 held), the sidekick is slot 0,
+        // another client holds slot 3 — probe() clamps main to a real slot id
+        auto setup = [](Endpoint& ep, long side_tokens, long other_tokens) {
+            ep.http_get = [side_tokens, other_tokens](const std::string& url, long) {
+                net::Response r;
+                r.status = 200;
+                if (url == "http://127.0.0.1:9/props")
+                    r.body = "{\"default_generation_settings\":{\"n_ctx\":142000},\"total_slots\":7,\"build_info\":\"limbo-test\","
+                             "\"pool\":{\"positions\":144128,\"free_positions\":90000,\"used_pages\":8,\"shared_pages\":0,\"page\":256,\"copies\":0}}";
+                else if (url == "http://127.0.0.1:9/slots")
+                    r.body = "[{\"id\":0,\"n_prompt_tokens\":" + std::to_string(side_tokens) + "},"
+                             "{\"id\":1,\"n_prompt_tokens\":57484},"
+                             "{\"id\":3,\"n_prompt_tokens\":" + std::to_string(other_tokens) + "}]";
+                else r.body = "{}";
+                return r;
+            };
+            ep.probe();
+        };
+        {   // empty sidekick, no other clients: the whole window, minus the reply reserve
+            Endpoint ep("http://127.0.0.1:9/v1");
+            setup(ep, 0, 0);
+            TapeEngine eng(cfg, "sys", ep, std::make_shared<Maze>(""), nullptr, deck, llm, tmp_dir("spill"));
+            const TapeStats st = eng.stats();
+            chk(st.fast_layer == 133125, "pool scale: an empty sidekick leaves the window to the tape (" + std::to_string(st.fast_layer) + ")");
+            chk(st.rebase_at == 126468, "pool scale: the hard mark follows the window (" + std::to_string(st.rebase_at) + ")");
+        }
+        {   // the sidekick holds 20k: that is what is reserved, the rest is the tape's
+            Endpoint ep("http://127.0.0.1:9/v1");
+            setup(ep, 20000, 0);
+            TapeEngine eng(cfg, "sys", ep, std::make_shared<Maze>(""), nullptr, deck, llm, tmp_dir("spill"));
+            chk(eng.stats().fast_layer == 124128, "pool scale: the sidekick's actual holding is reserved");
+        }
+        {   // another client holds 30k: it pays its own rent
+            Endpoint ep("http://127.0.0.1:9/v1");
+            setup(ep, 0, 30000);
+            TapeEngine eng(cfg, "sys", ep, std::make_shared<Maze>(""), nullptr, deck, llm, tmp_dir("spill"));
+            chk(eng.stats().fast_layer == 114128, "pool scale: other clients' slots are subtracted");
+        }
+    }
+
     {   // results are counted at the ratio the server measured: a round that fits as chars/4 can still not fit
         tools::ToolRegistry reg;
         add_tool(reg, "read_file", "", true);
@@ -1233,7 +1282,8 @@ int main() {
         }
     }
 
-    // ---- the pool drives the watermarks: the fast layer is half of what this client holds, not the window ----
+    // ---- the pool drives the watermarks: the fast layer is what this client actually holds — the window
+    // minus the reply reserve, minus other clients' slots, minus what the sidekick actually holds ----
     {
         auto run = [](int n_slots, long stranger_tokens) {
             tools::ToolRegistry reg;
@@ -1270,11 +1320,12 @@ int main() {
             eng.begin_turn("q");   // the turn's watermark tick repolls the server and measures the pool
             return eng.stats().fast_layer;
         };
-        // both slots are this client's: nobody else holds the pool → the layer is half of all of it
-        chk(run(2, 0) == 131072 / 2, "the fast layer is half of the pool when this client holds all of it");
-        // two stranger slots hold 50k of the 131072 → the layer is half of what is left
-        chk(run(4, 25000) == (131072 - 50000) / 2,
-            "the fast layer is half of the pool minus what the other clients' slots hold");
+        // both slots are this client's and the sidekick is empty: nothing to reserve → the whole window
+        // minus the reply reserve binds, not half of anything
+        chk(run(2, 0) == 131077 - 131077 / 16, "the fast layer is the whole window minus the reserve when the sidekick holds nothing");
+        // two stranger slots hold 50k of the 131072 → the layer is what is left of the pool
+        chk(run(4, 25000) == 131072 - 50000,
+            "the fast layer is the pool minus what the other clients' slots hold");
     }
 
     // ---- watermark reclaim: under pressure, idle slots that are not this session's main -- residue from

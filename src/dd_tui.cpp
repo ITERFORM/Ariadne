@@ -2027,6 +2027,30 @@ int main(int argc, char** argv) {
         scene.set_info(info);
     }
     scene.on_verbosity = pair_log_level;
+    // The skin slider rides the Options tab: the roster is the build's palettes plus any file the
+    // operator carries; applying one resolves file first, then the roster — the boot's own order.
+    {
+        for (const auto& n : dd::ui::Theme::built_in_names()) scene.skin_roster_.push_back(n);
+        std::error_code ec;
+        if (std::filesystem::is_directory(home.skins(), ec))
+            for (const auto& e : std::filesystem::directory_iterator(home.skins(), ec))
+                if (e.path().extension() == ".yaml") {
+                    const std::string n = e.path().stem().string();
+                    if (std::find(scene.skin_roster_.begin(), scene.skin_roster_.end(), n) == scene.skin_roster_.end())
+                        scene.skin_roster_.push_back(n);
+                }
+        const std::string cur = cfg.get_string("display.skin");
+        const auto it = std::find(scene.skin_roster_.begin(), scene.skin_roster_.end(), cur);
+        scene.skin_cur_ = !cur.empty() && it != scene.skin_roster_.end() ? static_cast<int>(it - scene.skin_roster_.begin()) : 0;
+        scene.on_skin = [&](const std::string& name) {
+            if (name.empty()) return;
+            const auto f = home.skins() / (name + ".yaml");
+            dd::ui::Theme t;
+            if (std::filesystem::exists(f)) t = dd::ui::Theme::load(f.string());
+            else if (!dd::ui::Theme::built_in(name, &t)) return;
+            scene.set_theme(std::move(t));
+        };
+    }
     EngineWatch engine_watch;
     engine_watch.start(base_url);
     for (const auto& e : boot_errors) scene.error(e);
