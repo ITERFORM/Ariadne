@@ -36,6 +36,15 @@ struct ServerInfo {
     int slots = 1;
     long n_ctx = 0;
     std::string chat_template, build, model;
+    // The live shared K/V pool, when the server reports one (limbo does; llama-server and Strata do not).
+    // positions: what the pool holds for ALL slots and ALL clients; free: how much no slot has taken.
+    long pool_positions = 0;
+    long pool_free = 0;
+    // Whether the server takes image parts (limbo: --mmproj open, rows recipe, placeholder present).
+    // vision_known false: the server never answered the field — behave as before and let the server's
+    // own media policy decide; true: the wire adapts to what the server can actually do.
+    bool vision = false;
+    bool vision_known = false;
 };
 
 class Endpoint {
@@ -46,6 +55,9 @@ public:
 
     // GET used by probe() and slots(); tests replace it.
     std::function<net::Response(const std::string& url, long timeout_ms)> http_get;
+
+    // POST used by erase(); tests replace it the same way, so a watermark reclaim is observable.
+    std::function<net::Response(const std::string& url, const std::string& body, long timeout_ms)> http_post;
 
     const ServerInfo& probe();                   // /props + /slots; a private host stays remote unless /props answers like llama-server
     const ServerInfo& info() const { return info_; }
@@ -67,6 +79,15 @@ public:
     // Main's tokens plus what the sidekick still holds: under a unified KV
     // cache both share the fast layer.
     long pool_tokens(long main_tokens) const;
+    // The live pool as of the last probe(): what it holds, what is free, and what the sidekick slot
+    // held then. Filled by probe() from the same reads; the watermarks read it so their numbers are
+    // the server's, not an estimate. live false: the server reports no pool — fall back to the tape.
+    struct PoolSnapshot {
+        long positions = 0, free = 0;
+        bool live = false;
+        std::vector<std::pair<int, long>> slots;   // id → tokens held at probe time; the sidekick is resolved at read time
+    };
+    const PoolSnapshot& pool_snapshot() const { return pool_; }
     bool erase(int slot) const;                  // needs --slot-save-path on llama-server
     // A one-conversation Strata keeps the epoch it moved away from parked (~2 GB
     // at 33k tokens): drop it once the new epoch has answered. Fire-and-forget.
@@ -85,6 +106,7 @@ private:
     std::string base_url_, root_, candidate_;   // candidate_: a private host's root, adopted once it answers like llama-server
     ServerInfo info_;
     std::atomic<int> main_{1};   // a prewarm thread reads it while main may be promoted
+    PoolSnapshot pool_;          // written by probe() (engine thread), read by the watermarks
 };
 
 inline constexpr const char* kThinkingBudgetMessage = "\n\nThinking budget reached. Act on what is known now.\n";

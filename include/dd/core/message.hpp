@@ -73,5 +73,13 @@ std::size_t collapse_system_messages(std::vector<Message>& msgs);
 // digest — and the digest is the recovery path back to the file.
 void extract_tool_images(Message& m);
 
+// Strip image parts for a server that cannot decode them (its /props says so): the wire
+// would carry data URLs the server 400s on, or silently mis-renders. Works on a copy — the
+// transcript keeps its ImageRefs, so a restart of the server with vision re-arms them without
+// a re-read of the files. Each message that loses images gets an omission marker appended to
+// its text, so the model knows a picture was there and where its digest lives (the text side
+// extract_tool_images left). Returns how many image parts were dropped (0 = nothing to do).
+std::size_t drop_image_parts(std::vector<Message>& msgs);
+
 }  // namespace core
 }  // namespace dd

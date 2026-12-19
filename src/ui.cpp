@@ -2904,10 +2904,13 @@ bool Scene::wheel(int rows) {
 }
 
 namespace {
-constexpr int kOptCount = 4;
+constexpr int kOptBase = 4;   // verbosity, reasoning, sidebar, agents; the skin row joins when the owner wires a roster
 }
 
-void Scene::options_move(int d) { opt_sel_ = ((opt_sel_ + d) % kOptCount + kOptCount) % kOptCount; }
+void Scene::options_move(int d) {
+    const int n = kOptBase + (skin_roster_.empty() ? 0 : 1);
+    opt_sel_ = ((opt_sel_ + d) % n + n) % n;
+}
 
 void Scene::options_change(int d) {
     auto step = [d](int v, int n) { return ((v + d) % n + n) % n; };
@@ -2929,6 +2932,12 @@ void Scene::options_change(int d) {
         invalidate_all();
         break;
     case 3: agents_view_ = step(agents_view_, 2); break;
+    case 4: {
+        if (skin_roster_.empty()) break;
+        skin_cur_ = step(skin_cur_, static_cast<int>(skin_roster_.size()));
+        if (on_skin) on_skin(skin_roster_[static_cast<size_t>(skin_cur_)]);
+        break;
+    }
     default: break;
     }
 }
@@ -2937,7 +2946,7 @@ void Scene::paint_options(Frame& f, int x, int y, int w, int h) const {
     const Style mut{th_.muted}, val{th_.text}, lab{th_.label};
     f.text(x, y, clip("↑↓ choose · ←→ or enter changes · click a row · alt-1…4 or F1…F4 switch tabs", w), mut);
     struct Opt { const char* name; std::vector<std::string> choices; int cur; const char* help; };
-    const std::vector<Opt> opts = {
+    std::vector<Opt> opts = {
         {"verbosity", {"off", "normal", "on"}, verb_ == Verbosity::Minimal ? 0 : verb_ == Verbosity::Normal ? 1 : 2,
          "cards fold to a glance · the default glance · full arguments, results and accounting (the log level follows)"},
         {"reasoning", {"tail", "full", "hide"}, view_ == ReasonView::Tail ? 0 : view_ == ReasonView::Full ? 1 : 2,
@@ -2945,6 +2954,8 @@ void Scene::paint_options(Frame& f, int x, int y, int w, int h) const {
         {"sidebar", {"auto", "hidden"}, sidebar_off_ ? 1 : 0, "the session panel on the right, when the terminal is wide enough"},
         {"agents", {"tiles", "list"}, agents_view_, "the Agents tab: a wall of tiles, or one row per agent"},
     };
+    if (!skin_roster_.empty())
+        opts.push_back({"skin", skin_roster_, skin_cur_, "the palette, live — the switch /skin <name> makes"});
     opt_y0_ = y + 2;
     opt_n_ = static_cast<int>(opts.size());
     for (size_t i = 0; i < opts.size(); ++i) {
@@ -2954,11 +2965,20 @@ void Scene::paint_options(Frame& f, int x, int y, int w, int h) const {
         f.text(x, ry, sel ? "▸" : " ", Style{th_.hot, kNone, kBold});
         f.text(x + 2, ry, opts[i].name, sel ? Style{th_.text, kNone, kBold} : lab);
         int cx = x + 16;
-        for (size_t c = 0; c < opts[i].choices.size(); ++c) {
+        const std::vector<std::string>& ch = opts[i].choices;
+        size_t lo = 0, hi = ch.size();
+        if (ch.size() > 4) {   // a slider shows its neighbourhood, not the whole rail
+            const int c = std::max(0, std::min(opts[i].cur, static_cast<int>(ch.size()) - 1));
+            lo = static_cast<size_t>(c >= 2 ? c - 2 : 0);
+            hi = std::min(ch.size(), lo + 4);
+        }
+        if (lo > 0) { f.text(cx, ry, "◂", mut); cx += 2; }
+        for (size_t c = lo; c < hi; ++c) {
             const bool on = static_cast<int>(c) == opts[i].cur;
-            const std::string chip = " " + opts[i].choices[c] + " ";
+            const std::string chip = " " + ch[c] + " ";
             cx += f.text(cx, ry, chip, on ? Style{th_.status_bg, th_.accent, kBold} : mut) + 1;
         }
+        if (hi < ch.size()) f.text(cx, ry, "▸", mut);
         f.text(x + 16, ry + 1, clip(opts[i].help, w - 16), Style{th_.dim});
     }
     const int ay = y + 2 + static_cast<int>(opts.size()) * 3 + 1;

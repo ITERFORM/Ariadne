@@ -535,6 +535,12 @@ public:
     bool animating() const;   // something on screen moves by itself: the frame rate stays up
     // Set by the owner: the display level and the log level move together (as /verbose does).
     std::function<void(Verbosity)> on_verbosity;
+    // The skin slider (Options tab): the roster in cycle order, the current index, and the owner's
+    // apply callback. The owner fills these once at startup; options_change() cycles the row and
+    // calls on_skin with the new name — file skin first, then the build's roster, the boot's order.
+    std::vector<std::string> skin_roster_;
+    int skin_cur_ = 0;
+    std::function<void(const std::string&)> on_skin;
     bool sidebar_hidden() const { return sidebar_off_; }
 
     // Drop every cached card block: geometry changed around the cards, so
