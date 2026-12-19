@@ -179,6 +179,10 @@ private:
     std::thread prep_thread_;
 
     long window() const;       // what the server holds: /props, else the config's, else what a refusal told
+    // The wire copy of a payload: images out when the server's /props says it cannot decode
+    // them (vision_known && !vision). The tape keeps its ImageRefs, so a restart with vision
+    // re-arms them without re-reading any file.
+    std::vector<core::Message> ship(std::vector<core::Message> msgs) const;
     long fast_layer() const;   // compression.fast_layer_tokens, never past the window
     long rebase_at() const;
     long high_at() const;

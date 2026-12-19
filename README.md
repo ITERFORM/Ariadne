@@ -223,6 +223,7 @@ This avoids treating the entire conversation history as indispensable working ma
 - **No mandatory summarization dependency.** The rebase path does not require a generated conversation summary.
 - **Protect active work.** Older complete tool groups yield before the newest working group.
 - **Account for truncation.** Context and tool-output cuts are observable, not silent.
+- **Endpoint capabilities are read, not assumed.** Image parts ride the wire only where the server's `/props` says it decodes them; elsewhere they are dropped with a marker in the message itself, and the tape keeps its image references, so a restart with vision re-arms them without a re-read. Compression watermarks scale against the KV pool the server reports — the engine's real shared cache — not a fixed token guess.
 - **Separate memory from machine state.** Live commands describe the current environment; external memory describes previous experience.
 
 ### Prefix reuse in practice

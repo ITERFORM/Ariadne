@@ -1192,6 +1192,166 @@ int main() {
             lo.probe();
             chk(!asked.empty() && asked[0] == "http://127.0.0.1:1/props", "endpoint: loopback is probed");
         }
+        {   // limbo's /props: the vision field and the live pool. The watermarks scale from these,
+            // and pool_tokens resolves the sidekick from the probe's own reading of /slots.
+            const std::string lprops =
+                "{\"default_generation_settings\":{\"n_ctx\":131077},\"total_slots\":2,\"build_info\":\"limbo-test\","
+                "\"vision\":false,\"pool\":{\"positions\":131072,\"free_positions\":90000,\"used_pages\":8,"
+                "\"shared_pages\":0,\"page\":256,\"copies\":0}}";
+            Endpoint limbo("http://127.0.0.1:9/v1");
+            limbo.http_get = [&](const std::string& url, long) {
+                net::Response r;
+                r.status = 200;
+                if (url == "http://127.0.0.1:9/props") r.body = lprops;
+                else if (url == "http://127.0.0.1:9/slots") r.body = "[{\"id\":0,\"n_prompt_tokens\":1000},{\"id\":1,\"n_prompt_tokens\":2000}]";
+                else r.body = "{}";
+                return r;
+            };
+            limbo.probe();
+            chk(limbo.info().vision_known && !limbo.info().vision, "endpoint: a server that answers the vision field is read — vision off");
+            const Endpoint::PoolSnapshot& snap = limbo.pool_snapshot();
+            chk(snap.live && snap.positions == 131072 && snap.free == 90000 && snap.slots.size() == 2,
+                "endpoint: the probe keeps the pool's numbers and every slot's share from one reading");
+            // main_ clamps to slots-1 = 1 at the probe; the sidekick is 0, which held 1000.
+            chk(limbo.pool_tokens(500) == 1500, "endpoint: pool_tokens counts main plus the sidekick the probe saw");
+            limbo.promote(0);
+            chk(limbo.pool_tokens(500) == 2500, "endpoint: after a promotion the sidekick resolves to the other slot's share");
+        }
+        {   // a server without the fields: vision stays unknown (the server's own policy decides), the pool stays dead
+            Endpoint plain("http://127.0.0.1:8/v1");
+            plain.http_get = [&](const std::string& url, long) {
+                net::Response r;
+                r.status = 200;
+                if (url == "http://127.0.0.1:8/props") r.body = "{\"default_generation_settings\":{\"n_ctx\":8192},\"total_slots\":2,\"build_info\":\"llama\"}";
+                else if (url == "http://127.0.0.1:8/slots") r.body = "[{\"id\":0,\"n_prompt_tokens\":7},{\"id\":1,\"n_prompt_tokens\":0}]";
+                else r.body = "{}";
+                return r;
+            };
+            plain.probe();
+            chk(!plain.info().vision_known && !plain.pool_snapshot().live, "endpoint: no vision field, no pool — both stay unknown and dead");
+            chk(plain.pool_tokens(100) == 107, "endpoint: without a live pool, pool_tokens still reads /slots for the sidekick");
+        }
+    }
+
+    // ---- the pool drives the watermarks: the fast layer is half of what this client holds, not the window ----
+    {
+        auto run = [](int n_slots, long stranger_tokens) {
+            tools::ToolRegistry reg;
+            add_tool(reg, "read_file", "", true);
+            ToolDeck deck(reg, tools::ToolSearchConfig::from_raw(core::json_obj({{"enabled", jsp(core::json_str("off"))}})));
+            deck.arrange({"read_file"});
+            Endpoint limbo("http://127.0.0.1:9/v1");
+            limbo.http_get = [n_slots, stranger_tokens](const std::string& url, long) {
+                net::Response r;
+                r.status = 200;
+                if (url.find("/props") != std::string::npos)
+                    r.body = "{\"default_generation_settings\":{\"n_ctx\":131077},\"total_slots\":" + std::to_string(n_slots) +
+                             ",\"build_info\":\"limbo-test\",\"vision\":false,"
+                             "\"pool\":{\"positions\":131072,\"free_positions\":65536,\"used_pages\":8,\"shared_pages\":0,\"page\":256,\"copies\":0}}";
+                else if (url.find("/slots") != std::string::npos) {
+                    // main clamps to slots-1 = 1 and the sidekick is 0: ids 0 and 1 are this client's,
+                    // the higher ones belong to other clients
+                    std::string b = "[";
+                    for (int id = 0; id < n_slots; ++id) {
+                        if (id) b += ",";
+                        const long held = id < 2 ? 0 : stranger_tokens;
+                        b += "{\"id\":" + std::to_string(id) + ",\"n_prompt_tokens\":" + std::to_string(held) + "}";
+                    }
+                    r.body = b + "]";
+                } else r.body = "{}";
+                return r;
+            };
+            agent::HttpLLM llm;
+            EngineConfig cfg;
+            cfg.fast_layer_tokens = 0;   // follow the live window and pool
+            cfg.turn_recall = false;
+            cfg.prewarm = false;
+            TapeEngine eng(cfg, "sys", limbo, std::make_shared<Maze>(""), nullptr, deck, llm, tmp_dir("spill_pool"));
+            eng.begin_turn("q");   // the turn's watermark tick repolls the server and measures the pool
+            return eng.stats().fast_layer;
+        };
+        // both slots are this client's: nobody else holds the pool → the layer is half of all of it
+        chk(run(2, 0) == 131072 / 2, "the fast layer is half of the pool when this client holds all of it");
+        // two stranger slots hold 50k of the 131072 → the layer is half of what is left
+        chk(run(4, 25000) == (131072 - 50000) / 2,
+            "the fast layer is half of the pool minus what the other clients' slots hold");
+    }
+
+    // ---- watermark reclaim: under pressure, idle slots that are not this session's main -- residue from
+    // finished sub-agents and dead sessions -- are erased so the unified KV's freed positions reach the fast
+    // layer instead of being counted as `others` forever. An idle pool erases no one. ----
+    {
+        auto run = [](long pressure, const std::string& dir, std::vector<long>* slots_after) {
+            // 4 slots: main clamps to 1 and the sidekick is 0 (this client's); slot 2 holds 30k of residue
+            // from a finished sub-agent, slot 3 is empty. Erase POSTs clear the slot, so the post-reclaim
+            // probe sees the freed positions.
+            std::vector<long> slot_tokens = {0, 0, 30000, 0};
+            std::vector<int> erased;
+            tools::ToolRegistry reg;
+            add_tool(reg, "read_file", "", true);
+            ToolDeck deck(reg, tools::ToolSearchConfig::from_raw(core::json_obj({{"enabled", jsp(core::json_str("off"))}})));
+            deck.arrange({"read_file"});
+            Endpoint limbo("http://127.0.0.1:9/v1");
+            limbo.http_get = [&](const std::string& url, long) {
+                net::Response r;
+                r.status = 200;
+                if (url.find("/props") != std::string::npos)
+                    r.body = "{\"default_generation_settings\":{\"n_ctx\":131077},\"total_slots\":4,"
+                             "\"build_info\":\"limbo-test\",\"vision\":false,"
+                             "\"pool\":{\"positions\":131072,\"free_positions\":65536,\"used_pages\":8,"
+                             "\"shared_pages\":0,\"page\":256,\"copies\":0}}";
+                else if (url.find("/slots") != std::string::npos) {
+                    std::string b = "[";
+                    for (int id = 0; id < 4; ++id) {
+                        if (id) b += ",";
+                        b += "{\"id\":" + std::to_string(id) + ",\"n_prompt_tokens\":" +
+                             std::to_string(slot_tokens[id]) + ",\"is_processing\":false}";
+                    }
+                    r.body = b + "]";
+                }
+                else r.body = "{}";
+                return r;
+            };
+            limbo.http_post = [&](const std::string& url, const std::string&, long) {
+                net::Response r;
+                r.status = 200;
+                const auto pos = url.find("/slots/");
+                if (pos != std::string::npos) {
+                    const int id = std::atoi(url.c_str() + pos + 7);   // "/slots/" is 7 chars
+                    erased.push_back(id);
+                    if (id >= 0 && id < 4) slot_tokens[id] = 0;
+                }
+                r.body = "{\"success\":true}";
+                return r;
+            };
+            agent::HttpLLM llm;
+            EngineConfig cfg;
+            cfg.fast_layer_tokens = 0;   // follow the live window and pool
+            cfg.turn_recall = false;
+            cfg.prewarm = false;
+            TapeEngine eng(cfg, "sys", limbo, std::make_shared<Maze>(""), nullptr, deck, llm, tmp_dir(dir));
+            if (pressure > 0) {
+                agent::CallStats st;
+                st.prompt_tokens = pressure;   // the server counted this much onto the tape
+                eng.on_call(st);
+            }
+            eng.begin_turn("q");   // the turn's watermark tick repolls the server and measures the pool
+            if (slots_after) *slots_after = slot_tokens;
+            return erased;
+        };
+        const auto has = [](const std::vector<int>& v, int x) {
+            for (int id : v) if (id == x) return true;
+            return false;
+        };
+        // An idle pool is not pressure: another client's residue is left alone.
+        chk(run(0, "spill_reclaim_idle", nullptr).empty(), "watermark reclaim: an idle pool erases no one's slot");
+        // 120k counted against a fast layer pinned near 50k by the residue is pressure: the residue is
+        // reclaimed and this session's main is never touched.
+        std::vector<long> after;
+        const std::vector<int> erased = run(120000, "spill_reclaim_busy", &after);
+        chk(has(erased, 2), "watermark reclaim: the idle residue slot was erased under pressure");
+        chk(!has(erased, 1), "watermark reclaim: this session's main slot was never erased");
+        chk(after[2] == 0, "watermark reclaim: the freed position is visible to the post-reclaim probe");
     }
 
     // ---- stats() from any thread while the worker drives a turn ----
