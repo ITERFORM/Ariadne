@@ -15,7 +15,7 @@ namespace dd {
 namespace ui {
 
 enum class K { Char, Paste, Enter, Backspace, Delete, Left, Right, WordLeft, WordRight, Up, Down, Home, End,
-               PgUp, PgDn, WheelUp, WheelDown, Click, MiddleClick, Tab, Esc, CtrlC, CtrlD, CtrlK, CtrlL, CtrlU, CtrlV, CtrlW };
+               PgUp, PgDn, WheelUp, WheelDown, Click, MiddleClick, Tab, TabGo, Esc, CtrlC, CtrlD, CtrlK, CtrlL, CtrlU, CtrlV, CtrlW };
 
 struct Key {
     K k;
@@ -101,6 +101,7 @@ public:
                         else if (code == 3) key(K::Delete);
                         else if (code == 5) key(K::PgUp);
                         else if (code == 6) key(K::PgDn);
+                        else if (code >= 11 && code <= 14) out.push_back(Key{K::TabGo, from_utf8(std::to_string(code - 10))});   // F1-F4
                         else if (code == 200) in_paste_ = true;
                         break;
                     }
@@ -117,6 +118,9 @@ public:
                     case 'D': key(K::Left); break;
                     case 'H': key(K::Home); break;
                     case 'F': key(K::End); break;
+                    case 'P': case 'Q': case 'R': case 'S':   // F1-F4
+                        out.push_back(Key{K::TabGo, from_utf8(std::string(1, static_cast<char>('1' + (buf_[i + 2] - 'P'))))});
+                        break;
                     default: break;
                     }
                     i += 3;
@@ -125,6 +129,7 @@ public:
                 if (n1 == 0x7f || n1 == 0x08) key(K::CtrlW);   // alt-backspace
                 else if (n1 == 'b') key(K::WordLeft);
                 else if (n1 == 'f') key(K::WordRight);
+                else if (n1 >= '1' && n1 <= '9') out.push_back(Key{K::TabGo, from_utf8(std::string(1, n1))});   // alt-1..9
                 i += 2;
                 continue;
             }

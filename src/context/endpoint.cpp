@@ -61,6 +61,28 @@ bool answers_like_llama(const net::Response& p, ServerInfo& out) {
         out.strata = out.build.rfind("Strata", 0) == 0;
         if (const Json* ts = core::json_get(j, "total_slots"); ts && ts->type == Json::Num && ts->num >= 1)
             out.slots = static_cast<int>(ts->num);
+        // Limbo's /props additions (both optional; llama-server and Strata never send them):
+        // "vision" says whether THIS boot decodes image parts, "pool" is the shared KV arena
+        // across every slot — the watermarks scale their thresholds from it.
+        if (const Json* v = core::json_get(j, "vision"); v && v->type == Json::Bool) { out.vision = v->b; out.vision_known = true; }
+        if (const Json* p = core::json_get(j, "pool"); p && p->type == Json::Obj) {
+            if (const Json* pos = core::json_get(*p, "positions"); pos && pos->type == Json::Num && pos->num > 0)
+                out.pool_positions = static_cast<long>(pos->num);
+            if (const Json* fr = core::json_get(*p, "free_positions"); fr && fr->type == Json::Num && fr->num >= 0)
+                out.pool_free = static_cast<long>(fr->num);
+        }
+        auto clean_model_name = [](std::string s) {
+            if (const size_t sl = s.find_last_of("/\\"); sl != std::string::npos) s = s.substr(sl + 1);
+            if (s.size() > 5 && s.compare(s.size() - 5, 5, ".gguf") == 0) s.resize(s.size() - 5);
+            if (const size_t of = s.rfind("-of-"); of != std::string::npos && of >= 6 && s[of - 6] == '-') s.resize(of - 6);
+            return s;
+        };
+        if (const Json* mp = core::json_get(j, "model_path"); mp && mp->type == Json::Str && !mp->str.empty())
+            out.model = clean_model_name(mp->str);
+        if (out.model.empty()) {
+            if (const Json* ma = core::json_get(j, "model_alias"); ma && ma->type == Json::Str && !ma->str.empty())
+                out.model = clean_model_name(ma->str);
+        }
     } catch (...) {
         return false;
     }
@@ -92,6 +114,7 @@ HostKind classify_host(const std::string& base_url) {
 
 Endpoint::Endpoint(std::string base_url) : base_url_(std::move(base_url)) {
     http_get = [](const std::string& url, long timeout_ms) { return net::get(url, timeout_ms); };
+    http_post = [](const std::string& url, const std::string& body, long timeout_ms) { return net::post(url, body, timeout_ms); };
     std::string b = base_url_;
     while (!b.empty() && b.back() == '/') b.pop_back();
     if (b.size() >= 3 && b.compare(b.size() - 3, 3, "/v1") == 0) b.resize(b.size() - 3);
@@ -105,6 +128,7 @@ Endpoint::Endpoint(std::string base_url) : base_url_(std::move(base_url)) {
 
 const ServerInfo& Endpoint::probe() {
     if (root_.empty() && candidate_.empty()) return info_;
+    bool fresh = true;   // did /props answer THIS probe? stale numbers must not feed the pool snapshot
     if (root_.empty()) {   // a LAN box is a llama-server only when it says so
         ServerInfo found;
         if (!answers_like_llama(http_get(candidate_ + "/props", 3000), found)) return info_;
@@ -112,10 +136,34 @@ const ServerInfo& Endpoint::probe() {
         root_ = candidate_;
         info_.local = true;
     } else {
-        answers_like_llama(http_get(root_ + "/props", 3000), info_);
+        fresh = answers_like_llama(http_get(root_ + "/props", 3000), info_);
     }
-    if (const auto s = slots(); !s.empty()) info_.slots = static_cast<int>(s.size());
+    if (info_.reachable && info_.model.empty()) {
+        const net::Response mp = http_get(root_ + "/v1/models", 3000);
+        if (mp.ok()) {
+            try {
+                const Json mj = core::json_parse(mp.body);
+                if (const Json* data = core::json_get(mj, "data"); data && data->type == Json::Arr && !data->arr.empty()) {
+                    if (const Json* id = data->arr[0] ? core::json_get(*data->arr[0], "id") : nullptr; id && id->type == Json::Str && !id->str.empty())
+                        info_.model = id->str;
+                }
+            } catch (...) {}
+        }
+    }
+    const auto s = slots();
+    if (!s.empty()) info_.slots = static_cast<int>(s.size());
+    // The clamp runs on every probe: a server restarted with a different --slots must not
+    // leave main_ pinned above the new layout (the sidekick has to fit in another slot).
     main_ = std::min(main_.load(), std::max(0, info_.slots - 1));
+    // The pool as of this probe: what it holds, what is free, and every slot's share of it —
+    // one moment's truth for the watermarks to scale from. A stale /props leaves nothing.
+    pool_ = PoolSnapshot{};
+    if (fresh && info_.pool_positions > 0 && info_.slots > 1 && !info_.strata) {
+        pool_.positions = info_.pool_positions;
+        pool_.free = info_.pool_free;
+        pool_.live = true;
+        for (const auto& sl : s) pool_.slots.emplace_back(sl.id, sl.tokens);
+    }
     return info_;
 }
 
@@ -155,6 +203,8 @@ std::vector<Endpoint::Slot> Endpoint::slots() const {
 long Endpoint::pool_tokens(long main_tokens) const {
     if (!multi_slot() || info_.strata) return main_tokens;  // strata: slots are separate sessions, one shared pool never exists
     const int side = sidekick_slot();
+    if (pool_.live)
+        for (const auto& sl : pool_.slots) if (sl.first == side) return main_tokens + sl.second;
     for (const auto& s : slots())
         if (s.id == side) return main_tokens + s.tokens;
     return main_tokens;
@@ -162,7 +212,7 @@ long Endpoint::pool_tokens(long main_tokens) const {
 
 bool Endpoint::erase(int slot) const {
     if (root_.empty()) return false;
-    return net::post(root_ + "/slots/" + std::to_string(slot) + "?action=erase", "{}", 5000).ok();
+    return http_post(root_ + "/slots/" + std::to_string(slot) + "?action=erase", "{}", 5000).ok();
 }
 
 void Endpoint::drop_parked() const {

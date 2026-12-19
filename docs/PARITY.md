@@ -143,7 +143,8 @@ mutex had come back there when replay was added, and this seam deleted it again.
 ### Sub-agents
 Landed. `delegate_task` (`src/tools/delegate_tool.cpp`, port of `py:tools/delegate_tool.py`) is
 registered in the screen and in the headless run: one call spawns one focused child
-(`goal`) or up to **3** concurrently (`tasks`), each a fresh `agent::Agent` with its own
+(`goal`) or up to **32** concurrently (`tasks`; the Python tool stops at 3, and the engine's slots decide how many
+decode at once), each a fresh `agent::Agent` with its own
 transcript, its own todo ledger and the file/terminal toolset, run one hop deeper than its
 parent and ended at depth **2** (a child at the ceiling is built without `delegate_task`).
 The child's wire is a copy of the parent's `HttpLLM` config; the report is the Python

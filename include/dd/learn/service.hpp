@@ -32,6 +32,7 @@ namespace learn {
 
 struct ServiceOptions {
     std::filesystem::path dir;           // <home>/learn
+    std::filesystem::path main_dir;      // main ledger (for local-first merge); empty if not local-first
     std::filesystem::path skills_root;   // <home>/skills
     std::string home_dir, project_dir;   // for the reviewer's private-path rule
     bool feedback = true, author = true;
@@ -61,6 +62,8 @@ public:
     std::shared_ptr<know::Overlay> overlay() const { return overlay_; }
     void pin() { pinned_->arm(); }       // /learn: the next turn end turns the recent work into a skill
     void stop();
+    // Local-first: merge local ledger into main on exit. Returns true on success.
+    bool merge_on_exit(std::string* err = nullptr);
 
     struct Status {
         uint64_t pushed = 0, dropped = 0, processed = 0, outcomes = 0, drafts = 0, rejected = 0, passes = 0, transitions = 0;

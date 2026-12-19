@@ -42,6 +42,7 @@
 #include "dd/core/logbook.hpp"
 #include "dd/core/message.hpp"
 #include "dd/core/slot_ring.hpp"
+#include "dd/core/warmth.hpp"
 #include "dd/gateway/cli.hpp"
 #include "dd/gateway/device_gateway.hpp"
 #include "dd/gateway/identity.hpp"
@@ -53,7 +54,10 @@
 #include "dd/learn/service.hpp"
 #include "dd/know/wiring.hpp"
 #include "dd/tools/fs_tools.hpp"
+#include "dd/tools/ansi_strip.hpp"
 #include "dd/tools/delegate_tool.hpp"
+#include "dd/net/http.hpp"
+#include "dd/core/snap_cell.hpp"
 #include "dd/tools/vision_tool.hpp"
 #include "dd/tools/interrupt.hpp"
 #include "dd/tools/tool_output_limits.hpp"
@@ -98,6 +102,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -288,7 +293,7 @@ static int limbo_main(int argc, char** argv) {
 
 static void usage(FILE* f) {
     std::fputs(
-        "usage: ariadne [--home DIR | --config FILE | FILE] [-- message words...]\n"
+        "usage: ariadne [--home DIR | --config FILE | FILE] [--skin NAME] [-- message words...]\n"
         "       ariadne [--home DIR | --config FILE] --serve [HOST:]PORT   the agent as an OpenAI-compatible server\n"
         "       ariadne [--home DIR] --gateway [HOST:]PORT     the agent, its memory and model for paired phones (TLS)\n"
         "       ariadne [--home DIR] --pair [--name N] [--scopes LIST] [--host HOST:PORT] | --devices | --revoke ID\n"
@@ -430,7 +435,7 @@ void size(int& cols, int& rows) {
 
 }  // namespace term
 
-static const char* const kCommands[] = {"/help", "/tools", "/turns", "/effort", "/reasoning", "/verbose", "/log", "/plan", "/context", "/rebase",
+static const char* const kCommands[] = {"/help", "/tab", "/tools", "/turns", "/effort", "/reasoning", "/skin", "/verbose", "/log", "/plan", "/context", "/rebase",
                                         "/resume", "/retry", "/clear", "/new", "/learn", "/interrupt", "/quit",
                                         "/mcp"};   // every live MCP server adds its own "/<server>" at boot
 
@@ -480,6 +485,174 @@ static std::vector<std::string> arg_matches(const std::string& typed, const std:
         if (a.rfind(pre, 0) == 0) m.push_back(a);
     return m;
 }
+
+
+// ---- the C++ tab's engine numbers: /props, /slots and /metrics, polled off the render thread ----
+namespace {
+
+struct EngineWatch {
+    // The thread outlives the object by up to one poll (a GET can wait on a long prefill chunk), so
+    // everything it touches lives in a block it shares.
+    struct State {
+        std::string base;
+        std::atomic<bool> want{false}, stop{false}, finished{false};
+        dd::core::SnapCell<dd::ui::EngineView> cell;
+    };
+    std::shared_ptr<State> st = std::make_shared<State>();
+    std::atomic<bool>& want = st->want;
+    dd::core::SnapCell<dd::ui::EngineView>& cell = st->cell;
+
+    void start(std::string url) {
+        std::string& base = st->base;
+        base = std::move(url);
+        if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0) base.resize(base.size() - 3);
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        std::thread([s = st] { run(*s); }).detach();
+    }
+    ~EngineWatch() {
+        st->stop.store(true);
+        for (int i = 0; i < 30 && !st->finished.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    static double metric(const std::string& text, const char* name) {
+        const std::string key = std::string(name) + " ";
+        for (size_t at = 0; (at = text.find(key, at)) != std::string::npos; at += key.size())
+            if (at == 0 || text[at - 1] == '\n') return std::atof(text.c_str() + at + key.size());
+        return 0;
+    }
+
+    static void run(State& st) {
+        using clock = std::chrono::steady_clock;
+        using J = dd::core::Json;
+        // A GET is answered between the engine's steps, so one that lands inside a long prefill chunk
+        // waits for the chunk: seconds, on a card that streams its experts.
+        constexpr long kWaitMs = 5000;
+        dd::ui::EngineView prev, good;
+        clock::time_point prev_at{}, good_at{}, props_at{};
+        std::string pmodel, pbuild;
+        long pctx = 0;
+        std::vector<double> hist;
+        while (!st.stop.load()) {
+            if (!st.want.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+            dd::ui::EngineView v;
+            const auto slots = dd::net::get(st.base + "/slots", kWaitMs);
+            if (!slots.ok()) {
+                v.error = slots.error.empty() ? "HTTP " + std::to_string(slots.status) + " on " + st.base + "/slots" : slots.error;
+            } else {
+                try {
+                    const J j = dd::core::json_parse(slots.body);
+                    if (j.type == J::Arr) {
+                        v.ok = true;
+                        for (const auto& sp : j.arr) {
+                            if (!sp) continue;
+                            dd::ui::EngineSlot s;
+                            if (const auto* x = dd::core::json_get(*sp, "id"); x && x->type == J::Num) s.id = static_cast<int>(x->num);
+                            if (const auto* x = dd::core::json_get(*sp, "n_ctx"); x && x->type == J::Num) s.n_ctx = static_cast<long>(x->num);
+                            if (const auto* x = dd::core::json_get(*sp, "n_past"); x && x->type == J::Num) s.n_past = static_cast<long>(x->num);
+                            if (const auto* x = dd::core::json_get(*sp, "is_processing"); x && x->type == J::Bool) s.busy = x->b;
+                            v.slots.push_back(s);
+                        }
+                    }
+                } catch (const std::exception&) {
+                    v.error = "/slots did not answer with JSON";
+                }
+            }
+            if (v.ok) {
+                const auto now = clock::now();
+                if (props_at == clock::time_point{} || now - props_at > std::chrono::seconds(30)) {
+                    if (const auto props = dd::net::get(st.base + "/props", kWaitMs); props.ok()) {
+                        try {
+                            const J j = dd::core::json_parse(props.body);
+                            if (const auto* x = dd::core::json_get(j, "model_alias"); x && x->type == J::Str) pmodel = x->str;
+                            if (const auto* x = dd::core::json_get(j, "build_info"); x && x->type == J::Str) pbuild = x->str;
+                            if (const auto* x = dd::core::json_get(j, "n_ctx"); x && x->type == J::Num) pctx = static_cast<long>(x->num);
+                            else if (const auto* d = dd::core::json_get(j, "default_generation_settings"))
+                                if (const auto* y = dd::core::json_get(*d, "n_ctx"); y && y->type == J::Num) pctx = static_cast<long>(y->num);
+                            props_at = now;
+                        } catch (const std::exception&) {}
+                    }
+                }
+                v.model = pmodel, v.build = pbuild, v.n_ctx = pctx;
+                if (v.n_ctx == 0 && !v.slots.empty()) v.n_ctx = v.slots.front().n_ctx;
+                if (const auto met = dd::net::get(st.base + "/metrics", kWaitMs); met.ok()) {
+                    v.gen_total = static_cast<long>(metric(met.body, "llamacpp:tokens_predicted_total"));
+                    v.prompt_total = static_cast<long>(metric(met.body, "llamacpp:prompt_tokens_total"));
+                    v.processing = static_cast<long>(metric(met.body, "llamacpp:requests_processing"));
+                    v.deferred = static_cast<long>(metric(met.body, "llamacpp:requests_deferred"));
+                    v.requests = static_cast<long>(metric(met.body, "limbo:requests_total"));
+                    v.checkpoints = static_cast<long>(metric(met.body, "limbo:checkpoints_total"));
+                    v.adoptions = static_cast<long>(metric(met.body, "limbo:adoptions_total"));
+                    v.preempted = static_cast<long>(metric(met.body, "limbo:preempted_total"));
+                }
+                const auto at = clock::now();
+                if (prev.ok && prev_at != clock::time_point{}) {
+                    const double dt = std::chrono::duration<double>(at - prev_at).count();
+                    if (dt > 0.05 && v.gen_total >= prev.gen_total) v.tps = static_cast<double>(v.gen_total - prev.gen_total) / dt;
+                }
+                hist.push_back(v.tps);
+                if (hist.size() > 120) hist.erase(hist.begin());
+                v.hist = hist;
+                prev = v;
+                prev_at = at;
+                good = v;
+                good_at = at;
+            } else if (good.ok) {
+                // No answer in time is not no engine: keep the last good picture and say how old it is.
+                const std::string why = std::move(v.error);
+                v = good;
+                v.stale = true;
+                v.error = why;
+                v.age_s = std::chrono::duration<double>(clock::now() - good_at).count();
+            }
+            st.cell.publish(std::make_unique<const dd::ui::EngineView>(std::move(v)));
+            for (int i = 0; i < 10 && !st.stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        st.finished.store(true);
+    }
+};
+
+void pair_log_level(dd::ui::Verbosity v) {
+    using dd::core::logbook::Level;
+    dd::core::logbook::set_level(v == dd::ui::Verbosity::Minimal ? Level::Error : v == dd::ui::Verbosity::Verbose ? Level::Full : Level::Info);
+}
+
+// The Agents tab's rows: the delegate children as the screen paints them.
+std::vector<dd::ui::AgentLane> agent_lanes() {
+    std::vector<dd::tools::ChildView> kids;
+    dd::tools::delegate_children(kids);
+    std::vector<dd::ui::AgentLane> out;
+    out.reserve(kids.size());
+    for (auto& k : kids) {
+        dd::ui::AgentLane a;
+        a.serial = k.serial, a.batch = k.batch, a.task = k.task, a.depth = k.depth, a.state = k.state, a.calls = k.calls;
+        a.in_tok = k.in_tokens, a.out_tok = k.out_tokens, a.ms = k.ms;
+        a.goal = std::move(k.goal), a.now = std::move(k.now);
+        out.push_back(std::move(a));
+    }
+    return out;
+}
+
+// What the engine decodes at once, for the model to plan around: 0 when it is somebody else's server
+// (they take concurrent calls, we cannot say how many), 1 when it is one conversation at a time
+// (strata parks instead of decoding side by side), else the slot count.
+int engine_slots_of(const dd::context::ServerInfo& si) {
+    if (!si.local) return 0;
+    return si.strata || si.slots < 2 ? 1 : si.slots;
+}
+
+// "/tab agents", "/tab 3", "/tab" (the next one): the tab a word names, or -1.
+int tab_from_word(const std::string& w) {
+    if (w == "1" || w == "ariadne" || w == "chat") return 0;
+    if (w == "2" || w == "c++" || w == "cpp" || w == "engine") return 1;
+    if (w == "3" || w == "agents" || w == "agent") return 2;
+    if (w == "4" || w == "options" || w == "menu" || w == "opt") return 3;
+    return -1;
+}
+
+}  // namespace
 
 // ---- --serve ----
 namespace {
@@ -714,7 +887,7 @@ int main(int argc, char** argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);   // before any thread touches curl
     // `doctor` stays as a hidden alias: mazemaker's AFE units and installer still call it.
     if (argc >= 2 && (std::string(argv[1]) == "limbo" || std::string(argv[1]) == "doctor")) return limbo_main(argc, argv);
-    std::string home_flag, config_flag, init_from, serve_addr, gateway_addr, gw_action, gw_arg;
+    std::string home_flag, config_flag, skin_flag, init_from, serve_addr, gateway_addr, gw_action, gw_arg;
     dd::gateway::PairOptions pair_opt;
     bool init = false, init_rules = false, cron_tick = false;
     std::vector<std::string> msg_words;
@@ -738,6 +911,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--home") home_flag = value("--home");
         else if (a == "--config") config_flag = value("--config");
+        else if (a == "--skin") skin_flag = value("--skin");
         else if (a == "--init") init = true;
         else if (a == "--cron-tick") cron_tick = true;
         else if (a == "--rules") init_rules = true;
@@ -751,6 +925,8 @@ int main(int argc, char** argv) {
         else if (a == "--name") pair_opt.name = value("--name");
         else if (a == "--scopes") pair_opt.scopes = dd::gateway::split_scopes(value("--scopes"));
         else if (a == "--host") pair_opt.host = value("--host");
+
+        else if (a == "--vvv" || a == "-vvv") dd::core::pace();   // the third verbosity level counts in short steps
         else if (a.size() > 1 && a[0] == '-') { std::cerr << "ariadne: unknown option " << a << "\n"; usage(stderr); return 2; }
         else config_flag = a;   // a bare path is the config, as it always was
     }
@@ -897,8 +1073,16 @@ int main(int argc, char** argv) {
     const bool truecolor = ct && (std::strcmp(ct, "truecolor") == 0 || std::strcmp(ct, "24bit") == 0);
     const bool color = to_tty && !std::getenv("NO_COLOR");
 
-    const std::string skin = cfg.get_string("display.skin");
-    dd::ui::Scene scene(dd::ui::Theme::load((home.skins() / ((skin.empty() ? "neural" : skin) + ".yaml")).string()));
+    // A skin name resolves file first, then the build's own roster: <home>/skins/<name>.yaml
+    // outranks a built-in of the same name; a name with neither leaves the defaults, as before.
+    const std::string skin = skin_flag.empty() ? cfg.get_string("display.skin") : skin_flag;
+    const auto skin_file = home.skins() / ((skin.empty() ? "neural" : skin) + ".yaml");
+    dd::ui::Theme theme;
+    if (!skin.empty() && std::filesystem::exists(skin_file))
+        theme = dd::ui::Theme::load(skin_file.string());
+    else if (skin.empty() || !dd::ui::Theme::built_in(skin, &theme))
+        theme = dd::ui::Theme::load(skin_file.string());
+    dd::ui::Scene scene(std::move(theme));
     {   // verbosity: config, then DD_VERBOSE, then /verbose at runtime
         using dd::ui::Verbosity;
         std::string v = cfg.has("display.verbose") ? cfg.get_string("display.verbose") : "normal";
@@ -1116,6 +1300,9 @@ int main(int argc, char** argv) {
     };
     std::vector<ServerNote> server_notes;
     std::string maze_url;                           // the server that answers mazemaker_recall
+    // Every server's tool schemas, by url, as registered: the maze's set is what the delegate
+    // children proxy (the maze is an organ of every instance, not a privilege of the top one).
+    std::unordered_map<std::string, std::vector<dd::tools::DelegateToolDeps::MazeTool>> server_tools_by_url;
     // One file for every server, mode 0600, rewritten whole (dd/tools/mcp_schema_cache.cpp).
     const std::filesystem::path schema_cache_file = dd::tools::cache_path(home.cache());
     // Boot is not instant on a live pod: every configured server is dialed, and the skills
@@ -1214,6 +1401,14 @@ int main(int argc, char** argv) {
                         else
                             obj_set(entry_schema, "parameters", json_obj({{"type", jsp(json_str("object"))}}));
 
+                        {
+                            dd::tools::DelegateToolDeps::MazeTool mt;
+                            mt.name = tname;
+                            mt.schema = dd::core::json_deep_copy(entry_schema);
+                            mt.client = mcp.get();
+                            mt.write_blocked = ddcore::env_present("DD_NO_SOAK") && maze_write(tname);
+                            server_tools_by_url[u->str].push_back(std::move(mt));
+                        }
                         ToolEntry e;
                         e.name = tname;
                         e.toolset = srvname;
@@ -1371,9 +1566,13 @@ int main(int argc, char** argv) {
         // Sub-agents: a child is a fresh agent loop with its own transcript, its own
         // ledger and this run's wire. Depth ends at kDelegateMaxDepth; the device
         // scope and the tripwire still veto a child's calls (the parent's gate).
+        // The organs are the parent's too: the resolver (find/skill_load/skills_list, and
+        // skill:// and mem:// inside read_file), the census map in the child's prompt, the
+        // maze server's tools proxied under their own names, and the slot gate — a batch
+        // starts only when the engine has a slot for it, never to park behind this conversation.
         ToolEntry e;
         e.name = "delegate_task";
-        e.schema = dd::tools::delegate_tool_schema();
+        e.schema = dd::tools::delegate_tool_schema(engine_slots_of(ep.info()));
         dd::tools::DelegateToolDeps deps;
         deps.parent = &agent;
         deps.transport = &llm;
@@ -1382,6 +1581,24 @@ int main(int argc, char** argv) {
         if (const Json* d = cfg.get_list("command_denylist"); d && d->type == Json::Arr)
             for (const auto& sp : d->arr)
                 if (sp && sp->type == Json::Str) deps.shell_policy.extra_deny.push_back(sp->str);
+        deps.resolver = &resolver;
+        deps.catalogue = router.map();
+        if (!maze_url.empty())
+            if (auto it = server_tools_by_url.find(maze_url); it != server_tools_by_url.end())
+                deps.maze_tools = it->second;
+        // A shared Endpoint of its own, by shared_ptr: the deps copy lives in the job depot, and
+        // the depot is joined at static destruction — after this frame. A &ep would dangle for a
+        // grandchild still probing slots in that window.
+        auto slot_ep = std::make_shared<dd::context::Endpoint>(base_url);
+        deps.free_slots = [slot_ep] {
+            const std::vector<dd::context::Endpoint::Slot> s = slot_ep->slots();
+            if (s.size() < 2) return -1;   // one slot: children serialize behind this conversation, as they always did
+            const int m = slot_ep->main_slot();  // the main slot holds THIS conversation's prompt: never free for a child
+            int taken = 0;
+            for (const auto& sl : s)
+                if (sl.busy || sl.id == m) ++taken;
+            return static_cast<int>(s.size()) - taken;
+        };
         e.handler = dd::tools::make_delegate_tool(deps);
         add_tool(e);
     }
@@ -1428,6 +1645,20 @@ int main(int argc, char** argv) {
     if (learn_on) {
         dd::learn::ServiceOptions lo;
         lo.dir = home.learn();
+        // Local-first: if CWD is not the install dir, use a local ledger there (merge on exit)
+        // This avoids the single-writer flock contention when running multiple instances
+        const std::filesystem::path install_dir = ddcore::get_ariadne_home();
+        const std::filesystem::path cwd = std::filesystem::current_path();
+        if (cwd != install_dir) {
+            // CWD is a temp location — use local ledger there, merge into install's learn on exit
+            // Ensure the local dir exists before setting it
+            std::error_code ec;
+            std::filesystem::create_directories(cwd / "learn", ec);
+            if (!ec) {
+                lo.dir = cwd / "learn";
+                lo.main_dir = install_dir / "learn";
+            }
+        }
         lo.skills_root = home.skills();
         lo.overlay = learn_overlay;
         lo.project_dir = std::filesystem::current_path().string();
@@ -1564,6 +1795,8 @@ int main(int argc, char** argv) {
             h.delegate = reg.get_schema("delegate_task") != nullptr;
             h.background = reg.get_schema("job") != nullptr;
             h.tools = reg.get_all_tool_names().size();
+            h.slots = engine_slots_of(ep.info());
+            h.fan = dd::tools::kDelegateMaxChildren;
             composer.section(dd::know::PromptComposer::harness_contract(h));
         }
         if (!cfg.has("agent.contract") || cfg.get_bool("agent.contract"))
@@ -1784,7 +2017,7 @@ int main(int argc, char** argv) {
     const int tool_count = static_cast<int>(reg.get_all_tool_names().size());
     {
         dd::ui::Info info;
-        info.model = model;
+        info.model = !ep.info().model.empty() ? ep.info().model : model;
         info.endpoint = base_url;
         info.effort = effort_label(effort.load());
         info.tools = tool_count;
@@ -1793,6 +2026,33 @@ int main(int argc, char** argv) {
         info.sources = sources;
         scene.set_info(info);
     }
+    scene.on_verbosity = pair_log_level;
+    // The skin slider rides the Options tab: the roster is the build's palettes plus any file the
+    // operator carries; applying one resolves file first, then the roster — the boot's own order.
+    {
+        for (const auto& n : dd::ui::Theme::built_in_names()) scene.skin_roster_.push_back(n);
+        std::error_code ec;
+        if (std::filesystem::is_directory(home.skins(), ec))
+            for (const auto& e : std::filesystem::directory_iterator(home.skins(), ec))
+                if (e.path().extension() == ".yaml") {
+                    const std::string n = e.path().stem().string();
+                    if (std::find(scene.skin_roster_.begin(), scene.skin_roster_.end(), n) == scene.skin_roster_.end())
+                        scene.skin_roster_.push_back(n);
+                }
+        const std::string cur = cfg.get_string("display.skin");
+        const auto it = std::find(scene.skin_roster_.begin(), scene.skin_roster_.end(), cur);
+        scene.skin_cur_ = !cur.empty() && it != scene.skin_roster_.end() ? static_cast<int>(it - scene.skin_roster_.begin()) : 0;
+        scene.on_skin = [&](const std::string& name) {
+            if (name.empty()) return;
+            const auto f = home.skins() / (name + ".yaml");
+            dd::ui::Theme t;
+            if (std::filesystem::exists(f)) t = dd::ui::Theme::load(f.string());
+            else if (!dd::ui::Theme::built_in(name, &t)) return;
+            scene.set_theme(std::move(t));
+        };
+    }
+    EngineWatch engine_watch;
+    engine_watch.start(base_url);
     for (const auto& e : boot_errors) scene.error(e);
     if (engine.on_stats) engine.on_stats(engine.stats());
     // Mazemaker is an organ, not an option: it is what turns the tape into a memory that outlives the
@@ -1903,6 +2163,22 @@ int main(int argc, char** argv) {
 
     install_term_handlers();   // after raw mode: INT/TERM/HUP end the loop below, not the process mid-frame
 
+    // Feed lines reach the transcript through the scene's event ring like any other note; a
+    // stage the loop does not post verbatim raises a one-shot flag the render thread picks up
+    // below, where the palette lives.
+    std::atomic<bool> banner_pending{false};
+    dd::core::set_sink([&](int stage, const std::string& s) {
+        if (stage == 2) { banner_pending.store(true, std::memory_order_release); return; }
+        size_t at = 0;
+        while (true) {
+            const size_t nl = s.find('\n', at);
+            const std::string line = dd::tools::strip_ansi(s.substr(at, nl == std::string::npos ? nl : nl - at));
+            if (!line.empty()) scene.note(line);
+            if (nl == std::string::npos) break;
+            at = nl + 1;
+        }
+    });
+
     std::atomic<bool> running{false};
     std::thread worker;
     // Typed while a turn or a command runs. No lock, no queue: a ring of slots whose
@@ -1953,6 +2229,7 @@ int main(int argc, char** argv) {
     // limit past the ceiling, a provider that refused the key, a socket that went away. The
     // operator's words are still the question worth asking, and /retry sends them again.
     std::string last_prompt;
+    unsigned long answered = 0;   // completed answers on this screen; what tick() counts
 
     auto start_turn = [&](const std::string& prompt) {
         if (worker.joinable()) worker.join();
@@ -1964,13 +2241,17 @@ int main(int argc, char** argv) {
         publish_plan();   // fresh ledger for this turn; clears a stale one
         running = true;
         worker = std::thread([&, prompt] {
+            bool ok = false;
             try {
                 agent.run(prompt);
+                ok = true;
             } catch (const std::exception& ex) {
                 if (!dd::tools::interrupt::is_interrupted()) scene.error(ex.what());
             }
             if (dd::tools::interrupt::is_interrupted()) scene.note("⏹ interrupted");
+            const bool counts = ok && !dd::tools::interrupt::is_interrupted();
             scene.turn_end();
+            if (counts) dd::core::tick(static_cast<uint64_t>(++answered));   // after the turn's rule, never inside the turn
             running = false;
         });
     };
@@ -2141,9 +2422,14 @@ int main(int argc, char** argv) {
             }
             if (cmd == "/quit" || cmd == "/exit") {
                 quit = true;
+            } else if (cmd == "/tab") {
+                const std::string arg = trim_ws(p.substr(cmd.size()));
+                const int t = arg.empty() ? (static_cast<int>(scene.tab()) + 1) % dd::ui::kTabCount : tab_from_word(arg);
+                if (t < 0) scene.note("unknown tab '" + arg + "' · ariadne c++ agents options (or 1-4, alt-1…4, F1…F4)");
+                else scene.set_tab(static_cast<dd::ui::Tab>(t));
             } else if (cmd == "/help") {
                 scene.note("enter send · esc / ctrl-c interrupt · ↑↓ history · ctrl-←→ words · pgup/pgdn or wheel scroll (over the tools box: that list) · "
-                           "ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /verbose quiet|normal|full  /context  /rebase  "
+                           "alt-1…4 / F1…F4 / click the border: tabs (ariadne, c++, agents, options) · ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /skin <name> (palette, live)  /verbose quiet|normal|full  /context  /rebase  "
                            "/resume  /retry (ask the last question again)  /tools [name] (what each tool is for)  /turns N  /plan  /clear (new session)  /learn  /mcp  /<server> [tool] [--help]  /interrupt  /quit\\n"
                            "/verbose quiet|normal|full (the deck AND the log)  /log off|error|warn|info|debug|full (the file alone; bare: level, path, counts)");
             } else if (cmd == "/learn") {
@@ -2215,11 +2501,7 @@ int main(int argc, char** argv) {
                     return std::string("log ") + dd::core::logbook::word(dd::core::logbook::level()) +
                            (path.empty() ? " (no file)" : " → " + path);
                 };
-                auto pair_log = [](Verbosity v) {
-                    dd::core::logbook::set_level(v == Verbosity::Minimal ? Level::Error
-                                                : v == Verbosity::Verbose ? Level::Full
-                                                                          : Level::Info);
-                };
+                auto pair_log = [](Verbosity v) { pair_log_level(v); };
                 auto deck_note = [](Verbosity v) {
                     return v == Verbosity::Minimal ? std::string("verbose off — cards fold to a glance")
                          : v == Verbosity::Verbose ? std::string("verbose on — full arguments, results, reasoning, accounting")
@@ -2294,6 +2576,29 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     effort_cmd(arg);
+                }
+            } else if (cmd == "/skin") {
+                // The roster is data this build carries; the skins directory is data the operator
+                // carries. Listing both is the whole command: switching is set_theme(), one call.
+                const std::string arg = trim_ws(p.substr(cmd.size()));
+                if (arg.empty()) {
+                    std::string names;
+                    for (const auto& n : dd::ui::Theme::built_in_names()) names += (names.empty() ? "" : " ") + n;
+                    std::string files;
+                    std::error_code ec;
+                    if (std::filesystem::is_directory(home.skins(), ec))
+                        for (const auto& e : std::filesystem::directory_iterator(home.skins(), ec))
+                            if (e.path().extension() == ".yaml") files += (files.empty() ? "" : " ") + e.path().stem().string();
+                    scene.note("skins: " + names + (files.empty() ? std::string() : "  |  files: " + files) +
+                               "\n/skin <name> switches now · display.skin in the config persists");
+                } else {
+                    dd::ui::Theme t;
+                    if (dd::ui::Theme::built_in(arg, &t)) {
+                        scene.set_theme(std::move(t));
+                        scene.note("skin: " + arg + " · display.skin in the config persists");
+                    } else {
+                        scene.note("no skin '" + arg + "' · /skin lists what this build knows");
+                    }
                 }
             } else if (cmd == "/clear" || cmd == "/new") {
                 if (running.load()) {
@@ -2472,22 +2777,35 @@ int main(int argc, char** argv) {
     auto handle = [&](const Key& k) {
         switch (k.k) {
         case K::Char: case K::Paste: ed.insert(k.text); break;
-        case K::Enter: submit(dd::ui::to_utf8(ed.take())); break;
+        case K::Enter:
+            if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(+1);
+            else submit(dd::ui::to_utf8(ed.take()));
+            break;
+        case K::TabGo:
+            if (!k.text.empty() && k.text[0] >= U'1' && k.text[0] <= U'4') scene.set_tab(static_cast<dd::ui::Tab>(k.text[0] - U'1'));
+            break;
         case K::Backspace: ed.backspace(); break;
         case K::Delete: ed.del(); break;
-        case K::Left: if (ed.cur) --ed.cur; break;
-        case K::Right: if (ed.cur < ed.buf.size()) ++ed.cur; break;
+        case K::Left:
+            if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(-1);
+            else if (ed.cur) --ed.cur;
+            break;
+        case K::Right:
+            if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(+1);
+            else if (ed.cur < ed.buf.size()) ++ed.cur;
+            break;
         case K::WordLeft: ed.word_left(); break;
         case K::WordRight: ed.word_right(); break;
-        case K::Up: ed.recall(-1); break;
-        case K::Down: ed.recall(+1); break;
+        case K::Up: if (scene.tab() == dd::ui::Tab::Options) scene.options_move(-1); else ed.recall(-1); break;
+        case K::Down: if (scene.tab() == dd::ui::Tab::Options) scene.options_move(+1); else ed.recall(+1); break;
         case K::Home: ed.cur = 0; break;
         case K::End: ed.cur = ed.buf.size(); break;
         case K::PgUp: scene.scroll(std::max(1, rows - 8)); break;
         case K::PgDn: scene.scroll(-std::max(1, rows - 8)); break;
-        case K::WheelUp: if (scene.over_tools(k.x, k.y)) scene.scroll_tools(-1); else scene.scroll(3); break;
-        case K::WheelDown: if (scene.over_tools(k.x, k.y)) scene.scroll_tools(1); else scene.scroll(-3); break;
+        case K::WheelUp: if (scene.wheel(3)) break; if (scene.over_tools(k.x, k.y)) scene.scroll_tools(-1); else scene.scroll(3); break;
+        case K::WheelDown: if (scene.wheel(-3)) break; if (scene.over_tools(k.x, k.y)) scene.scroll_tools(1); else scene.scroll(-3); break;
         case K::Click:
+            if (scene.click(k.x, k.y)) break;
             if (const auto text = scene.copy_at(k.x, k.y)) {
                 const auto r = dd::clip::copy(*text, [](const std::string& s) { term::put(s); });
                 copy_hint = r.bytes == 0 ? "copy is off (DD_CLIP=off)"
@@ -2505,7 +2823,7 @@ int main(int argc, char** argv) {
             if (is_command(typed) && typed.find(' ') == std::string::npos) {
                 const auto m = command_matches(typed);
                 if (m.size() == 1) {
-                    const bool takes_arg = m[0] == "/turns" || m[0] == "/effort" || m[0] == "/reasoning";
+                    const bool takes_arg = m[0] == "/turns" || m[0] == "/effort" || m[0] == "/reasoning" || m[0] == "/skin";
                     ed.buf = dd::ui::from_utf8(m[0] + (takes_arg ? " " : ""));
                     ed.cur = ed.buf.size();
                 }
@@ -2548,7 +2866,7 @@ int main(int argc, char** argv) {
         }
         pollfd pfd{STDIN_FILENO, POLLIN, 0};
         // 20 fps while the spinner turns, ~8 fps idle (frames with no change write nothing); 25 ms while an Esc is held
-        const int wait_ms = keys.esc_pending() ? static_cast<int>(kEscWait.count()) : running.load() ? 50 : 120;
+        const int wait_ms = keys.esc_pending() ? static_cast<int>(kEscWait.count()) : (running.load() || scene.animating()) ? 50 : 120;
         const int pr = ::poll(&pfd, 1, wait_ms);
         if (pr > 0) {
             const ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof rbuf);
@@ -2598,6 +2916,25 @@ int main(int argc, char** argv) {
         }
         if (hint.empty() && std::chrono::steady_clock::now() < copy_hint_until) hint = copy_hint;
         scene.set_input(ed.buf, ed.cur, hint);
+        scene.set_agents(agent_lanes());
+        const bool engine_tab = scene.tab() == dd::ui::Tab::Agents || scene.tab() == dd::ui::Tab::Cpp;
+        engine_watch.want.store(engine_tab);
+        if (engine_tab)
+            if (const auto snap = engine_watch.cell.read()) scene.set_engine(*snap);
+        // once, on the owning render thread, and only when nothing is running (a queued turn goes first)
+        if (!running.load() && !cmd_busy.load() && banner_pending.exchange(false) && color) {
+            scene.set_theme(dd::ui::Theme::sable());
+            scene.art([](int width) {
+                std::vector<std::vector<dd::ui::Span>> out;
+                for (const auto& row : dd::core::sheet(width)) {
+                    out.emplace_back();
+                    for (const dd::core::Ink& k : row)
+                        out.back().push_back({k.text, {dd::ui::rgb(k.fg), k.bg ? dd::ui::rgb(k.bg) : dd::ui::kNone,
+                                                       (k.bold ? dd::ui::kBold : 0u) | (k.italic ? dd::ui::kItalic : 0u)}});
+                }
+                return out;
+            });
+        }
         term::put(scene.present(cols, rows, truecolor));
     }
 
@@ -2609,6 +2946,17 @@ int main(int argc, char** argv) {
     if (busy()) {
         dd::tools::shell_kill_all();
         for (int i = 0; i < 10 && busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // Local-first: merge learnings into main ledger on clean exit
+    if (learner) {
+        std::string merge_err;
+        if (!learner->merge_on_exit(&merge_err)) {
+            // Merge failed (main busy or error) — log but don't fail
+            // PENDING_MERGE marker stays, next instance will retry
+            if (!merge_err.empty()) {
+                scene.note("learn: merge failed: " + merge_err + " (will retry on next exit)");
+            }
+        }
     }
     term::leave();
     term::show_stderr(saved_err);

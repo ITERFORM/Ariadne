@@ -726,6 +726,36 @@ int main() {
             "a name we decided is ours: the operator's field cannot replace it");
     }
 
+    // ── A band is sent only when one is set: a server without bands never sees the field ──
+    {
+        HttpLLM llm;
+        llm.model = "m";
+        chk(dd::core::json_dump(llm.body({user("hi")}, json_arr())).find("\"band\"") == std::string::npos,
+            "no band by default");
+        llm.band = 7;
+        chk(dd::core::json_dump(llm.body({user("hi")}, json_arr())).find("\"band\":7") != std::string::npos,
+            "a child's band rides the request");
+    }
+
+    // ── A band replaces the endpoint hook's slot pin ──
+    // The hook pins the main conversation to its slot (id_slot). limbo never overrules a pin, so a child that kept it
+    // would queue behind the parent's slot and a wave of eight would decode one at a time.
+    {
+        HttpLLM llm;
+        llm.model = "m";
+        llm.shape = [](dd::core::Json& b) {
+            dd::core::obj_set(b, "id_slot", dd::core::json_num(1));
+            dd::core::obj_set(b, "n_cache_reuse", dd::core::json_num(256));
+        };
+        std::string wire = dd::core::json_dump(llm.body({user("hi")}, json_arr()));
+        chk(wire.find("\"id_slot\":1") != std::string::npos, "without a band the hook's pin stays: the main conversation keeps its slot");
+        llm.band = 7;
+        wire = dd::core::json_dump(llm.body({user("hi")}, json_arr()));
+        chk(wire.find("\"id_slot\"") == std::string::npos && wire.find("\"band\":7") != std::string::npos,
+            "a child's band goes out without the slot pin, so the server may give it a slot of its own");
+        chk(wire.find("\"n_cache_reuse\":256") != std::string::npos, "the hook's other fields still ride a banded request");
+    }
+
     // ── App attribution: the identity a provider files the call under ──
     // A provider that files usage by app (OpenRouter) shows "Unknown" for a call with no
     // Referer and creates no app page for it, so the headers are the whole difference between
@@ -733,7 +763,7 @@ int main() {
     {
         // The policy first, on strings: where the headers go and where they do not.
         const auto ar = dd::agent::ariadne_attribution();
-        chk(ar.referer == "https://github.com/itsXactlY/ariadne" && ar.title == "Ariadne" && ar.categories == "cli-agent",
+        chk(ar.referer == "https://github.com/ITERFORM/ariadne" && ar.title == "Ariadne" && ar.categories == "cli-agent",
             "Ariadne's own identity is the public repository, named and filed as a cli-agent");
         chk(dd::agent::files_usage_by_app("https://openrouter.ai/api/v1") &&
                 dd::agent::files_usage_by_app("https://OPENROUTER.ai/api/v1/chat/completions"),
@@ -754,7 +784,7 @@ int main() {
             "a value that is not a URL names no app: the identity falls back rather than going out broken");
         const dd::core::Json off_bool = dd::core::json_bool(false);
         const dd::core::Json off_word = dd::core::json_str("off");
-        const dd::core::Json on_url = dd::core::json_str("https://github.com/itsXactlY/ariadne");
+        const dd::core::Json on_url = dd::core::json_str("https://github.com/ITERFORM/ariadne");
         chk(dd::agent::attribution_off(&off_bool) && dd::agent::attribution_off(&off_word),
             "model.attribution: false / off is the operator turning the headers off");
         chk(!dd::agent::attribution_off(nullptr) && !dd::agent::attribution_off(&on_url),
@@ -769,7 +799,7 @@ int main() {
         llm.chat({user("hi")}, json_arr());
         const std::string req = ep.request(0);
         ep.halt();
-        chk(req.find("HTTP-Referer: https://github.com/itsXactlY/ariadne") != std::string::npos,
+        chk(req.find("HTTP-Referer: https://github.com/ITERFORM/ariadne") != std::string::npos,
             "the referer URL - the app's identifier - reaches the wire");
         chk(req.find("X-OpenRouter-Title: Ariadne") != std::string::npos, "so does the display name");
         chk(req.find("X-OpenRouter-Categories: cli-agent") != std::string::npos, "and the marketplace category");
@@ -787,7 +817,7 @@ int main() {
         const std::string req = ep.request(0);
         ep.halt();
         chk(warmed, "the prewarm landed");
-        chk(req.find("HTTP-Referer: https://github.com/itsXactlY/ariadne") != std::string::npos,
+        chk(req.find("HTTP-Referer: https://github.com/ITERFORM/ariadne") != std::string::npos,
             "a prewarm carries the app identity like a main call");
         chk(req.find("X-OpenRouter-Categories: cli-agent") != std::string::npos, "... categories included");
     }

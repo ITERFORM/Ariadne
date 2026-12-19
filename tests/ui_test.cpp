@@ -330,7 +330,7 @@ int main() {
         info.max_turns = 10;
         s.set_info(info);
         s.present(120, 30, true);
-        chk(s.row_text(0).rfind("╭─┤ ⟁ ARIADNE ├┤ c++ ├", 0) == 0, "transcript title");
+        chk(s.row_text(0).rfind("╭─┤ ⟁ ARIADNE ├─┤ C++ ├─┤ AGENTS ├─┤ OPTIONS ├", 0) == 0, "transcript title is the tab bar");
         chk(s.row_text(0).find("session") != std::string::npos, "sidebar at 120 cols");
         chk(s.row_text(26).rfind("╭─┤ you ├", 0) == 0 && s.row_text(28).rfind("╰", 0) == 0, "prompt box rows");
         chk(s.row_text(29).find("ready") != std::string::npos, "status row");
@@ -339,6 +339,217 @@ int main() {
         chk(s.row_text(0).find("session") == std::string::npos, "no sidebar at 90 cols");
         s.present(50, 10, true);
         chk(s.row_text(5).find("needs") != std::string::npos, "too small");
+    }
+
+    // ---- tabs: the panel's top border switches the body ----
+    {
+        Scene s{Theme{}};
+        Info info;
+        info.model = "test-model";
+        info.endpoint = "http://127.0.0.1:9/v1";
+        s.set_info(info);
+        s.present(140, 40, true);
+        chk(s.tab() == Tab::Chat, "tabs: the chat is the first");
+        chk(s.click(18, 0) && s.tab() == Tab::Cpp, "tabs: a click on C++ in the border opens it");
+        s.present(140, 40, true);
+        chk(s.row_text(1).find("engine") != std::string::npos || s.row_text(0).find("engine") != std::string::npos, "tabs: the C++ body shows the engine box");
+        chk(!s.click(60, 12) || s.tab() == Tab::Cpp, "tabs: a click in the body keeps the tab");
+        s.set_tab(Tab::Options);
+        s.present(140, 40, true);
+        bool opts = false;
+        for (int y = 0; y < 14; ++y) opts = opts || s.row_text(y).find("verbosity") != std::string::npos;
+        chk(opts, "tabs: Options lists the verbosity row");
+        s.tab_step(+1);
+        chk(s.tab() == Tab::Chat, "tabs: stepping past the last wraps to the first");
+        s.tab_step(-1);
+        chk(s.tab() == Tab::Options, "tabs: and back");
+        chk(s.wheel(3), "tabs: a wheel off the chat does not scroll the hidden transcript");
+        s.set_tab(Tab::Chat);
+        chk(!s.wheel(3), "tabs: on the chat the wheel is the transcript's");
+    }
+
+    // ---- options: the settings change the screen, the verbosity callback carries the log ----
+    {
+        Scene s{Theme{}};
+        Verbosity seen = Verbosity::Normal;
+        int calls = 0;
+        s.on_verbosity = [&](Verbosity v) { seen = v; ++calls; };
+        s.set_tab(Tab::Options);
+        s.present(140, 40, true);
+        s.options_change(+1);
+        chk(s.verbosity() == Verbosity::Verbose && seen == Verbosity::Verbose && calls == 1, "options: verbosity steps and tells the owner");
+        s.options_change(+1);
+        chk(s.verbosity() == Verbosity::Minimal, "options: and wraps");
+        s.options_move(+1);
+        s.options_change(+1);
+        chk(s.reason_view() == ReasonView::Full, "options: the second row is the reasoning view");
+        s.options_move(+1);
+        s.options_change(+1);
+        chk(s.sidebar_hidden(), "options: the third row hides the sidebar");
+        s.set_tab(Tab::Chat);
+        s.present(140, 40, true);
+        chk(s.row_text(0).find("session") == std::string::npos, "options: no sidebar once hidden");
+        s.options_change(+1);
+        chk(!s.sidebar_hidden(), "options: and it comes back");
+    }
+
+    // ---- options: the skin slider cycles the roster and tells the owner (wired as the app wires it) ----
+    {
+        Scene s{Theme{}};
+        s.skin_roster_ = {"neural", "sable", "slate", "amber", "mint", "graphite", "paper"};
+        std::string seen;
+        s.on_skin = [&](const std::string& n) { seen = n; };
+        s.set_tab(Tab::Options);
+        s.present(140, 40, true);
+        bool listed = false, windowed = false;
+        for (int y = 0; y < 40; ++y) {
+            const std::string r = s.row_text(y);
+            if (r.find("skin") != std::string::npos && r.find("neural") != std::string::npos) listed = true;
+            if (r.find("neural") != std::string::npos && r.find("▸") != std::string::npos) windowed = true;
+        }
+        chk(listed, "options: the skin row shows the palette rail");
+        chk(windowed, "options: a long rail is windowed, not printed whole");
+        for (int i = 0; i < 4; ++i) s.options_move(+1);   // down to the skin row
+        s.options_change(+1);
+        chk(seen == "sable" && s.skin_cur_ == 1, "options: the slider steps the roster and tells the owner");
+        for (int i = 0; i < 6; ++i) s.options_change(+1);   // all the way around the rail
+        chk(seen == "neural" && s.skin_cur_ == 0, "options: and wraps");
+    }
+
+    // ---- agents: every child is on the wall, tiled, and a tile zooms ----
+    {
+        Scene s{Theme{}};
+        s.set_tab(Tab::Agents);
+        s.present(160, 48, true);
+        bool empty_note = false;
+        for (int y = 0; y < 8; ++y) empty_note = empty_note || s.row_text(y).find("no agents") != std::string::npos;
+        chk(empty_note, "agents: an empty wall says so");
+        std::vector<AgentLane> lanes;
+        for (int i = 0; i < 24; ++i) {
+            AgentLane a;
+            a.serial = i + 1, a.batch = 1, a.task = i, a.depth = 1, a.state = i < 20 ? 'r' : 'd', a.calls = i, a.ms = 1500;
+            a.goal = "goal for agent " + std::to_string(i);
+            a.now = "▸ read_file src/file" + std::to_string(i) + ".cpp";
+            lanes.push_back(a);
+        }
+        s.set_agents(lanes);
+        s.present(160, 48, true);
+        int seen = 0;
+        for (int i = 0; i < 24; ++i) {
+            const std::string want = "#" + std::to_string(i + 1) + " g";
+            bool hit = false;
+            for (int y = 0; y < 48 && !hit; ++y) hit = s.row_text(y).find(want) != std::string::npos;
+            seen += hit;
+        }
+        chk(seen == 24, "agents: all 24 tiles are on the wall at once on a 160x48 screen (" + std::to_string(seen) + ")");
+        chk(s.row_text(0).find("AGENTS ●20") != std::string::npos, "agents: the tab carries the running count");
+        chk(s.row_text(1).find("24 agents · 20 running · 4 done") != std::string::npos, "agents: the wall's header counts them");
+        int y0 = -1;
+        for (int y = 0; y < 48 && y0 < 0; ++y)
+            if (s.row_text(y).find("#7 g") != std::string::npos) y0 = y;
+        const std::string row = y0 >= 0 ? s.row_text(y0) : std::string();
+        const int col = row.find("#7 g") != std::string::npos ? text_width(row.substr(0, row.find("#7 g"))) : 0;
+        chk(y0 >= 0 && s.click(col, y0 + 1), "agents: a click on a tile zooms it");
+        s.present(160, 48, true);
+        chk(s.row_text(2).find("#7 goal for agent 6") != std::string::npos && s.row_text(2).find("#8 ") == std::string::npos, "agents: a zoomed tile stands alone");
+        chk(s.click(80, 20), "agents: a click on the zoomed tile lets go");
+        s.present(160, 48, true);
+        // far more than tiles can hold: a row per agent, scrolled
+        std::vector<AgentLane> many;
+        for (int i = 0; i < 90; ++i) {
+            AgentLane a;
+            a.serial = i + 1, a.batch = 1, a.task = i, a.state = 'r', a.goal = "g" + std::to_string(i), a.now = "working";
+            many.push_back(a);
+        }
+        s.set_agents(many);
+        s.present(100, 24, true);
+        bool first = false, scroll_hint = false;
+        for (int y = 0; y < 24; ++y) {
+            first = first || s.row_text(y).find("#1 g0") != std::string::npos;
+            scroll_hint = scroll_hint || s.row_text(y).find("below") != std::string::npos;
+        }
+        chk(first && scroll_hint, "agents: past what tiles hold it falls back to rows, with a scroll hint");
+        s.wheel(-3);
+        s.present(100, 24, true);
+        bool moved = true;
+        for (int y = 0; y < 24; ++y) moved = moved && s.row_text(y).find("#1 g0") == std::string::npos;
+        chk(moved, "agents: the wheel scrolls the rows");
+    }
+
+    // ---- the top bar's right side ----
+    {
+        auto arm = [](Scene& s, int epoch_from, int epoch_to) {
+            TapeView t;
+            t.on = true;
+            t.epoch = epoch_from;
+            s.set_tape(t);
+            s.present(140, 40, true);
+            t.epoch = epoch_to;
+            s.set_tape(t);
+        };
+        for (const int e : {6, 66, 666, 6666}) {
+            Scene s{Theme{}};
+            arm(s, e - 1, e);
+            s.present(140, 40, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+            s.present(140, 40, true);
+            chk(s.row_text(0).find("... by three they come") != std::string::npos, "bar text at epoch " + std::to_string(e));
+        }
+        for (const int e : {5, 7, 16, 60, 61, 67, 606, 667}) {
+            Scene s{Theme{}};
+            arm(s, 1, e);
+            s.present(140, 40, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+            s.present(140, 40, true);
+            chk(s.row_text(0).find("by three") == std::string::npos, "bar text absent at epoch " + std::to_string(e));
+        }
+        Scene s{Theme{}};
+        arm(s, 5, 6);
+        s.present(140, 40, true);
+        chk(s.animating(), "bar: animating");
+        s.set_tab(Tab::Options);
+        s.present(140, 40, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+        s.present(140, 40, true);
+        chk(s.row_text(0).find("... by three they come") != std::string::npos, "bar: every tab");
+        Scene narrow{Theme{}};
+        arm(narrow, 65, 66);
+        narrow.present(48, 20, true);
+        chk(narrow.row_text(0).find("by three") == std::string::npos, "bar: narrow width");
+    }
+
+    // ---- the runtime palette swap: one call moves the whole screen ----
+    {
+        Scene s{Theme{}};
+        s.note("a card rendered under the old palette");
+        const std::string first = s.present(120, 30, true);   // warm the frame; the card is cached
+        chk(first.find("38;2;242;233;255") != std::string::npos, "the card renders in the palette of the day");
+        chk(s.present(120, 30, true).empty(), "nothing moves before the swap");
+        s.set_theme(Theme::sable());
+        const std::string after = s.present(120, 30, true);
+        chk(!after.empty(), "set_theme forces the entire frame repaint");
+        chk(after.find("48;2;8;6;9") != std::string::npos, "the obsidian ground covers the screen");
+        chk(after.find("38;2;242;233;255") == std::string::npos, "no cell survives in the old palette");
+        chk(after.find("38;2;233;218;221") != std::string::npos, "the repainted cards wear the new bone");
+        chk(s.present(120, 30, true).empty(), "the frame settles back to a minimal diff");
+    }
+
+    // ---- an art card paints itself at the pane's width, and a grounded theme leaves no cell bare ----
+    {
+        Scene s{Theme::sable()};
+        std::vector<int> widths;
+        s.art([&](int width) {
+            widths.push_back(width);
+            return std::vector<std::vector<Span>>{{{"painted ", {}}, {std::to_string(width), {}}}};
+        });
+        const std::string frame = s.present(150, 30, true);
+        chk(!widths.empty() && widths.back() < 150 - 20, "the painter gets the pane's width, not the terminal's");
+        bool there = false;
+        for (int y = 0; y < 30; ++y) there = there || s.row_text(y).find("painted " + std::to_string(widths.back())) != std::string::npos;
+        chk(there, "the painted row is on the screen");
+        chk(frame.find("49m") == std::string::npos && frame.find("\x1b[0m ") == std::string::npos, "no cell keeps the terminal's own background");
+        s.present(90, 30, true);
+        chk(widths.back() < 90, "a resize paints it again");
     }
 
     // ---- the tape panel names a mid-turn fold, and stays silent without one ----
@@ -1595,6 +1806,16 @@ int main() {
         chk(o.ansi.find(o.kw) == std::string::npos, "a failed call keeps its error colour");
         o = card("run_terminal", R"({"cmd":"make test"})", py_out);
         chk(o.ansi.find(o.kw) == std::string::npos, "a command that names no file says no language");
+        // A read_file result carries its own numbered lines: the path rides the first line, so a
+        // read of a .py colours as python even though the call's path argument is not a plain file.
+        o = card("read_file", R"({"path":"src/app.py"})", R"({"content":"     1|def f():\n     2|    return 1\n"})");
+        chk(o.ansi.find(o.kw) != std::string::npos, "read_file's numbered lines name their language");
+        // A result that carries its own fences colours them: a body with a ```json fence is JSON,
+        // and the fence's language colours the rows inside it (the key `a` is a member name).
+        o = card("run_terminal", R"({"cmd":"cat data.json"})",
+                 R"({"exit":0,"stdout":"```json\n{\"a\": 1}\n```\n"})");
+        chk(o.ansi.find("a") != std::string::npos && o.ansi.find(o.kw) == std::string::npos,
+            "a result's own fence colours its body (json, not python)");
     }
 
     {   // a shell call's command colours in the shell's grammar -- the operator's ask: echo, grep and the
@@ -1838,6 +2059,29 @@ int main() {
             chk(narrow[0] == "head one: alpha" && narrow[1] == "beta gamma", "md: a table with no room becomes records");
             chk(rows(md("| a \\| b | `c|d` |\n|---|---|\n| 1 | 2 |"))[1] == "│ a | b │ c|d │", "md: an escaped pipe and a pipe in code stay in their cell");
         }
+        {   // streaming tables: a head that could start a table is held, not painted as a table
+            // a stream mid-head: the delimiter may still arrive, so the head is held (raw pipe row)
+            const MdOut o1 = md("| name | type | description |\n", 60, true);
+            chk(rows(o1)[0] == "| name | type | description |",
+                "md: a stream mid-head holds the head, paints raw pipes");
+            // the delimiter arrives: the table is confirmed but body has not, so still held
+            const MdOut o2 = md("| name | type | description |\n|---|---|---|\n", 60, true);
+            chk(rows(o2)[0] == "| name | type | description |",
+                "md: head + delimiter without body still holds");
+            // the body arrives: the table is whole, everything paints
+            const MdOut o3 = md("| name | type | description |\n|---|---|---|\n| alice | human | one |\n", 60, true);
+            const auto r3 = rows(o3);
+            chk(r3.size() == 5 && r3[3].find("alice") != std::string::npos,
+                "md: a whole table paints head, delimiter, body, bottom");
+            // a head that never gets a delimiter is prose, not a table
+            const MdOut o4 = md("here is the plan:\n", 60, true);
+            chk(rows(o4)[0] == "here is the plan:", "md: a colon line is prose, not held");
+        }
+        {   // a delimiter row with no columns is not a table
+            const auto r = rows(md("| a |\n| |\n| b |", 30));
+            chk(r.empty() || r[0].find("╭") == std::string::npos,
+                "md: an empty delimiter cell is not a table");
+        }
         {   // fenced code: boxed, titled, its own badge, copies the code without the fence
             const MdOut o = md("Run:\n\n```python\ndef f():\n    return 1\n```\nafter", 30);
             const auto r = rows(o);
@@ -1906,6 +2150,123 @@ int main() {
             s.present(cols, rows_n, false);
             chk(s.row_text(badges[1].first).find("✓") != std::string::npos, "scene: the code badge shows the check after its copy");
         }
+    }
+
+    // ---- the built-in skin roster ----
+    {
+        const auto& names = dd::ui::Theme::built_in_names();
+        chk(!names.empty(), "roster is not empty");
+        bool has_neural = false, has_sable = false;
+        for (const auto& n : names) { if (n == "neural") has_neural = true; if (n == "sable") has_sable = true; }
+        chk(has_neural, "roster carries neural");
+        chk(has_sable, "roster carries sable");
+
+        // The roster is public surface: no name and no branding string it ships may carry the
+        // hidden-features vocabulary. The ban list is spelled as code points on purpose — a file
+        // that bans the words must not carry them itself, and this file is public like everything
+        // the roster touches.
+        const auto mk = [](std::initializer_list<int> cs) {
+            std::string s;
+            for (const int c : cs) s += (char)c;
+            return s;
+        };
+        const std::vector<std::string> banned = {
+            mk({'h','a','i','l'}),                mk({'m','o','t','h','e','r'}),
+            mk({'d','i','a','b','l','o'}),        mk({'l','i','l','i','t','h'}),
+            mk({'b','l','o','o','d','v','e','i','l'}), mk({'c','r','i','m','s','o','n'}),
+            mk({'e','m','b','e','r'}),            mk({'e','p','o','c','h'}),
+            mk({'6','6','6'}),                    mk({'s','c','a','r'}),
+            mk({'t','h','o','r','n'}),            mk({'w','i','n','e'}),
+            mk({'r','o','s','e'}),                mk({'b','o','n','e'}),
+            mk({'v','e','i','l'}),                mk({'t','h','r','e','a','d'}),
+        };
+        const auto lower = [](std::string s) {
+            for (auto& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            return s;
+        };
+        // Whole-word matching: "remembers" carries no "ember", "threading" no "thread" — the ban
+        // is about the words, and honest prose that happens to contain them is not a leak.
+        const auto carries = [&](const std::string& s) {
+            const std::string ls = lower(s);
+            const auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+            for (const std::string& b : banned) {
+                size_t at = 0;
+                bool hit = false;
+                while ((at = ls.find(b, at)) != std::string::npos) {
+                    const bool word_start = at == 0 || !alnum(ls[at - 1]);
+                    const bool word_end = at + b.size() >= ls.size() || !alnum(ls[at + b.size()]);
+                    if (word_start && word_end) { hit = true; break; }
+                    ++at;
+                }
+                chk(!hit, "no whole-word marker in: " + s);
+            }
+        };
+        for (const auto& n : names) carries(n);
+
+        for (const auto& n : names) {
+            dd::ui::Theme t;
+            chk(dd::ui::Theme::built_in(n, &t), std::string("built_in('") + n + "') resolves");
+            carries(t.response_label); carries(t.welcome); carries(t.goodbye); carries(t.agent_name);
+            for (const std::string& v : t.verbs) carries(v);
+            for (const auto& w : t.wings) { carries(w.first); carries(w.second); }
+            // A roster entry is measured before it leaves: text and the response lead both read
+            // on the palette's own ground.
+            chk(dd::ui::Theme::contrast(t.text, t.status_bg) >= 3.0,
+                std::string("text of '") + n + "' reads on its ground");
+            chk(dd::ui::Theme::contrast(t.response, t.status_bg) >= 3.0,
+                std::string("response hue of '") + n + "' reads on its ground");
+        }
+
+        // neural is the default palette: exactly the reconciled struct defaults.
+        dd::ui::Theme def; def.reconcile();
+        dd::ui::Theme n;
+        chk(dd::ui::Theme::built_in("neural", &n), "neural resolves");
+        chk(n.border == def.border && n.title == def.title && n.accent == def.accent &&
+            n.dim == def.dim && n.text == def.text && n.hot == def.hot && n.status_bg == def.status_bg &&
+            n.select_bg == def.select_bg && n.response == def.response && n.bg == def.bg &&
+            n.welcome == def.welcome && n.goodbye == def.goodbye,
+            "neural is the default palette");
+        // The roster's sable is the coat, not the secret: it must NOT be the egg palette.
+        dd::ui::Theme egg = dd::ui::Theme::sable(); egg.reconcile();
+        dd::ui::Theme s1;
+        chk(dd::ui::Theme::built_in("sable", &s1), "sable resolves");
+        chk(s1.border != egg.border && s1.text != egg.text &&
+            s1.response_label != egg.response_label && s1.welcome != egg.welcome,
+            "built_in('sable') is not the egg palette");
+        // An unknown name fails and leaves the out-param untouched.
+        dd::ui::Theme untouch;
+        const uint32_t probe = untouch.border;
+        chk(!dd::ui::Theme::built_in("no-such-skin", &untouch), "unknown name fails");
+        chk(untouch.border == probe, "unknown name leaves the out-param untouched");
+    }
+
+    // ---- grammar word lists survive the YAML typer ----
+    {
+        // true/false/null are words some languages spell; the loader must not lose them to the
+        // parser's own booleans, in an inline list or a block list.
+        auto set = dd::ui::GrammarSet::from_yaml(
+            "languages:\n"
+            "  js:\n"
+            "    keywords: [true, false, null, if, else]\n"
+            "  py:\n"
+            "    keywords:\n"
+            "      - True\n"
+            "      - False\n"
+            "      - None\n",
+            "typer-test");
+        const dd::ui::Grammar* js = set.find("js");
+        chk(js && js->keywords.size() == 5, "inline true/false/null/if/else all load");
+        if (js) {
+            bool has_t = false, has_f = false, has_n = false;
+            for (const auto& k : js->keywords) {
+                if (k == "true") has_t = true;
+                if (k == "false") has_f = true;
+                if (k == "null") has_n = true;
+            }
+            chk(has_t && has_f && has_n, "the booleans arrived as words");
+        }
+        const dd::ui::Grammar* py = set.find("py");
+        chk(py && py->keywords.size() == 3, "block-list True/False/None all load");
     }
 
     if (g_fail) std::printf("%d FAILED\n", g_fail);

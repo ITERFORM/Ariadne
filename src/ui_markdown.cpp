@@ -564,8 +564,13 @@ bool delim_of(const std::string& l, std::vector<int>& align) {
     return !align.empty();
 }
 
+// GFM lets a delimiter row carry fewer cells than the head: the missing columns read as the
+// unaligned default. A head of N and a delimiter of 1 or 2 is the shape models actually write,
+// and refusing it printed the whole table as raw pipes.
 bool table_at(const std::vector<std::string>& L, size_t i, std::vector<int>& align) {
-    return L[i].find('|') != npos && i + 1 < L.size() && delim_of(L[i + 1], align) && cells_of(L[i]).size() == align.size();
+    if (L[i].find('|') == npos || i + 1 >= L.size() || !delim_of(L[i + 1], align)) return false;
+    const size_t head = cells_of(L[i]).size();
+    return align.size() == head || (align.size() == 1 && head > 1) || (align.size() == 2 && head > 2);
 }
 
 bool starts_block(const std::vector<std::string>& L, size_t i) {
@@ -701,7 +706,10 @@ std::vector<Block> parse(const std::vector<std::string>& L) {
             Block b;
             b.k = Block::K::Table;
             b.head = cells_of(l);
-            b.align = al;
+            // a short delimiter means every column the head has and the delimiter does not name
+            // reads unaligned; a long one is clipped to the head's columns.
+            b.align.assign(b.head.size(), 0);
+            for (size_t c = 0; c < al.size() && c < b.head.size(); ++c) b.align[c] = al[c];
             for (i += 2; i < L.size() && !blank(L[i]) && L[i].find('|') != npos; ++i) {
                 std::vector<std::string> r = cells_of(L[i]);
                 r.resize(b.head.size());
@@ -1069,7 +1077,38 @@ MdOut render_markdown(const std::string& md, int width, const Theme& th, const G
         i = e + 1;
     }
     const Ctx cx{th, grammars, palette(th)};
-    Out o = blocks(parse(lines), width, cx.p.text, 0, false, streaming, cx);
+    // A stream mid-table: the delimiter row may still grow a cell, so a table whose head and
+    // delimiter are already on screen but whose body has not started is held back one beat rather
+    // than drawn as raw pipes and healed a frame later. The delimiter is the last line, so the
+    // hold is exactly that one pending row; a finished table (any body row, or the end of the
+    // stream) renders whole.
+    std::vector<std::string> shown;
+    if (streaming) {
+        size_t h = 0;
+        while (h < lines.size() && blank(lines[h])) ++h;   // leading blanks render nothing anyway
+        std::vector<int> al;
+        // A table's head is a pipe row that is not yet a table: the delimiter that would make it
+        // one may still be arriving. Holding it back is safe because a pipe row that IS a
+        // paragraph renders as itself (a lone `|` is not a marker), so a wrong hold costs one
+        // frame of blank and nothing else; a raw `| col | col |` flash costs a flicker.
+        // A delimiter row must carry a dash: a bare `|` is not one, and a stream mid-head would
+        // otherwise read the next arriving `|` as the delimiter and render the head as a table.
+        bool head_only = h < lines.size() && lines[h].find('|') != npos &&
+                         (h + 1 >= lines.size() || !delim_of(lines[h + 1], al) ||
+                          lines[h + 1].find('-') == npos);
+        if (h + 1 < lines.size() && table_at(lines, h, al)) {
+            bool body = false;
+            for (size_t k = h + 2; k < lines.size(); ++k) {
+                if (blank(lines[k])) break;
+                if (lines[k].find('|') != npos) { body = true; break; }
+            }
+            if (!body) shown = std::vector<std::string>(lines.begin(), lines.end() - 2);   // head + delimiter held
+        } else if (head_only && h + 1 == lines.size()) {
+            shown = std::vector<std::string>(lines.begin(), lines.end() - 1);   // the head alone, held
+        }
+    }
+    if (shown.empty()) shown = lines;
+    Out o = blocks(parse(shown), width, cx.p.text, 0, false, streaming, cx);
     while (!o.lines.empty() && o.lines.back().empty()) o.lines.pop_back();
     MdOut out;
     if (max_rows > 0 && static_cast<int>(o.lines.size()) > max_rows) {

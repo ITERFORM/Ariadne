@@ -109,6 +109,27 @@ int trailing_backslashes(const std::string& s) {
     return n;
 }
 
+// Net depth of inline collections outside quotes: > 0 means a `[` or `{` opened on this logical
+// line has not closed, so the deeper lines after it are its continuation. Quote rules match
+// split_commas: a bracket inside a quoted string is text, not a collection.
+int bracket_state(const std::string& s) {
+    int depth = 0;
+    char q = 0;
+    for (size_t k = 0; k < s.size(); ++k) {
+        const char c = s[k];
+        if (q == 0) {
+            if (c == '[' || c == '{') ++depth;
+            else if (c == ']' || c == '}') --depth;
+            else if (c == '"' || c == '\'') q = c;
+        } else if (q == '"' && c == '\\') {
+            ++k;
+        } else if (c == q) {
+            q = 0;
+        }
+    }
+    return depth;
+}
+
 void utf8_append(std::string& out, unsigned cp) {
     if (cp < 0x80) out += static_cast<char>(cp);
     else if (cp < 0x800) {
@@ -365,6 +386,19 @@ Json parse_yaml_impl(const std::string& text) {
                 if (!text.empty()) text += ' ';
                 text += cont;     // fold to a single space
             }
+        }
+        // Fold wrapped inline collections the same way: a `[` or `{` that has not closed by the
+        // end of the logical line keeps its continuation on the next, deeper-indented lines.
+        // An unterminated `[` parses as a plain string, and the deeper lines then end the
+        // enclosing map early — every key written below the wrap is lost with no error at all.
+        int folds = 0;
+        while (bracket_state(text) > 0 && i + 1 < raw.size() && folds < 64) {
+            if (leading_indent(raw[i + 1]) <= indent) break;   // a sibling key, not a continuation
+            ++i;
+            ++folds;
+            std::string cont = rtrim(ltrim(raw[i]));
+            if (!text.empty()) text += ' ';
+            text += cont;
         }
         text = strip_comment(text);
         if (block_indicator(text)) block = indent;

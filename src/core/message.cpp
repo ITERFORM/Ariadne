@@ -8,10 +8,35 @@
 namespace dd {
 namespace core {
 
+// A marker may only lift into an image when the payload could plausibly be
+// one: the mime looks like a mime type, and the payload is pure base64 of a
+// length no real image is below (the smallest container view_image accepts
+// base64s to ~90 characters). Source comments quote the marker format with
+// placeholders — a grep of such a file used to ship "<base64>" as the
+// payload: 8 bytes, first byte 0x3c, which a vision-capable server rejects
+// with a 400 that then sticks in the wire until the session ends. The gate is
+// deliberately conservative: view_image's own payloads are hundreds of
+// kilobytes of [A-Za-z0-9+/=]; nothing legitimate fails this.
+static bool plausible_image(const std::string& mime, const std::string& b64) {
+    if (mime.empty() || mime.find('/') == std::string::npos) return false;
+    if (b64.size() < 16) return false;
+    for (char c : b64) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '+' || c == '/' || c == '=';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 Json message_to_json(const Message& m) {
     Json o = json_obj();
     obj_set(o, "role", json_str(m.role));
-    if (!m.images.empty()) {
+    // Only shippable images decide the shape: a message whose images are all
+    // junk (doc placeholders lifted by an older build) serializes as plain
+    // text, so a vision-capable server never sees a payload it would 400 on.
+    bool shippable = false;
+    for (const auto& img : m.images) shippable |= plausible_image(img.mime, img.b64);
+    if (shippable) {
         // Multimodal content: the OpenAI Chat-Completions form puts the parts
         // in a list when the message carries images. The text part comes first,
         // unchanged, so everything that reads the transcript as text sees the
@@ -24,6 +49,7 @@ Json message_to_json(const Message& m) {
             arr_push(parts, part);
         }
         for (const auto& img : m.images) {
+            if (!plausible_image(img.mime, img.b64)) continue;
             Json part = json_obj();
             obj_set(part, "type", json_str("image_url"));
             Json url = json_obj();
@@ -164,7 +190,9 @@ std::size_t collapse_system_messages(std::vector<Message>& msgs) {
 
 // See the declaration's comment: tool-result payloads ride the message, not
 // the text. An unterminated marker is left alone — malformed tool text must
-// never swallow content on either side of it.
+// never swallow content on either side of it. A terminated marker whose spec
+// cannot be an image (placeholder payloads quoted in source comments) is left
+// alone too: it is text, not a marker.
 void extract_tool_images(Message& m) {
     const std::string head = "[[IMAGE ";
     for (std::size_t p = 0;;) {
@@ -180,11 +208,33 @@ void extract_tool_images(Message& m) {
             ir.digest = spec.substr(0, s1);
             ir.mime = spec.substr(s1 + 1, s2 - s1 - 1);
             ir.b64 = spec.substr(s2 + 1);
-            if (!ir.b64.empty() && !ir.mime.empty()) m.images.push_back(std::move(ir));
+            if (plausible_image(ir.mime, ir.b64)) {
+                m.images.push_back(std::move(ir));
+                m.content.erase(b, (e + 2) - b);
+                p = b;
+                continue;
+            }
         }
-        m.content.erase(b, (e + 2) - b);
-        p = b;
+        p = e + 2;   // not an image: the text stays, and the scan moves on past it
     }
+}
+
+std::size_t drop_image_parts(std::vector<Message>& msgs) {
+    std::size_t dropped = 0;
+    for (Message& m : msgs) {
+        if (m.images.empty()) continue;
+        // Only the parts the wire would have shipped count as dropped; junk (doc placeholders
+        // an older build lifted) was never on the wire and gets no marker.
+        std::size_t shippable = 0;
+        for (const ImageRef& img : m.images)
+            if (plausible_image(img.mime, img.b64)) ++shippable;
+        dropped += shippable;
+        m.images.clear();
+        if (shippable > 0)
+            m.content += "\n\n[" + std::to_string(shippable) + " image part(s) omitted: this server has no vision; "
+                         "the digest in the text above still names the file.]\n";
+    }
+    return dropped;
 }
 
 }  // namespace core

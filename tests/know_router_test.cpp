@@ -1246,6 +1246,26 @@ static void test_router_tools(const fs::path& tmp) {
 
 // ================= the prompt: one voice =================
 static void test_prompt() {
+    {   // the engine's parallelism reaches the model, in the words that fit what it really is
+        PromptComposer::Harness h;
+        h.fan = 32;
+        h.slots = 8;
+        const std::string wide = PromptComposer::harness_contract(h);
+        chk(has(wide, "decodes 8 conversations at once") && has(wide, "ONE batch") && has(wide, "up to 32"),
+            "prompt: a wide engine is named, with the batch and its ceiling");
+        chk(!has(wide, "up to three"), "prompt: the old ceiling is gone");
+        h.slots = 1;
+        const std::string one = PromptComposer::harness_contract(h);
+        chk(has(one, "one conversation at a time") && has(one, "not to go faster") && !has(one, "ONE batch"),
+            "prompt: one slot says delegation is for context, not speed");
+        h.slots = 0;
+        const std::string remote = PromptComposer::harness_contract(h);
+        chk(!has(remote, "conversations at once") && !has(remote, "one conversation at a time") && has(remote, "PARALLEL"),
+            "prompt: an engine we cannot ask is not described");
+        h.slots = 8;
+        h.depth = 1;
+        chk(has(PromptComposer::harness_contract(h), "delegate child"), "prompt: a child still knows it is one");
+    }
     PromptComposer::Contract c;
     const std::string both = PromptComposer::retrieval_contract(c);
     chk(has(both, "<retrieval> notes") && has(both, "MUST be opened") && has(both, "read_file(\"skill://name\")") && has(both, "read_file(\"mem://id\")"), "prompt: the contract names the pointers and how to open them");

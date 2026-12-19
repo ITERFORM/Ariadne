@@ -97,6 +97,64 @@ std::unique_ptr<Ledger> Ledger::open(const fs::path& dir, LedgerOptions opt, std
     return l;
 }
 
+std::unique_ptr<Ledger> Ledger::open_local(const fs::path& local_dir, LedgerOptions opt, std::string* err) {
+    // Local-first mode: no flock on main, just a local lock. Mark PENDING_MERGE.
+    std::error_code ec;
+    fs::create_directories(local_dir, ec);
+    if (ec) {
+        if (err) *err = "cannot create " + local_dir.string() + ": " + ec.message();
+        return nullptr;
+    }
+    std::unique_ptr<Ledger> l(new Ledger);
+    const fs::path lock_path = local_dir / "LOCK";
+    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (err) *err = "cannot open " + lock_path.string() + ": " + std::strerror(errno);
+        return nullptr;
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int why = errno;
+        ::close(fd);
+        if (err) *err = "cannot lock local ledger " + lock_path.string() + ": " + std::strerror(why);
+        return nullptr;
+    }
+    l->lock_.fd = fd;
+    if (::ftruncate(fd, 0) == 0) {
+        const std::string me = std::to_string(::getpid()) + "\n";
+        if (::pwrite(fd, me.data(), me.size(), 0) < 0) {}
+    }
+    // Mark this ledger as pending merge
+    {
+        std::ofstream out(local_dir / "PENDING_MERGE");
+        out << "1\n";
+        out.close();
+    }
+    // Clean up stale temp files
+    for (const auto& e : fs::directory_iterator(local_dir, ec))
+        if (e.path().extension() == ".tmp") fs::remove(e.path(), ec);
+    fs::remove(local_dir / "HEALTH", ec);
+
+    l->dir_ = local_dir, l->opt_ = std::move(opt);
+    SnapshotLoad snap = load_snapshot(local_dir);
+    if (snap.newer) {
+        if (err) *err = "snapshot from a newer version in " + local_dir.string();
+        return nullptr;
+    }
+    l->snapshots_corrupt_ = snap.corrupt;
+    uint64_t floor = 0;
+    if (snap.snap) {
+        floor = snap.snap->last_seq;
+        l->covered_ = snap.snap->covered_segment;
+        l->live_ = std::move(snap.snap->stats);
+    }
+    l->journal_ = Journal::open(local_dir, l->opt_.journal, floor, l->covered_, err);
+    if (!l->journal_) return nullptr;
+    const ReplayInfo info = Journal::replay(local_dir, floor, ~uint64_t{0}, [&](uint64_t, const Record& r) { l->live_.apply(r); });
+    l->recovered_ = info.records, l->replay_newer_ = info.newer, l->replay_undecodable_ = info.undecodable;
+    l->publish();
+    return l;
+}
+
 bool Ledger::load_readonly(const fs::path& dir, Stats& out, Health* health, std::string* err) {
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
@@ -199,6 +257,74 @@ Ledger::Health Ledger::health() const {
     h.last_seq = journal_->last_seq();
     h.sync_errors = c.sync_errors + compaction_sync_errors_.load();
     return h;
+}
+
+bool Ledger::merge_into_main(const fs::path& main_dir, std::string* err) {
+    // Try to acquire flock on main ledger
+    std::error_code ec;
+    fs::create_directories(main_dir, ec);
+    const fs::path lock_path = main_dir / "LOCK";
+    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (err) *err = std::string("cannot open main ledger lock: ") + std::strerror(errno);
+        return false;
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int why = errno;
+        ::close(fd);
+        if (err) *err = why == EWOULDBLOCK ? "main ledger busy (another instance merging)" : "cannot lock main ledger: " + std::string(std::strerror(why));
+        return false;
+    }
+    // We have the lock. Replay local journal into main.
+    // First, load main's current state
+    Stats main_stats;
+    Health main_health;
+    std::string load_err;
+    if (!load_readonly(main_dir, main_stats, &main_health, &load_err)) {
+        // Main doesn't exist or is corrupt — copy local ledger to main
+        ::close(fd);
+        for (const auto& e : fs::directory_iterator(dir_, ec)) {
+            if (e.path().extension() == ".jnl" || e.path().extension() == ".tmp") {
+                fs::copy_file(e.path(), main_dir / e.path().filename(), fs::copy_options::overwrite_existing, ec);
+            }
+        }
+        fs::remove(dir_ / "PENDING_MERGE", ec);
+        return true;
+    }
+    // Main exists. Replay local journal segments into main.
+    uint64_t local_active = journal_->active_segment();
+    bool success = true;
+    for (uint64_t idx = 1; idx < local_active; ++idx) {
+        const fs::path seg_path = dir_ / ("seg-" + std::to_string(idx) + ".jnl");
+        if (!fs::exists(seg_path, ec)) continue;
+        // Copy segment to main
+        fs::copy_file(seg_path, main_dir / seg_path.filename(), fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            if (err) *err = "cannot copy segment " + std::to_string(idx) + ": " + ec.message();
+            success = false;
+            break;
+        }
+    }
+    // Copy active segment too
+    const fs::path active_path = dir_ / ("seg-" + std::to_string(local_active) + ".jnl");
+    if (fs::exists(active_path, ec)) {
+        fs::copy_file(active_path, main_dir / active_path.filename(), fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            if (err) *err = "cannot copy active segment: " + ec.message();
+            success = false;
+        }
+    }
+    ::close(fd);
+    if (success) {
+        // Remove PENDING_MERGE marker
+        fs::remove(dir_ / "PENDING_MERGE", ec);
+    }
+    return success;
+}
+
+bool Ledger::has_pending_merge() const {
+    std::error_code ec;
+    return fs::exists(dir_ / "PENDING_MERGE", ec);
 }
 
 }  // namespace learn

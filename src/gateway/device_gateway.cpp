@@ -498,7 +498,11 @@ bool DeviceGateway::handle(const net::Request& req, net::Conn& conn) const {
         return true;
     }
     if (req.path == "/health" && req.method == "GET") {
-        conn.json(200, R"({"status":"ok","gateway":"running","agent":"ariadne"})");
+        // W13: the handshake-failure counter rides /health unauthenticated —
+        // counts only, no secrets — so `mazemaker chain-doctor` can spot a
+        // client with a stale pin without holding the gateway token.
+        conn.json(200, std::string(R"({"status":"ok","gateway":"running","agent":"ariadne","tls_handshake_fails":)")
+                       + std::to_string(net::tls_handshake_fails().load()) + "}");
         return true;
     }
     if (req.path == "/command" && req.method == "POST") {

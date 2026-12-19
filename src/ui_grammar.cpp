@@ -34,11 +34,17 @@ std::vector<std::string> words_of(const core::Json* j) {
     std::vector<std::string> out;
     if (!j) return out;
     if (j->type == core::Json::Arr) {
-        for (const auto& p : j->arr)
-            if (p && p->type == core::Json::Str) {
-                const std::string w = word_of(p->str);
-                if (!w.empty()) out.push_back(w);
-            }
+        for (const auto& p : j->arr) {
+            if (!p) continue;
+            // A word list may spell a word the YAML typer reads as its own: true/false/null are
+            // words here, not the parser's booleans. How a language spells its keywords is a fact
+            // about the language, so the loader stringifies them instead of dropping them whole.
+            std::string w;
+            if (p->type == core::Json::Str) w = word_of(p->str);
+            else if (p->type == core::Json::Bool) w = word_of(p->b ? "true" : "false");
+            else if (p->type == core::Json::Null) w = word_of("null");
+            if (!w.empty()) out.push_back(w);
+        }
     } else if (j->type == core::Json::Str) {
         std::string cur;
         for (const char ch : j->str) {

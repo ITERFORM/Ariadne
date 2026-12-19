@@ -112,7 +112,10 @@ std::optional<Identity> create(const fs::path& dir, std::string& error) {
     X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600);
     X509_gmtime_adj(X509_getm_notAfter(cert.get()), 60L * 60 * 24 * 365 * 10);   // the pin is the identity, not the dates
     X509_set_pubkey(cert.get(), key.get());
-    X509_NAME* name = X509_get_subject_name(cert.get());
+    // OpenSSL 4 headers: the subject getter returns const, while X509_NAME_add_entry_by_txt
+    // still mutates the name in place by design (there is no public X509_NAME_new to build one
+    // instead). The name belongs to the cert we are building; the cast is the mutation point.
+    X509_NAME* name = const_cast<X509_NAME*>(X509_get_subject_name(cert.get()));
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("ariadne-gateway"), -1, -1, 0);
     X509_set_issuer_name(cert.get(), name);
     if (X509_sign(cert.get(), key.get(), EVP_sha256()) <= 0) { error = "self-signing failed: " + openssl_error(); return std::nullopt; }

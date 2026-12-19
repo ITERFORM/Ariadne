@@ -223,6 +223,7 @@ This avoids treating the entire conversation history as indispensable working ma
 - **No mandatory summarization dependency.** The rebase path does not require a generated conversation summary.
 - **Protect active work.** Older complete tool groups yield before the newest working group.
 - **Account for truncation.** Context and tool-output cuts are observable, not silent.
+- **Endpoint capabilities are read, not assumed.** Image parts ride the wire only where the server's `/props` says it decodes them; elsewhere they are dropped with a marker in the message itself, and the tape keeps its image references, so a restart with vision re-arms them without a re-read. Compression watermarks scale against the KV pool the server reports — the engine's real shared cache — not a fixed token guess.
 - **Separate memory from machine state.** Live commands describe the current environment; external memory describes previous experience.
 
 ### Prefix reuse in practice
@@ -390,6 +391,10 @@ It includes:
 - UTF-8 input and line editing.
 - Command history and bracketed paste.
 - Mouse-wheel support.
+- Tabs in the main panel's top border: the conversation, **C++** (the engine's own slots, counters and
+  tokens per second, and the harness's tape and rings), **Agents** (every `delegate_task` child at once, tiled,
+  one slot each; click a tile to zoom it) and **Options**. Switch with alt-1…4, F1…F4, a click on the border,
+  or `/tab`.
 - Terminal restoration.
 - Runtime syntax highlighting.
 - Theme reconciliation using WCAG relative luminance.
@@ -497,7 +502,7 @@ Ariadne names itself on an endpoint that files usage by app, so its traffic is f
 
 ```yaml
 model:
-  referer: https://github.com/itsXactlY/ariadne   # the identifier; empty = no attribution header
+  referer: https://github.com/ITERFORM/ariadne   # the identifier; empty = no attribution header
   app_title: Ariadne                              # display name in the rankings
   app_categories: cli-agent                       # documented names only; others are dropped
   attribution: off                                # false | off | none = send none of them

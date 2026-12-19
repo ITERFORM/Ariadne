@@ -268,12 +268,22 @@ void Router::run(const Intent& in, Delivery& d, std::vector<std::string>& notes)
             std::vector<Hit>& bucket = k == Kind::Skill ? shown.skills : k == Kind::Memory ? shown.memory : shown.tools;
             for (auto& h : cat->search(in.query, policy_.top_k + 4)) {
                 if (bucket.size() >= cap) break;
-                if (h.matched >= 2 && !conf.offers(h, cat->size())) {   // a near miss: the counterfactual
+                // A skill whose terms match the topic, the premise or the open ledger is OFFERED
+                // whatever the confidence floor says: the floor guards auto-opening a head (which
+                // costs tokens), not the offer (which the model is free to ignore). Seen/refused/
+                // bodyless guards still apply -- they are the model's own revealed preferences.
+                const bool forced_offer = k == Kind::Skill && h.matched >= 2 && h.card.has_body &&
+                                          !seen(h.card.uri, in.where) && !refused(h.card.uri);
+                if (h.matched >= 2 && !conf.offers(h, cat->size()) && !forced_offer) {   // a near miss: the counterfactual
                     Event e = ev(Event::Type::Shadow, h.card.uri, in.reason);
                     e.score = static_cast<float>(h.score);
                     e.mass = static_cast<float>(h.mass);
                     e.matched = h.matched;
                     sink_->emit(std::move(e));
+                }
+                if (forced_offer) {
+                    bucket.push_back(std::move(h));
+                    continue;
                 }
                 if (!conf.offers(h, cat->size()) || seen(h.card.uri, in.where)) continue;
                 if (refused(h.card.uri)) continue;   // offered often, opened rarely: it does not get this slot

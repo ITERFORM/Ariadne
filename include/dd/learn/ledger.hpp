@@ -45,6 +45,9 @@ public:
     // nullptr (and *err) when the directory cannot be used, or holds a snapshot from a newer version
     // (left untouched: learning stays off rather than damage it).
     static std::unique_ptr<Ledger> open(const std::filesystem::path& dir, LedgerOptions opt = {}, std::string* err = nullptr);
+    // Local-first mode: open a local ledger (no flock on main), mark PENDING_MERGE.
+    // The local ledger is independent; merge_into_main() replays it into the main ledger on exit.
+    static std::unique_ptr<Ledger> open_local(const std::filesystem::path& local_dir, LedgerOptions opt = {}, std::string* err = nullptr);
     // Read-only: the newest snapshot and the journal tail folded into `out`; creates, truncates and deletes nothing.
     static bool load_readonly(const std::filesystem::path& dir, Stats& out, Health* health = nullptr, std::string* err = nullptr);
     ~Ledger();
@@ -63,6 +66,12 @@ public:
     core::SnapCell<Stats>::Read snapshot() const { return cell_.read(); }
     Health health() const;
     const std::filesystem::path& dir() const { return dir_; }
+    // Local-first: merge this ledger's journal into the main ledger at main_dir.
+    // Returns true on success (main flock acquired, journal replayed, PENDING_MERGE removed).
+    // Returns false if main is busy (another instance is merging) or on error.
+    bool merge_into_main(const std::filesystem::path& main_dir, std::string* err = nullptr);
+    // True if this ledger has a PENDING_MERGE marker (local-first mode).
+    bool has_pending_merge() const;
 
 private:
     Ledger() = default;

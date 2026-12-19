@@ -61,8 +61,12 @@ class Handler(BaseHTTPRequestHandler):
         # A turn that opens with the operator's words asks for a call; the request carrying the
         # results answers. Turn two asks a SHORT call: if the previous turn's Esc were still set,
         # that call would never run and its output would never appear — which is the whole point.
-        wants_tool = tool_mode and bool(msgs) and msgs[-1].get("role") == "user"
         first_turn = len(users) <= 1
+        # A tool result came back: the turn is over and this text is the answer. DD_STUB_TOOL_RESULT
+        # is a render probe that needs a tool card WITH a result on screen (the grammar-file probe):
+        # the answer file, when set, still says what the model then replies.
+        tool_result = any(m.get("role") == "tool" for m in msgs)
+        wants_tool = tool_mode and bool(msgs) and msgs[-1].get("role") == "user" and not tool_result
         answer = "stub answer"
         pieces = ["stub", " answer"]
         if os.environ.get("DD_STUB_ANSWER_FILE"):   # a render probe: this text, streamed in small chunks
@@ -102,6 +106,31 @@ class Handler(BaseHTTPRequestHandler):
                         "arguments": json.dumps({"cmd": os.environ["DD_STUB_TOOL_COMMAND2"]}),
                     },
                 })
+        if tool_result and not wants_tool:
+            # the request carrying the tool result: answer with the text (streamed in small chunks
+            # when an answer file is set, as a render probe needs)
+            if req.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                for piece in pieces:
+                    chunk = {"choices": [{"index": 0, "delta": {"content": piece}}]}
+                    self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                    self.wfile.flush()
+                done = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                self.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            body = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": answer}}],
+                               "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
