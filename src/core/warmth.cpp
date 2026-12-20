@@ -117,7 +117,7 @@ std::string repeat(const char* g, int n) {
 }
 
 // The art: its left half as runs ((length - 1) << 5 | colour), mirrored; two pixels to a cell.
-[[maybe_unused]] std::vector<std::vector<Ink>> art() {
+std::vector<std::vector<Ink>> art() {
     const std::string tint = open_(kTint), grain = open_(kGrain);
     std::vector<uint8_t> px;
     for (const unsigned char c : grain) px.insert(px.end(), size_t(c >> 5) + 1, uint8_t(c & 31));
@@ -167,191 +167,48 @@ void emit_note(int stage, const std::string& s) {   // the caller holds g_mu; st
 
 }  // namespace
 
-// Variant 1: The Thread — minimal, geometric, thread/labyrinth motif
-std::vector<std::vector<Ink>> sheet_thread(int cols, int kInner) {
-    constexpr uint32_t kThread = 0xC9A0FF;  // pale violet
-    constexpr uint32_t kShadow = 0x1A0F2E;  // deep indigo
-    const std::string text = "ARIADNE // THREAD SYSTEM";
-    std::vector<std::vector<Ink>> o;
-    if (cols < kInner + 2) {
-        o.push_back({{text, kThread, 0, true}});
-        return o;
-    }
-    const std::string margin(size_t(cols - kInner - 2) / 2, ' ');
-    const Ink side{"│", kShadow, kVoid};
-    const auto space = [](int n) { return Ink{std::string(size_t(n), ' '), kThread, kVoid}; };
-    const auto row = [&](std::vector<Ink> body, int used, int left = -1) {
-        if (left < 0) left = (kInner - used) / 2;
-        std::vector<Ink> r{{margin, kThread, 0}, side, space(left)};
-        r.insert(r.end(), body.begin(), body.end());
-        r.push_back(space(kInner - left - used));
-        r.push_back(side);
-        o.push_back(std::move(r));
-    };
-    // geometric thread pattern
-    o.push_back({{margin, kThread, 0}, {"╭" + repeat("─", kInner) + "╮", kShadow, kVoid}});
-    row({}, 0);
-    row({{"│", kThread, kVoid}, space(kInner/2 - 10), {"◢◣", kThread, kVoid}, space(6), {"◢◣", kThread, kVoid}, space(kInner/2 - 10), {"│", kThread, kVoid}}, kInner);
-    row({}, 0);
-    row({{"│", kThread, kVoid}, space(kInner/2 - 10), {"◤◥", kThread, kVoid}, space(6), {"◤◥", kThread, kVoid}, space(kInner/2 - 10), {"│", kThread, kVoid}}, kInner);
-    row({}, 0);
-    row({{text, kThread, kVoid, true}}, int(text.size()));
-    row({}, 0);
-    row({{"│", kThread, kVoid}, space(4), {"◇", kThread, kVoid}, space(2), {"◇", kThread, kVoid}, space(2), {"◇", kThread, kVoid}, space(2), {"◇", kThread, kVoid}, space(2), {"◇", kThread, kVoid}, space(4), {"│", kThread, kVoid}}, kInner);
-    row({}, 0);
-    o.push_back({{margin, kThread, 0}, {"╰" + repeat("─", kInner) + "╯", kShadow, kVoid}});
-    return o;
-}
-
-// Variant 2: The Oracle — ethereal, prophecy-style
-std::vector<std::vector<Ink>> sheet_oracle(int cols, int kInner) {
-    constexpr uint32_t kMist = 0xB8C5D3;    // pale blue-gray
-    constexpr uint32_t kVoid_ink = 0x0A0E14; // near-black
-    const std::string verse[] = {"The system awakens.", "Threads converge.", "Purpose unclear.", "Yet here we are."};
-    std::vector<std::vector<Ink>> o;
-    if (cols < kInner + 2) {
-        for (const auto& v : verse) o.push_back({{v, kMist, 0, false, true}});
-        return o;
-    }
-    const std::string margin(size_t(cols - kInner - 2) / 2, ' ');
-    const Ink side{"│", kVoid_ink, kVoid};
-    const auto space = [](int n) { return Ink{std::string(size_t(n), ' '), kMist, kVoid}; };
-    const auto row = [&](std::vector<Ink> body, int used, int left = -1) {
-        if (left < 0) left = (kInner - used) / 2;
-        std::vector<Ink> r{{margin, kMist, 0}, side, space(left)};
-        r.insert(r.end(), body.begin(), body.end());
-        r.push_back(space(kInner - left - used));
-        r.push_back(side);
-        o.push_back(std::move(r));
-    };
-    o.push_back({{margin, kMist, 0}, {"╭" + repeat("─", kInner) + "╮", kVoid_ink, kVoid}});
-    row({}, 0);
-    for (const auto& v : verse) {
-        row({{v, kMist, kVoid, false, true}}, int(v.size()));
-        row({}, 0);
-    }
-    row({{"· · ·", kMist, kVoid}}, 5);
-    row({}, 0);
-    o.push_back({{margin, kMist, 0}, {"╰" + repeat("─", kInner) + "╯", kVoid_ink, kVoid}});
-    return o;
-}
-
-// Variant 3: The Forge — industrial, mechanical
-std::vector<std::vector<Ink>> sheet_forge(int cols, int kInner) {
-    constexpr uint32_t kSteel = 0x7A8B99;     // gunmetal
-    constexpr uint32_t kSpark = 0xFFAA00;     // amber
-    constexpr uint32_t kRust = 0x8B4513;      // brown
-    const std::string text = "ARIADNE // SYSTEM ONLINE";
-    std::vector<std::vector<Ink>> o;
-    if (cols < kInner + 2) {
-        o.push_back({{text, kSpark, 0, true}});
-        return o;
-    }
-    const std::string margin(size_t(cols - kInner - 2) / 2, ' ');
-    const Ink side{"│", kRust, kVoid};
-    const auto space = [](int n) { return Ink{std::string(size_t(n), ' '), kSteel, kVoid}; };
-    const auto row = [&](std::vector<Ink> body, int used, int left = -1) {
-        if (left < 0) left = (kInner - used) / 2;
-        std::vector<Ink> r{{margin, kSteel, 0}, side, space(left)};
-        r.insert(r.end(), body.begin(), body.end());
-        r.push_back(space(kInner - left - used));
-        r.push_back(side);
-        o.push_back(std::move(r));
-    };
-    o.push_back({{margin, kSteel, 0}, {"┏" + repeat("━", kInner) + "┓", kRust, kVoid}});
-    row({}, 0);
-    // gear teeth
-    row({{"│", kSteel, kVoid}, space(8), {"⚙", kSpark, kVoid}, space(2), {"⚙", kSpark, kVoid}, space(2), {"⚙", kSpark, kVoid}, space(kInner - 24), {"│", kSteel, kVoid}}, kInner);
-    row({}, 0);
-    row({{text, kSpark, kVoid, true}}, int(text.size()));
-    row({}, 0);
-    // status lines
-    row({{"│", kSteel, kVoid}, space(4), {"[OK]", kSpark, kVoid}, space(2), {"core", kSteel, kVoid}, space(10), {"[OK]", kSpark, kVoid}, space(2), {"memory", kSteel, kVoid}, space(4), {"│", kSteel, kVoid}}, kInner);
-    row({}, 0);
-    o.push_back({{margin, kSteel, 0}, {"┗" + repeat("━", kInner) + "┛", kRust, kVoid}});
-    return o;
-}
-
-// Variant 4: The Garden — organic, flowing
-std::vector<std::vector<Ink>> sheet_garden(int cols, int kInner) {
-    constexpr uint32_t kLeaf = 0x4A7C4E;      // forest green
-    constexpr uint32_t kPetal = 0xD4A5C9;     // soft pink
-    constexpr uint32_t kEarth = 0x2D1B0E;     // dark brown
-    const std::string text = "ARIADNE // AWAKENING";
-    std::vector<std::vector<Ink>> o;
-    if (cols < kInner + 2) {
-        o.push_back({{text, kPetal, 0, false, true}});
-        return o;
-    }
-    const std::string margin(size_t(cols - kInner - 2) / 2, ' ');
-    const Ink side{"│", kEarth, kVoid};
-    const auto space = [](int n) { return Ink{std::string(size_t(n), ' '), kLeaf, kVoid}; };
-    const auto row = [&](std::vector<Ink> body, int used, int left = -1) {
-        if (left < 0) left = (kInner - used) / 2;
-        std::vector<Ink> r{{margin, kLeaf, 0}, side, space(left)};
-        r.insert(r.end(), body.begin(), body.end());
-        r.push_back(space(kInner - left - used));
-        r.push_back(side);
-        o.push_back(std::move(r));
-    };
-    o.push_back({{margin, kLeaf, 0}, {"╭" + repeat("░", kInner) + "╮", kEarth, kVoid}});
-    row({}, 0);
-    // vines
-    row({{"│", kLeaf, kVoid}, space(6), {"╰", kLeaf, kVoid}, {"─", kLeaf, kVoid}, {"╯", kLeaf, kVoid}, space(8), {"╭", kLeaf, kVoid}, {"─", kLeaf, kVoid}, {"╮", kLeaf, kVoid}, space(kInner - 24), {"│", kLeaf, kVoid}}, kInner);
-    row({}, 0);
-    row({{"│", kLeaf, kVoid}, space(4), {"✿", kPetal, kVoid}, space(6), {"❀", kPetal, kVoid}, space(6), {"✿", kPetal, kVoid}, space(kInner - 26), {"│", kLeaf, kVoid}}, kInner);
-    row({}, 0);
-    row({{text, kPetal, kVoid, false, true}}, int(text.size()));
-    row({}, 0);
-    o.push_back({{margin, kLeaf, 0}, {"╰" + repeat("░", kInner) + "╯", kEarth, kVoid}});
-    return o;
-}
-
-// Variant 5: The Mirror — reflective, philosophical
-std::vector<std::vector<Ink>> sheet_mirror(int cols, int kInner) {
-    constexpr uint32_t kGlass = 0x9BB8D3;     // light blue
-    constexpr uint32_t kDepth = 0x0F1419;     // deep blue-black
-    const std::string text = "ARIADNE // WHO CALLS?";
-    std::vector<std::vector<Ink>> o;
-    if (cols < kInner + 2) {
-        o.push_back({{text, kGlass, 0, false, true}});
-        return o;
-    }
-    const std::string margin(size_t(cols - kInner - 2) / 2, ' ');
-    const Ink side{"│", kDepth, kVoid};
-    const auto space = [](int n) { return Ink{std::string(size_t(n), ' '), kGlass, kVoid}; };
-    const auto row = [&](std::vector<Ink> body, int used, int left = -1) {
-        if (left < 0) left = (kInner - used) / 2;
-        std::vector<Ink> r{{margin, kGlass, 0}, side, space(left)};
-        r.insert(r.end(), body.begin(), body.end());
-        r.push_back(space(kInner - left - used));
-        r.push_back(side);
-        o.push_back(std::move(r));
-    };
-    o.push_back({{margin, kGlass, 0}, {"╔" + repeat("═", kInner) + "╗", kDepth, kVoid}});
-    row({}, 0);
-    // mirror effect: symmetric
-    row({{"│", kGlass, kVoid}, space(kInner/2 - 8), {"◇", kGlass, kVoid}, space(4), {"◇", kGlass, kVoid}, space(kInner/2 - 8), {"│", kGlass, kVoid}}, kInner);
-    row({}, 0);
-    row({{"│", kGlass, kVoid}, space(kInner/2 - 8), {"◆", kGlass, kVoid}, space(4), {"◆", kGlass, kVoid}, space(kInner/2 - 8), {"│", kGlass, kVoid}}, kInner);
-    row({}, 0);
-    row({{text, kGlass, kVoid, false, true}}, int(text.size()));
-    row({}, 0);
-    o.push_back({{margin, kGlass, 0}, {"╚" + repeat("═", kInner) + "╝", kDepth, kVoid}});
-    return o;
-}
-
+// The card, `cols` wide at most: framed and centred, or the words alone when the frame would wrap.
 std::vector<std::vector<Ink>> sheet(int cols) {
-    static thread_local std::mt19937 rng(std::random_device{}());
-    const int variant = rng() % 5;
-    switch (variant) {
-        case 0: return sheet_thread(cols, kInner);
-        case 1: return sheet_oracle(cols, kInner);
-        case 2: return sheet_forge(cols, kInner);
-        case 3: return sheet_garden(cols, kInner);
-        case 4: return sheet_mirror(cols, kInner);
-        default: return sheet_thread(cols, kInner);  // fallback
+    const std::string verse[] = {open_(kV3), open_(kV4), open_(kV5), open_(kV6)};
+    const std::string head = open_(kV0), mark = open_(kV1), call = open_(kV2), hail = open_(kV7), name = open_(kV8);
+    std::vector<std::vector<Ink>> o;
+    if (cols < kInner + 2) {
+        o.push_back({{call, kRose, 0, true}});
+        for (const std::string& v : verse) o.push_back({{v, kBone, 0, false, true}});
+        o.push_back({{hail, kEmber, 0, true}});
+        o.push_back({{name, kRose, 0, false, true}});
+        return o;
     }
+    const std::string margin(size_t(cols - kInner - 2) / 2, ' ');
+    const Ink side{"│", kWine, kVoid};
+    const auto space = [](int n) { return Ink{std::string(size_t(n), ' '), kBone, kVoid}; };
+    // `body` is `used` columns wide; left < 0 centres it
+    const auto row = [&](std::vector<Ink> body, int used, int left = -1) {
+        if (left < 0) left = (kInner - used) / 2;
+        std::vector<Ink> r{{margin, kBone, 0}, side, space(left)};
+        r.insert(r.end(), body.begin(), body.end());
+        r.push_back(space(kInner - left - used));
+        r.push_back(side);
+        o.push_back(std::move(r));
+    };
+    const auto words = [&](const std::string& t, uint32_t h, bool bold = false, bool italic = false) { row({{t, h, kVoid, bold, italic}}, int(t.size())); };
+    const auto edge = [&](const char* a, const char* b) { o.push_back({{margin, kBone, 0}, {a + repeat("─", kInner) + b, kWine, kVoid}}); };
+    edge("╭", "╮");
+    row({{head, kThorn, kVoid}, space(kInner - 4 - int(head.size()) - int(mark.size())), {mark, kThorn, kVoid}}, kInner - 4, 2);
+    row({}, 0);
+    for (std::vector<Ink>& a : art()) row(std::move(a), kSpan);
+    row({}, 0);
+    words(call, kRose, true);
+    row({}, 0);
+    for (const std::string& v : verse) words(v, kBone, false, true);
+    row({}, 0);
+    row({{repeat("─", 14), kWine, kVoid}, space(2), {"◆", kEmber, kVoid}, space(2), {repeat("─", 14), kWine, kVoid}}, 33);
+    row({}, 0);
+    words(hail, kEmber, true);
+    words(name, kRose, false, true);
+    row({}, 0);
+    edge("╰", "╯");
+    return o;
 }
 
 void tick(uint64_t completed) {
