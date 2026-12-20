@@ -1718,6 +1718,33 @@ bool code_head(const std::string& body) {
     return false;
 }
 
+// Whether a +/- line's head reads as prose rather than code: three or more bare words separated
+// by single spaces, plus sentence punctuation, and no assignment or block delimiters. Code
+// carries operators and braces; prose carries words and commas. A `-` bullet whose head is prose
+// is a list item, not a deletion: code_head's punctuation-presence test alone calls
+// "- The strings mem0, zep, LOCOMO appear nowhere" a deletion, and the whole Say card follows it
+// into the bare-diff path and paints raw.
+bool prose_head(const std::string& body) {
+    if (body.size() < 8) return false;
+    if (body.find('=') != std::string::npos || body.find('{') != std::string::npos) return false;
+    const bool punct = body.find(", ") != std::string::npos || body.find("; ") != std::string::npos ||
+        body.find(" — ") != std::string::npos || body.find(" – ") != std::string::npos ||
+        body.back() == '.' || body.back() == ',' || body.back() == ':';
+    if (!punct) return false;
+    size_t pos = 0, words = 0;
+    while (pos < body.size()) {
+        while (pos < body.size() && body[pos] == ' ') ++pos;
+        const size_t start = pos;
+        while (pos < body.size() && body[pos] != ' ') ++pos;
+        if (pos - start >= 2) {
+            bool letters = true;
+            for (size_t i = start; i < pos; ++i) if (!ascii_letter(body[i])) { letters = false; break; }
+            if (letters && ++words >= 3) return true;
+        }
+    }
+    return false;
+}
+
 // How many rows a hunk header claims: `@@ -a,b +c,d @@` deletes up to b lines and adds up to d,
 // and a context line sits in both counts, so b + c is the ceiling on the rows that follow. A
 // malformed header claims nothing rather than painting whatever comes after it.
@@ -1760,7 +1787,79 @@ int hunk_contract(const std::string& row) {
 // The body-side heuristic: a row nobody claimed is read as a patch row only on evidence — a hunk
 // header, a file header, a V4A marker, or a +/- whose head is code. A fence that names a patch
 // language bypasses this entirely (see highlight_row): the fence is the authority, this is a guess.
+// Whether the body carries markdown structure a patch never carries: an ATX heading at column
+// zero, a pipe-table separator or row, **emphasis**, or a [link](url). The dispatch asks one
+// question — bare patch or prose — and asks it once: a unified diff's rows begin with +, -, @,
+// or a space, never with #, |, or **x, so markdown structure settles it before any +/- is read.
+// Fenced code inside a markdown body is unaffected: the fence scan below owns its own rows, and
+// the markdown renderer paints fences as code blocks.
+bool looks_like_markdown(const std::string& body) {
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t end = body.find('\n', pos);
+        const bool last = end == std::string::npos;
+        if (last) end = body.size();
+        // ATX heading at column zero. An indented `#` is a patch context line, so the column is
+        // the claim: `## Heading` is markdown, ` # note` is not.
+        if (end > pos && body[pos] == '#') {
+            size_t p = pos;
+            while (p < end && body[p] == '#') ++p;
+            if (p - pos <= 6 && (p == end || ascii_space(body[p]))) return true;
+        }
+        // Pipe table: a separator of |, -, : and spaces carrying both a dash and a pipe, or a
+        // row that opens and closes on a pipe. A patch row never begins at column zero with |.
+        {
+            bool has_dash = false, has_pipe = false, other = false;
+            for (size_t i = pos; i < end; ++i) {
+                const char c = body[i];
+                if (c == '-') has_dash = true;
+                else if (c == '|') has_pipe = true;
+                else if (c != ':' && c != ' ') { other = true; break; }
+            }
+            if (!other && has_dash && has_pipe) return true;
+        }
+        if (end > pos + 1 && body[pos] == '|') {
+            size_t q = end;
+            while (q > pos && ascii_space(body[q - 1])) --q;
+            if (q > pos && body[q - 1] == '|') return true;
+        }
+        // **emphasis**: `**` opening on a non-space and closing on a non-space, wrapping clean
+        // content. `a ** b` is an exponent operator (the operator is followed by a space), and
+        // `(a**b)**c` is exponentiation with parentheses: code punctuation between the markers
+        // says code, so only emphasis whose content carries no `=(){};[]` counts.
+        for (size_t i = pos; i + 1 < end; ++i) {
+            if (body[i] != '*' || body[i + 1] != '*') continue;
+            const size_t after = i + 2;
+            if (after >= end || ascii_space(body[after])) continue;
+            for (size_t j = after; j + 1 < end; ++j) {
+                if (body[j] != '*' || body[j + 1] != '*' || j <= after || ascii_space(body[j - 1])) continue;
+                bool clean = true;
+                for (size_t k = after; k < j; ++k) {
+                    const char c = body[k];
+                    if (c == '=' || c == '(' || c == ')' || c == '{' || c == '}' || c == ';' ||
+                        c == '[' || c == ']') { clean = false; break; }
+                }
+                if (clean) return true;
+                break;   // this opening's first closer is code: this opening is not emphasis
+            }
+        }
+        // [text](url): a link's close bracket followed by an open paren.
+        for (size_t i = pos; i < end; ++i) {
+            if (body[i] != '[') continue;
+            const size_t close = body.find(']', i);
+            if (close != std::string::npos && close < end && close + 1 < end && body[close + 1] == '(') return true;
+        }
+        pos = last ? body.size() : end + 1;
+    }
+    return false;
+}
+
 bool looks_like_diff(const std::string& body) {
+    // One question, asked once: bare patch or prose. Markdown structure answers it — a diff's
+    // rows begin with +, -, @ or a space, never with #, |, or **x. Without this gate a message
+    // whose hyphen bullets carry code punctuation ("... appear nowhere in the results.") is
+    // read as a patch, and the whole Say card paints raw.
+    if (looks_like_markdown(body)) return false;
     size_t pos = 0;
     bool fenced = false;
     while (pos < body.size()) {
@@ -1789,7 +1888,11 @@ bool looks_like_diff(const std::string& body) {
         if (k == DiffKind::Add || k == DiffKind::Del) {
             size_t head = pos + 1;
             while (head < end && ascii_space(body[head])) ++head;
-            if (code_head(body.substr(head, end - head))) return true;
+            const std::string head_row = body.substr(head, end - head);
+            // A prose head is not evidence: the bullet is a list item, not a deletion. Fall
+            // through to the row advance below -- a `continue` here skips the advance and spins
+            // on the same row forever.
+            if (!prose_head(head_row) && code_head(head_row)) return true;
         }
         pos = end + 1;
     }

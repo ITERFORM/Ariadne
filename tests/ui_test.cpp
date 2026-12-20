@@ -1369,6 +1369,69 @@ int main() {
         chk(dash.size() == 1 && dash[0].st == Style{th.text}, "prose after a closed fence stays prose");
         chk(looks_like_diff("--- a/src/ui.cpp\\n+++ b/src/ui.cpp\\n@@ -1,3 +1,4 @@\\n-int x;\\n+int y;"),
             "an unfenced patch is still recognised");
+        // The dispatch's one question: bare patch or prose — asked once, before any +/- is read.
+        // The bug this pins: a Say card whose hyphen bullets carry code punctuation ("... appear
+        // nowhere in the results.") read the bullet as a deletion, and the whole message painted
+        // raw — no box, no headings, no table.
+        const std::string md_message =
+            "## What they are\n"
+            "\n"
+            "Three **pulse research reports**, generated **Aug 25, 22:01**.\n"
+            "\n"
+            "| File | Intended topic |\n"
+            "|---|---|\n"
+            "| `competitor-scan/...` | Memory-framework competitors (Mem0, Zep) benchmarked on LOCOMO |\n"
+            "\n"
+            "- The strings mem0, zep, LOCOMO, LongMemEval, token cost appear nowhere in the results.\n"
+            "- All three reports are backed by the same generic ArXiv pool — the planner activated 1 engine.\n"
+            "- Scores are 0.02-0.21 — nothing clears any relevance bar.\n";
+        chk(looks_like_markdown(md_message), "headings, tables and emphasis are markdown");
+        chk(!looks_like_diff(md_message), "markdown structure beats the +/- guess: not a diff body");
+        // Each marker alone answers it; a patch never carries any of them.
+        chk(looks_like_markdown("## Heading\n"), "an ATX heading at column zero");
+        chk(!looks_like_markdown(" ## indented\n # note\n"), "an indented # is a patch context line");
+        chk(looks_like_markdown("| a | b |\n|---|---|"), "a pipe table");
+        chk(!looks_like_markdown("--- a/src/ui.cpp\n+++ b/src/ui.cpp\n-int x;\n+int y;"), "a patch is not markdown");
+        chk(looks_like_markdown("**bold** words"), "emphasis markers");
+        chk(!looks_like_markdown("x = a ** b"), "an exponent operator is not emphasis");
+        chk(!looks_like_markdown("- x = (a**b)**c;"), "exponentiation with parens is not emphasis");
+        chk(looks_like_markdown("[text](url)"), "a link");
+        // A prose bullet is a list item, not a deletion — even when its head carries the code
+        // punctuation that used to make the whole message a patch.
+        chk(!looks_like_diff("- The strings mem0, zep, LOCOMO appear nowhere in the results."),
+            "a prose bullet with code punctuation is not a patch row");
+        chk(!looks_like_diff("- Scores are 0.02-0.21 — nothing clears any relevance bar."),
+            "a dash-separated prose bullet is not a patch row");
+        // Code bullets still are.
+        chk(looks_like_diff("- int x = compute(a, b);"), "a code bullet is still a patch row");
+        // Streaming: no prefix of a markdown message leaks raw heading or bold markup at any
+        // point of arrival. The table hold window covers tables; this pins the rest of the family.
+        for (size_t cut = 0; cut <= md_message.size(); ++cut) {
+            const MdOut out = render_markdown(md_message.substr(0, cut), 80, Theme{}, nullptr, true);
+            for (int y = 0; y < out.canvas.h(); ++y) {
+                const std::string row = out.canvas.row_text(y);
+                chk(row.find("## ") == std::string::npos && row.find("**") == std::string::npos,
+                    "a streaming prefix leaks no raw markup");
+            }
+        }
+        // End to end through the live path: Scene::say boxes the message; no raw markup leaks.
+        {
+            Scene s{Theme{}};
+            s.say(md_message);
+            s.present(100, 60, true);
+            bool boxed = false, raw_heading = false, raw_table = false, raw_bold = false;
+            for (int y = 0; y < 60; ++y) {
+                const std::string t = s.row_text(y);
+                if (t.find("╭") != std::string::npos) boxed = true;
+                if (t.find("## What") != std::string::npos) raw_heading = true;
+                if (t.find("|---|") != std::string::npos) raw_table = true;
+                if (t.find("**") != std::string::npos) raw_bold = true;
+            }
+            chk(boxed, "the message renders as a Say card");
+            chk(!raw_heading, "no raw heading survives the renderer");
+            chk(!raw_table, "no raw table separator survives");
+            chk(!raw_bold, "no raw bold markers survive");
+        }
         // A hunk header claims a fixed number of rows, and inside that claim a row colours even
         // when its head is not code — a deleted `old value` is still a deletion. Past the claim
         // the same marker is prose: the contract is what scopes the colour, not the body.

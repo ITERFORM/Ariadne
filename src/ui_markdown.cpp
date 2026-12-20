@@ -1108,6 +1108,36 @@ MdOut render_markdown(const std::string& md, int width, const Theme& th, const G
         }
     }
     if (shown.empty()) shown = lines;
+    // A stream mid-emphasis: the last line ends inside an emphasis marker — a trailing run of
+    // `*` whose closers have not arrived. With an even number of runs before it, the trailing
+    // run is a pending opener (`Three **`, `*a* **b`), not a closer (`*a*`, `**a**`), so the
+    // marker would paint raw for one beat. Hold the line exactly like the table hold does: a
+    // wrong hold costs one frame of blank, a raw marker costs a flicker. The next delta
+    // resolves it; the stream's end renders it whole with streaming off.
+    if (streaming && !shown.empty()) {
+        // Inside a fence the asterisks are code, not emphasis: a streaming `int *` is not a
+        // pending opener, so no hold there. A ``` line toggles the block, same rule as the
+        // row painters.
+        bool fence = false;
+        for (const auto& l : shown) {
+            size_t z = 0;
+            while (z < l.size() && (l[z] == ' ' || l[z] == '\t')) ++z;
+            if (z + 3 <= l.size() && l.compare(z, 3, "```") == 0) fence = !fence;
+        }
+        if (!fence) {
+            const std::string& last = shown.back();
+            size_t z = last.size();
+            while (z > 0 && last[z - 1] == '*') --z;
+            if (z < last.size()) {
+                size_t runs = 0;
+                for (size_t i = 0; i < z;) {
+                    if (last[i] == '*') { ++runs; while (i < z && last[i] == '*') ++i; }
+                    else ++i;
+                }
+                if (runs % 2 == 0) shown.pop_back();
+            }
+        }
+    }
     Out o = blocks(parse(shown), width, cx.p.text, 0, false, streaming, cx);
     while (!o.lines.empty() && o.lines.back().empty()) o.lines.pop_back();
     MdOut out;

@@ -283,6 +283,12 @@ std::vector<Span> highlight_row(const std::string& row, const Theme& th, CodeCtx
 // does, so this is scanned once per body rather than once per row.
 bool looks_like_diff(const std::string& body);
 
+// Whether the body carries markdown structure a patch never carries: an ATX heading at column
+// zero, a pipe-table row or separator, **emphasis**, or a [link](url). looks_like_diff asks it
+// first: the dispatch is one question — bare patch or prose — and markdown answers it, so a
+// hyphen bullet carrying code punctuation no longer paints a whole Say card as a patch.
+bool looks_like_markdown(const std::string& body);
+
 // Paints one row as runs and returns the columns used. A diff stripe runs to max_w: a stripe
 // cut short reads as a line that ended, which is a claim about the file that is not true.
 int paint_row(Canvas& c, int x, int y, const std::string& row, const Theme& th, CodeCtx& ctx,
