@@ -1,6 +1,7 @@
 // src/agent/agent.cpp — the agent run loop + faithful helpers.
 #include "dd/agent/agent.hpp"
 #include "dd/agent/iteration_budget.hpp"
+#include "dd/agent/tape_window.hpp"
 #include "dd/core/message.hpp"
 #include "dd/core/json.hpp"
 #include "dd/core/logbook.hpp"
@@ -140,7 +141,7 @@ std::string get_budget_warning(int api_call_count, int max_iterations,
 // ---- execute_tool_calls (run_agent.py:8880) ----
 // Every call of the assistant message gets exactly one result: run, refused by the gate, or cancelled by an interrupt
 // (the calls not yet started when the flag is set). A call that has started finishes.
-void Agent::execute_tool_calls(const core::Message& assistant, std::vector<core::Message>& messages, int api_call_count) {
+void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& window, int api_call_count) {
     const std::vector<core::ToolCall>& calls = assistant.tool_calls;
     const size_t n = calls.size();
     std::vector<std::string> results(n);
@@ -210,7 +211,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, std::vector<core:
         tm.content = results[i];
         tm.tool_call_id = calls[i].id;
         core::extract_tool_images(tm);
-        messages.push_back(tm);
+        window.push(tm);
         if (step_hook) step_hook(tm);
     }
     (void)api_call_count;
@@ -238,19 +239,19 @@ void attach_ephemeral(std::vector<core::Message>& payload, const std::string& pr
 }  // namespace
 
 // ---- handle_max_iterations (run_agent.py:9617) ----
-std::string Agent::handle_max_iterations(std::vector<core::Message>& messages, int api_call_count) {
+std::string Agent::handle_max_iterations(TapeWindow& window, int api_call_count) {
     (void)api_call_count;
     core::Message req;
     req.role = "user";
     req.content = "You've reached the maximum number of tool-calling iterations allowed. "
                   "Please provide a final response summarizing what you've found and accomplished so far, "
                   "without calling any more tools.";
-    messages.push_back(req);
+    window.push(req);   // the context path re-pushes req onto the tape payload below, so it stays
 
     if (!llm) return "I reached the iteration limit and couldn't generate a summary.";
     try {
         core::Json tools = core::json_arr();  // no tools on the summary call
-        std::vector<core::Message> sent = messages;   // req is already in messages
+        std::vector<core::Message> sent = window.payload();   // req is already in the window
         if (context) {   // the tape plus the request: everything before it is already cached
             const bool kept = context->take_ephemeral(ephemeral_system_prompt);
             sent = context->payload();
@@ -267,7 +268,7 @@ std::string Agent::handle_max_iterations(std::vector<core::Message>& messages, i
             am.role = "assistant";
             am.content = text;
             am.finish_reason = "stop";
-            messages.push_back(am);
+            window.push(am);
             if (context) context->on_assistant(am);
             return text;
         }
@@ -327,18 +328,20 @@ std::string Agent::run(const std::string& user_message) {
 }
 
 std::string Agent::run_loop(const std::string& user_message, bool& interrupted) {
-    std::vector<core::Message> messages;
+    // The window is the loop's transcript: the tape it sends when there is no engine, and the
+    // loop's mirror of the tape when there is one. It owns the messages.
+    TapeWindow window;
     if (!system_prompt.empty()) {
         core::Message sys;
         sys.role = "system";
         sys.content = system_prompt;
-        messages.push_back(sys);
+        window.push(std::move(sys));
     }
     {
         core::Message um;
         um.role = "user";
         um.content = user_message;
-        messages.push_back(um);
+        window.push(std::move(um));
     }
 
     budget = std::make_unique<IterationBudget>(max_iterations);
@@ -366,7 +369,10 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
             break;
         }
 
-        std::vector<core::Message> payload = messages;
+        // The window keeps itself inside the size a refusal taught it, before the wall instead
+        // of after. With an engine the tape is the authority and the window is not sized.
+        if (!context) window.keep_within();
+        std::vector<core::Message> payload = window.payload();
         core::Json tools = core::json_arr();
         const bool kept = context && context->take_ephemeral(ephemeral_system_prompt);
         if (context) {
@@ -380,16 +386,29 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
 
         core::Message assistant;
         if (llm) {
-            for (bool again = false;;) {   // refused for the window: rebuilt by the engine, sent once more
+            for (bool again = false;;) {   // refused for the window: rebuilt and sent once more
                 try {
                     assistant = llm->chat(payload, tools);
                     break;
                 } catch (const std::exception& e) {
-                    if (again || !context || !context->on_overflow(e.what())) throw;
-                    again = true;
-                    payload = context->payload();
-                    tools = context->tools();
-                    if (!kept) attach_ephemeral(payload, ephemeral_system_prompt, true, false);
+                    if (again) throw;
+                    if (context) {
+                        // The engine cuts the epoch and the shorter payload goes back out.
+                        if (!context->on_overflow(e.what())) throw;
+                        again = true;
+                        payload = context->payload();
+                        tools = context->tools();
+                        if (!kept) attach_ephemeral(payload, ephemeral_system_prompt, true, false);
+                    } else {
+                        // No engine: the window adjusts itself in place. The steps the transcript
+                        // has moved past collapse to the line that names what they ran, and the
+                        // shorter transcript goes back out. No epoch is written.
+                        if (!window.on_refusal(e.what())) throw;
+                        if (!window.adjust()) throw;
+                        again = true;
+                        payload = window.payload();
+                        if (!kept) attach_ephemeral(payload, ephemeral_system_prompt, false, !system_prompt.empty());
+                    }
                 }
             }
         }
@@ -405,7 +424,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
         // nothing in it -- and the loop asks once more instead of ending on silence.
         const bool answered = assistant.has_tool_calls() || !assistant.content.empty();
         if (answered) {
-            messages.push_back(assistant);
+            window.push(assistant);
             if (context) context->on_assistant(assistant);
             if (step_hook) step_hook(assistant);
         }
@@ -459,10 +478,11 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
             break;
         }
 
-        const size_t before = messages.size();
-        execute_tool_calls(assistant, messages, api_call_count);
+        const size_t before = window.size();
+        execute_tool_calls(assistant, window, api_call_count);
         if (context) {
-            context->on_tool_results(std::vector<core::Message>(messages.begin() + static_cast<long>(before), messages.end()));
+            const auto& items = window.payload();
+            context->on_tool_results(std::vector<core::Message>(items.begin() + static_cast<long>(before), items.end()));
             context->after_tools();
         }
 
@@ -478,7 +498,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
                     m.role = "user";
                     m.content = t;
                     notes.push_back(m);
-                    messages.push_back(std::move(m));
+                    window.push(std::move(m));
                 }
                 if (context) context->on_steering(notes);
             }
@@ -486,7 +506,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
     }
 
     if (final_response.empty() && !interrupted && api_call_count >= max_iterations)
-        final_response = handle_max_iterations(messages, api_call_count);
+        final_response = handle_max_iterations(window, api_call_count);
     return final_response;
 }
 

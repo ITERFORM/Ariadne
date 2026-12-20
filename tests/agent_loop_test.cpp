@@ -204,6 +204,35 @@ struct Rebuilder : agent::ContextEngine {
     }
 };
 
+// The delegate child's wire: no engine, so the loop's own window is the transcript. It refuses
+// the third call for the window -- by then two tool rounds are on the tape, so there is a past to
+// collapse -- and records what each call actually sent.
+struct WindowRefuser : agent::LLMClient {
+    int calls = 0;
+    std::vector<size_t> payload_sizes;
+    bool saw_collapse_line = false;
+    core::Message chat(const std::vector<core::Message>& msgs, const core::Json&) override {
+        payload_sizes.push_back(msgs.size());
+        for (const auto& m : msgs)
+            if (m.content.find("adjusted directly") != std::string::npos) saw_collapse_line = true;
+        ++calls;
+        if (calls == 3)
+            throw std::runtime_error("HTTP 400: the prompt needs 5888 positions, the K/V pool holds 4096 "
+                                     "positions in all and the other slots take 1024 of them");
+        if (calls <= 2) {
+            core::Message m;
+            m.role = "assistant";
+            m.tool_calls = {{"c" + std::to_string(calls), "echo", "{\"x\":1}"}};
+            return m;
+        }
+        core::Message m;
+        m.role = "assistant";
+        m.content = "done";
+        m.finish_reason = "stop";
+        return m;
+    }
+};
+
 static int test_overflow_retry() {
     {   // the engine rebuilt the history: one more call, which answers
         Refusing llm;
@@ -256,6 +285,32 @@ static int test_overflow_retry() {
         }
         CHECK(thrown && llm.calls == 1);
     }
+    return 0;
+}
+
+// The delegate child's path end to end: no engine, the loop's window is the transcript, a window
+// refusal collapses the past and the shorter transcript goes back out -- the child is answered
+// instead of dying on the HTTP 400.
+static int test_delegate_window() {
+    tools::ToolRegistry reg;
+    tools::ToolEntry echo;
+    echo.name = "echo";
+    echo.handler = [](const Json&) { return std::string("r"); };
+    reg.register_tool(echo);
+
+    WindowRefuser llm;
+    agent::Agent a;
+    a.registry = &reg;
+    a.llm = &llm;
+    a.max_iterations = 10;
+    a.tool_delay = 0.0;
+    // no context engine: the loop's own window is the transcript (the delegate child)
+
+    CHECK(a.run("go") == "done");
+    CHECK(llm.calls == 4);                              // two tool rounds, one refusal, one answer
+    CHECK(llm.payload_sizes.size() == 4);
+    CHECK(llm.payload_sizes[3] < llm.payload_sizes[2]); // the retry went out shorter than the refusal
+    CHECK(llm.saw_collapse_line);                       // the collapse named what ran
     return 0;
 }
 
@@ -527,6 +582,7 @@ int main() {
     if (test_run_loop()) return 1;
     if (test_max_iterations()) return 1;
     if (test_overflow_retry()) return 1;
+    if (test_delegate_window()) return 1;
     if (test_gate()) return 1;
     if (test_steering()) return 1;
     std::cout << "all agent-loop tests passed\n";

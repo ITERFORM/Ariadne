@@ -41,7 +41,7 @@ SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
 TOOLS := src/tools/registry.cpp src/tools/todo_tool.cpp
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 
-AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp
+AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp src/agent/tape_window.cpp
 CONFIG := src/core/config.cpp
 GATEWAY := src/gateway/platform_registry.cpp
 RETRY := src/agent/retry.cpp
@@ -301,6 +301,10 @@ $(BUILD)/dd_agent_boundary_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) 
 $(BUILD)/dd_agent_tape_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) tests/agent_tape_test.cpp
 	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) tests/agent_tape_test.cpp -o $(BUILD)/dd_agent_tape_tests
 
+# The loop's tape window is self-contained: the window class and the refusal parser, over core.
+$(BUILD)/dd_agent_tape_window_tests: $(CORE) src/agent/tape_window.cpp tests/agent_tape_window_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) src/agent/tape_window.cpp tests/agent_tape_window_test.cpp -o $(BUILD)/dd_agent_tape_window_tests
+
 $(BUILD)/dd_cron_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) tests/cron_schedule_test.cpp
 	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) tests/cron_schedule_test.cpp -o $(BUILD)/dd_cron_tests
 
@@ -528,6 +532,7 @@ TEST_BINS := $(BUILD)/dd_tests \
   $(BUILD)/dd_agent_misc_tests \
   $(BUILD)/dd_agent_boundary_tests \
   $(BUILD)/dd_agent_tape_tests \
+  $(BUILD)/dd_agent_tape_window_tests \
   $(BUILD)/dd_cron_tests \
   $(BUILD)/dd_cron_jobs_tests \
   $(BUILD)/dd_cron_runner_tests \

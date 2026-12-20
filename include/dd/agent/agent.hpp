@@ -29,6 +29,8 @@
 namespace dd {
 namespace agent {
 
+class TapeWindow;   // the loop's own transcript and its direct window adjustment
+
 // Provider transport. Implementations do the real HTTP; the loop calls chat().
 struct LLMClient {
     virtual ~LLMClient() = default;
@@ -121,12 +123,9 @@ public:
     // ---- run loop ----
     std::string run(const std::string& user_message);
 
-    void execute_tool_calls(const core::Message& assistant,
-                            std::vector<core::Message>& messages,
-                            int api_call_count);
+    void execute_tool_calls(const core::Message& assistant, TapeWindow& window, int api_call_count);
 
-    std::string handle_max_iterations(std::vector<core::Message>& messages,
-                                      int api_call_count);
+    std::string handle_max_iterations(TapeWindow& window, int api_call_count);
 
 private:
     std::string run_loop(const std::string& user_message, bool& interrupted);
