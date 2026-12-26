@@ -3,6 +3,8 @@
 #include "dd/core/json.hpp"
 #include "dd/core/yaml.hpp"
 
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -120,8 +122,15 @@ int bracket_state(const std::string& s) {
         if (q == 0) {
             if (c == '[' || c == '{') ++depth;
             else if (c == ']' || c == '}') --depth;
-            else if (c == '"' || c == '\'') q = c;
+            else if (c == '"' || c == '\'') {
+                // Only open a quote at a YAML token boundary so apostrophes in prose don't break parsing.
+                if (k == 0 || s[k - 1] == ' ' || s[k - 1] == '\t' || s[k - 1] == '[' ||
+                    s[k - 1] == '{' || s[k - 1] == ',' || s[k - 1] == ':')
+                    q = c;
+            }
         } else if (q == '"' && c == '\\') {
+            ++k;
+        } else if (q == '\'' && c == '\'' && k + 1 < s.size() && s[k + 1] == '\'') {
             ++k;
         } else if (c == q) {
             q = 0;
@@ -231,13 +240,27 @@ bool is_list_item(const std::string& text) {
     return !text.empty() && text[0] == '-' && (text.size() == 1 || text[1] == ' ');
 }
 
-// Split "key: value" at the first ": " (or a trailing ':').
+// Split "key: value" at the first ": " outside quotes (or a trailing ':').
 void split_kv(const std::string& text, std::string& key, std::string& val) {
-    size_t pos = text.find(": ");
-    if (pos != std::string::npos) {
-        key = trim(text.substr(0, pos));
-        val = trim(text.substr(pos + 2));
-        return;
+    char q = 0;
+    for (size_t k = 0; k < text.size(); ++k) {
+        const char c = text[k];
+        if (q == 0) {
+            if ((c == '"' || c == '\'') &&
+                (k == 0 || text[k - 1] == ' ' || text[k - 1] == '\t' || text[k - 1] == '{' || text[k - 1] == ',')) {
+                q = c;
+            } else if (c == ':' && k + 1 < text.size() && text[k + 1] == ' ') {
+                key = trim(text.substr(0, k));
+                val = trim(text.substr(k + 2));
+                return;
+            }
+        } else if (q == '"' && c == '\\') {
+            ++k;
+        } else if (q == '\'' && c == '\'' && k + 1 < text.size() && text[k + 1] == '\'') {
+            ++k;
+        } else if (c == q) {
+            q = 0;
+        }
     }
     if (!text.empty() && text.back() == ':') {
         key = trim(text.substr(0, text.size() - 1));
@@ -301,7 +324,9 @@ Json parse_inline(const std::string& raw) {
     if (val == "true" || val == "True") return json_bool(true);
     if (val == "false" || val == "False") return json_bool(false);
     if (val == "null" || val == "Null" || val == "~") return json_null();
-    if (is_number(val)) return json_num(std::stod(val));
+    if (is_number(val)) {
+        try { return json_num(std::stod(val)); } catch (...) { return json_str(val); }
+    }
     return json_str(val);
 }
 
@@ -367,7 +392,9 @@ Json parse_yaml_impl(const std::string& text) {
         std::string content = ltrim(raw[i]);
         if (content.empty() || content[0] == '#') continue;
         int indent = leading_indent(raw[i]);
-        std::string text = raw[i].substr(indent);
+        size_t start_byte = 0;
+        while (start_byte < raw[i].size() && (raw[i][start_byte] == ' ' || raw[i][start_byte] == '\t')) ++start_byte;
+        std::string text = raw[i].substr(start_byte);
         text = rtrim(text);
         if (block >= 0 && indent > block) {
             lines.emplace_back(indent, text);
@@ -378,7 +405,7 @@ Json parse_yaml_impl(const std::string& text) {
         // Fold unterminated quoted scalars.
         while (quote_state(text) != 0 && i + 1 < raw.size()) {
             ++i;
-            std::string cont = rtrim(ltrim(raw[i]));
+            std::string cont = strip_comment(rtrim(ltrim(raw[i])));
             if (trailing_backslashes(text) % 2 == 1) {
                 text.pop_back();  // drop the line-continuation backslash
                 text += cont;     // join with no space
@@ -396,7 +423,7 @@ Json parse_yaml_impl(const std::string& text) {
             if (leading_indent(raw[i + 1]) <= indent) break;   // a sibling key, not a continuation
             ++i;
             ++folds;
-            std::string cont = rtrim(ltrim(raw[i]));
+            std::string cont = strip_comment(rtrim(ltrim(raw[i])));
             if (!text.empty()) text += ' ';
             text += cont;
         }
@@ -446,7 +473,9 @@ std::string Config::get_string(const std::string& path) const {
     if (n->type == Json::Bool) return n->b ? "true" : "false";
     if (n->type == Json::Num) {
         double d = n->num;
-        if (d == (long long)d) return std::to_string((long long)d);
+        if (std::isfinite(d) && d >= -9.223372036854775e18 && d < 9.223372036854775e18 &&
+            d == static_cast<double>(static_cast<long long>(d)))
+            return std::to_string(static_cast<long long>(d));
         return std::to_string(d);
     }
     return json_dump(*n);
@@ -455,7 +484,11 @@ std::string Config::get_string(const std::string& path) const {
 long long Config::get_int(const std::string& path) const {
     const Json* n = get(path);
     if (!n) return 0;
-    if (n->type == Json::Num) return (long long)n->num;
+    if (n->type == Json::Num) {
+        const double d = n->num;
+        if (!std::isfinite(d) || d < -9.223372036854775e18 || d >= 9.223372036854775e18) return 0;
+        return static_cast<long long>(d);
+    }
     if (n->type == Json::Bool) return n->b ? 1 : 0;
     if (n->type == Json::Str) {
         try { return std::stoll(n->str); } catch (...) { return 0; }
