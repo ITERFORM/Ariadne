@@ -93,6 +93,34 @@ std::string strip_comment(const std::string& s) {
     return s;
 }
 
+// Like strip_comment, but starts from quote state q0 — the state at the end of the text
+// accumulated before a folded continuation line. A continuation belongs to whatever the
+// line so far opened, so its '#' is a comment only when no quote is still open. Stripping
+// in isolation (the 23b7bf6 shape) cut closing quotes; folding raw loses the tail after a
+// '#' at the final strip. This is the quote-aware middle ground.
+std::string strip_comment_from(const std::string& s, char q0) {
+    char q = q0;
+    for (size_t k = 0; k < s.size(); ++k) {
+        const char c = s[k];
+        if (q == '"') {
+            if (c == '\\') ++k;
+            else if (c == '"') q = 0;
+        } else if (q == '\'') {
+            if (c == '\'') {
+                if (k + 1 < s.size() && s[k + 1] == '\'') ++k;
+                else q = 0;
+            }
+        } else if ((c == '"' || c == '\'') && opens_quote(s, k)) {
+            q = c;
+        } else if (c == '#' && (k == 0 || s[k - 1] == ' ' || s[k - 1] == '\t')) {
+            size_t e = k;
+            while (e > 0 && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+            return s.substr(0, e);
+        }
+    }
+    return s;
+}
+
 // "key: |" / "- >-" etc.: the lines under it are a block scalar's text.
 bool block_indicator(const std::string& t) {
     const size_t sp = t.find_last_of(' ');
@@ -405,7 +433,10 @@ Json parse_yaml_impl(const std::string& text) {
         // Fold unterminated quoted scalars.
         while (quote_state(text) != 0 && i + 1 < raw.size()) {
             ++i;
-            std::string cont = strip_comment(rtrim(ltrim(raw[i])));
+            // Raw: the continuation belongs to the quoted scalar, so a '#' in it is text,
+            // not a comment. Stripping here without the accumulated quote context cut the
+            // closing quote and folded the rest of the file into the scalar (23b7bf6).
+            std::string cont = rtrim(ltrim(raw[i]));
             if (trailing_backslashes(text) % 2 == 1) {
                 text.pop_back();  // drop the line-continuation backslash
                 text += cont;     // join with no space
@@ -423,7 +454,12 @@ Json parse_yaml_impl(const std::string& text) {
             if (leading_indent(raw[i + 1]) <= indent) break;   // a sibling key, not a continuation
             ++i;
             ++folds;
-            std::string cont = strip_comment(rtrim(ltrim(raw[i])));
+            // Quote-aware: the continuation belongs to the flow collection, so a '#' is a
+            // comment only when no quote is open from earlier continuations. Stripping in
+            // isolation cut closing quotes (23b7bf6); folding raw loses the tail after a '#'
+            // at the final strip. Strip from the accumulated quote state instead.
+            std::string cont = strip_comment_from(rtrim(ltrim(raw[i])), quote_state(text));
+            if (cont.empty()) continue;   // a pure comment line: not part of the value
             if (!text.empty()) text += ' ';
             text += cont;
         }
@@ -434,7 +470,16 @@ Json parse_yaml_impl(const std::string& text) {
 
     int idx = 0;
     if (lines.empty()) return json_null();
-    return parse_node(idx, lines[0].first, lines);
+    Json root = parse_node(idx, lines[0].first, lines);
+    // Fail loud on unconsumed lines. The parser stops at the first line it cannot place —
+    // a block scalar orphans its content, a misindented line ends the enclosing map early —
+    // and silently drops the rest, so a config that should be amnesiac starts amnesiac with
+    // no clue. Say which line was left over instead.
+    if (idx < (int)lines.size())
+        throw std::runtime_error("unconsumed YAML at logical line " + std::to_string(idx + 1) +
+                                 " ('" + lines[idx].second + "') — check indentation, or replace a"
+                                 " block scalar (key: | / key: >) with a quoted scalar");
+    return root;
 }
 
 }  // anon
