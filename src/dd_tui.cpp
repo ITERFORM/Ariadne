@@ -1547,6 +1547,13 @@ int main(int argc, char** argv) {
     }
     {
         ToolEntry e;
+        e.name = "skill_load";
+        e.schema = dd::know::Resolver::skill_load_schema();
+        e.handler = [&resolver](const Json& a) { return resolver.skill_load(a); };
+        add_tool(e);
+    }
+    {
+        ToolEntry e;
         e.name = "skills_list";
         e.schema = dd::know::Resolver::skills_list_schema();
         e.handler = [&resolver](const Json& a) { return resolver.skills_list(a); };
