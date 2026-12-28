@@ -67,6 +67,28 @@ std::string PromptComposer::workflow_contract(const Contract& c) {
     return s;
 }
 
+std::string PromptComposer::engineering_preflight_contract(const Contract& c) {
+    std::string s = "## Engineering preflight\n";
+    if (c.memory || c.find || c.skills) {
+        s += "On a repository, compiler, binary-format, protocol or runtime task, before the first mutation"
+             " and before reconstructing a technical contract from memory, open what the retrieval section"
+             " above offers for it";
+        if (c.memory) s += " — <memory-context> and mem:// rows";
+        if (c.find) s += ", find() with the exact symbol, error or path";
+        if (c.skills) s += ", the skill catalogue";
+        s += "; then inspect the current source of truth — implementation, declaration, tests, fixtures —"
+             " before acting on a remembered contract. A memory is a revisioned lead: it agrees with the"
+             " current source, or it is history.\n";
+    } else {
+        s += "On a repository, compiler, binary-format, protocol or runtime task, before the first mutation"
+             " inspect the current source of truth — implementation, declaration, tests, fixtures — before"
+             " acting on a remembered contract.\n";
+    }
+    s += "A first unfamiliar compiler, parser or protocol failure is a reason to retrieve now, not after"
+         " repeating the failure.";
+    return s;
+}
+
 std::string PromptComposer::catalogue_map(const std::vector<std::string>& lines) {
     std::string body;
     for (const auto& l : lines)

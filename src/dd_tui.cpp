@@ -1816,9 +1816,12 @@ int main(int argc, char** argv) {
             h.fan = dd::tools::kDelegateMaxChildren;
             composer.section(dd::know::PromptComposer::harness_contract(h));
         }
-        if (!cfg.has("agent.contract") || cfg.get_bool("agent.contract"))
+        const bool contract_on = !cfg.has("agent.contract") || cfg.get_bool("agent.contract");
+        if (contract_on)
             composer.section(dd::know::PromptComposer::workflow_contract(contract));
         composer.section(dd::know::PromptComposer::retrieval_contract(contract));
+        if (contract_on)   // the preflight points at the retrieval section, so it rides after it
+            composer.section(dd::know::PromptComposer::engineering_preflight_contract(contract));
         composer.section(dd::know::PromptComposer::catalogue_map(router.map()));
         if (std::ifstream bf(home.root / "brief.md", std::ios::binary); bf) {   // the operator's own standing notes, if there are any
             std::string brief((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());

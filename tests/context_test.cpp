@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -396,6 +397,121 @@ static void plan_tests() {
         empty.done = true;
         chk(plan_close_content(empty).find("items: none") != std::string::npos,
             "plan close: an emptied ledger closes too, and says so");
+    }
+
+    // A MazeMaker stand-in for the plan nodes: labels() pages the namespace, get() reads a node.
+    struct PlanMemory : Memory {
+        std::map<long, std::pair<std::string, std::string>> nodes;   // id -> (label, content)
+        bool configured() const override { return true; }
+        bool up() const override { return true; }
+        bool probe() override { return true; }
+        std::vector<Hit> recall(const std::string&, int, const std::string&) override { return {}; }
+        long remember(const std::string&, const std::string&) override { return -1; }
+        std::vector<Hit> think(long, int) override { return {}; }
+        std::vector<Hit> get(const std::vector<long>& ids) override {
+            std::vector<Hit> out;
+            for (long id : ids) {
+                auto it = nodes.find(id);
+                if (it == nodes.end()) continue;
+                Hit h;
+                h.id = id;
+                h.label = it->second.first;
+                h.content = it->second.second;
+                out.push_back(std::move(h));
+            }
+            return out;
+        }
+        std::vector<Hit> facts(long, int) override { return {}; }
+        std::string intent(const std::string&) override { return {}; }
+        std::vector<Hit> labels(const std::string& prefix, int, int) override {
+            std::vector<Hit> out;
+            for (const auto& [id, v] : nodes) {
+                if (v.first.rfind(prefix, 0) != 0) continue;
+                Hit h;
+                h.id = id;
+                h.label = v.first;
+                out.push_back(std::move(h));
+            }
+            return out;
+        }
+        int connect(const std::vector<Edge>&) override { return 0; }
+    };
+
+    // The ledger as the wire delivers it: the model's todo call carries the full list.
+    auto ledger_json = [](const std::vector<tools::TodoItem>& its) {
+        std::vector<core::JsonSP> arr;
+        for (const auto& it : its)
+            arr.push_back(std::make_shared<Json>(core::json_obj({
+                {"id", std::make_shared<Json>(core::json_str(it.id))},
+                {"content", std::make_shared<Json>(core::json_str(it.content))},
+                {"status", std::make_shared<Json>(core::json_str(it.status))},
+            })));
+        return core::json_arr(std::move(arr));
+    };
+
+    // ---- scripted mock-model turn: an existing open plan is resumed, not replaced ----
+    {
+        PlanMemory mem;
+        PlanDoc v2;
+        v2.session = "dd-abc";
+        v2.rev = 2;
+        v2.unix_s = 100;
+        v2.items = {{"1", "old work", "in_progress"}};
+        PlanDoc v3 = v2;
+        v3.rev = 3;
+        v3.unix_s = 200;
+        v3.items = {{"1", "old work", "completed"}, {"2", "new work", "in_progress"}};
+        mem.nodes[101] = {plan_label("dd-abc", 2), plan_content(v2)};
+        mem.nodes[102] = {plan_label("dd-abc", 3), plan_content(v3)};
+
+        // the read-back takes the newest revision of a session
+        PlanDoc doc;
+        chk(plan_of(mem, "dd-abc", &doc) && doc.rev == 3,
+            "plan: the read-back takes the newest revision");
+        chk(doc.items.size() == 2 && doc.items[1].id == "2",
+            "plan: the adopted doc carries the open work");
+
+        // boot, as dd_tui.cpp does it: the newest open plan across sessions is adopted into
+        // the mirror of the session this run is in
+        PlanDoc boot;
+        chk(plan_newest_open(mem, &boot) && boot.rev == 3 && boot.session == "dd-abc",
+            "plan: boot finds the open plan and takes its newest revision");
+        tools::TodoStore todos;
+        todos.items = boot.items;
+        PlanLog log;
+        log.session("dd-run");
+        log.adopt(boot);
+        chk(log.rev() == 3, "plan: the mirror adopts the revision it read");
+
+        // the model's first todo call re-publishes the ledger it adopted: unchanged, so
+        // nothing is written — the plan is resumed, not replaced
+        const Json same = ledger_json(todos.items);
+        const std::string res = tools::todo_tool(same, false, todos);
+        chk(res.find("\"total\": 2") != std::string::npos,
+            "plan: the tool ran on the re-published ledger");
+        chk(todos.items.size() == 2 && todos.items[1].id == "2",
+            "plan: the store holds the adopted ledger");
+        PlanDoc again;
+        chk(!log.moved(todos.items, 300, &again),
+            "plan: an unchanged ledger writes no node — resumed, not replaced");
+        chk(mem.nodes.size() == 2, "plan: the maze still holds exactly the two seeded nodes");
+
+        // the model's second todo call rewords one item: one revision above the adopted one,
+        // under the session this run is in — a continuation, not a replacement
+        std::vector<tools::TodoItem> changed_items = todos.items;
+        changed_items[1].content = "new work, refined";
+        tools::todo_tool(ledger_json(changed_items), false, todos);
+        chk(todos.items.size() == 2 && todos.items[1].content == "new work, refined",
+            "plan: the store holds the model's changed ledger");
+        chk(log.moved(todos.items, 400, &again) && again.rev == 4 && again.session == "dd-run",
+            "plan: the change is one revision above the adopted one, in the running session");
+        chk(!again.done, "plan: the continued plan is still open");
+        // the publish path dd_tui.cpp takes when moved() says true
+        mem.nodes[103] = {plan_label(again.session, again.rev), plan_content(again)};
+        chk(mem.nodes.size() == 3, "plan: exactly one node was written for the change");
+        PlanDoc back;
+        chk(plan_of(mem, "dd-run", &back) && back.rev == 4 && back.items[1].content == "new work, refined",
+            "plan: the written node reads back as the continuation");
     }
 }
 

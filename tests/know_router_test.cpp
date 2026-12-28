@@ -1280,6 +1280,31 @@ static void test_prompt() {
     c.skills = false;
     chk(!has(PromptComposer::retrieval_contract(c), "skill://"), "prompt: no skill catalogue, no skill://");
 
+    {   // the engineering preflight: names the organs this turn has, points at retrieval, never repeats it
+        PromptComposer::Contract full;
+        const std::string ep = PromptComposer::engineering_preflight_contract(full);
+        chk(has(ep, "## Engineering preflight") && has(ep, "<memory-context>") && has(ep, "mem://") &&
+                has(ep, "find()") && has(ep, "skill catalogue"),
+            "prompt: the preflight names every organ the turn has");
+        chk(has(ep, "source of truth") && has(ep, "revisioned lead") && has(ep, "retrieve now"),
+            "prompt: the preflight inspects the source and treats memory as a lead");
+        chk(!has(ep, "read_file(\"mem://id\")") && !has(ep, "read_file(\"skill://"),
+            "prompt: the preflight does not repeat the retrieval mechanics");
+        chk(ep.size() < 900, "prompt: the preflight is short (" + std::to_string(ep.size()) + " chars)");
+        PromptComposer::Contract nofind;
+        nofind.find = false;
+        chk(!has(PromptComposer::engineering_preflight_contract(nofind), "find()"),
+            "prompt: no find tool, no find() promise");
+        PromptComposer::Contract bare;
+        bare.memory = false;
+        bare.skills = false;
+        bare.find = false;
+        const std::string none = PromptComposer::engineering_preflight_contract(bare);
+        chk(!has(none, "mem://") && !has(none, "find(") && !has(none, "skill catalogue") &&
+                has(none, "source of truth"),
+            "prompt: with no organs, the preflight says only what to inspect");
+    }
+
     c.learn = false;
     const std::string wf = PromptComposer::workflow_contract(c);
     chk(has(wf, "## Workflow") && has(wf, "a plan first") && has(wf, "was run and its result was looked at"), "prompt: the workflow plans first and verifies by running");

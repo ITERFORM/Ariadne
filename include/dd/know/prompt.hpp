@@ -31,6 +31,10 @@ public:
     // The workflow the harness holds a turn to: plan, act on evidence, verify by running,
     // finish. About 120 words; it says nothing about tools a session does not have.
     static std::string workflow_contract(const Contract& c);
+    // The engineering preflight, named against the organs this turn actually has: what to
+    // consult before the first mutation of a code task, and that a first unfamiliar failure
+    // retrieves now. It points at the retrieval section instead of repeating its mechanics.
+    static std::string engineering_preflight_contract(const Contract& c);
     // "skills 568: devops 149 · ..." lines, under one heading; "" when there are none
     static std::string catalogue_map(const std::vector<std::string>& lines);
     // What the model is inside: the harness's own name, the organs a turn can use, and the one
