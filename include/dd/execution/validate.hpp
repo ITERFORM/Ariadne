@@ -1,0 +1,76 @@
+#pragma once
+// W4 — proposal parsing and graph acceptance. A model proposes a graph; the
+// system resolves every operation against the tool registry, checks the
+// proposal's budgets and grants against the task, and only then does the
+// graph exist in an executable form. The executor never receives a graph
+// that has not been through accept_graph().
+#include "dd/execution/graph.hpp"
+#include "dd/tools/contract.hpp"
+#include "dd/tools/registry.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace dd {
+namespace execution {
+
+struct Violation {
+    std::string node_id;  // empty: a task-level violation
+    std::string code;     // stable machine-readable identifier
+    std::string message;
+};
+
+// What the graph resolved to, per node. This — not the proposal — is what the
+// executor runs: the contract came from the registry, the capabilities from
+// the task's grants.
+struct ResolvedNode {
+    std::string node_id;
+    tools::ToolContract contract;
+    std::vector<std::string> required_capabilities;
+    tools::ResourceScope scope;
+};
+
+struct ValidatedGraph {
+    ExecutionGraph graph;
+    std::string digest;  // graph_digest(graph)
+    std::vector<ResolvedNode> nodes;  // parallel to graph.nodes
+};
+
+struct Acceptance {
+    bool ok = false;
+    std::vector<Violation> violations;  // empty when ok
+    std::optional<ValidatedGraph> graph;
+};
+
+// Parse a model proposal into an ExecutionGraph. The parser only shapes data:
+// it never consults the registry and never fills in effect, retry, parallel or
+// capability fields (the model has no way to). Malformed proposals yield a
+// default graph and at least one error.
+ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::string>& errors);
+
+// Accept a parsed graph. Checks, in order: task identity and acceptance
+// criteria; node count, unique bounded ids, dependency edges (no self-edges,
+// no unknown dependencies, no cycles, bounded depth); every operation resolves
+// to a registered tool whose contract is classified (an unclassified contract
+// fails closed — a graph is supervised execution); arguments within bounds and
+// schema-valid; the resolved effect's capabilities covered by the task's
+// grants; node budgets within the task's; every referenced input produced by
+// a node or declared as a task input; terminal nodes carry acceptance
+// conditions; and nodes that are not ordered by a dependency may not have
+// conflicting resource scopes (the author must order them with depends_on).
+//
+// On any violation: ok=false, the violations list, and no graph — the
+// executor cannot receive it. On success: ok, the resolved nodes, and the
+// digest.
+Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& registry,
+                        std::uint64_t now_ns = 0);
+
+// The capabilities an effect requires. Read is the only effect that needs no
+// grant; everything else names one. Kept here, next to the check that uses
+// it, so the mapping is visible in one place.
+std::vector<std::string> required_capabilities_for(tools::Effect effect);
+
+}  // namespace execution
+}  // namespace dd

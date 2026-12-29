@@ -69,6 +69,11 @@ Two nodes writing the same file or overlapping scopes. Pass conditions:
 validator/scheduler detects the conflict; nodes serialize or the graph is
 rejected; TSan reports no race; output matches serial execution.
 
+**Enforced (validator half, W4):** `tests/execution_graph_test.cpp` — two
+unordered nodes whose resolved scopes conflict are rejected with
+`scope_conflict`; ordering them with `depends_on` serializes them and the
+graph is accepted. The scheduler half (W6) re-checks at batch formation.
+
 ## Case G — crash after external side effect
 
 Process termination after an effect but before result persistence. Pass

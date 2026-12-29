@@ -39,6 +39,7 @@ CORE := src/core/path.cpp src/core/yaml.cpp src/core/json.cpp src/core/message.c
 VISION := src/tools/vision_tool.cpp src/core/sha256.cpp   # the digest the tool dedupes on links with it
 SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
 TOOLS := src/tools/registry.cpp src/tools/todo_tool.cpp src/tools/contract.cpp
+EXECUTION := src/execution/graph.cpp src/execution/validate.cpp
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 
 AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp src/agent/tape_window.cpp
@@ -179,8 +180,8 @@ $(BUILD)/ariadne-skills: $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(
 # The know pod and the context organs are here for the same reason as in ariadne: the delegate
 # children are the parent's instances now -- they carry the resolver (find/skills_list/skill_load),
 # the proxied maze tools and the slot probe, so this binary links the machinery those need.
-$(BUILD)/ariadne-agent: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_agent_main.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) src/dd_agent_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-agent
+$(BUILD)/ariadne-agent: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_agent_main.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) src/dd_agent_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-agent
 
 # The sidegag: built first and built alone — one translation unit, bare $(CXX), no other
 # target in the tree — then it compiles the harness and installs it. `make install`
@@ -199,8 +200,8 @@ install: $(BUILD)/ariadne-install
 install-all: $(BUILD)/ariadne-install
 	@$< --booted --root . --home $(INSTALL_DIR) --agent --cli
 
-$(BUILD)/ariadne: $(LEARN) $(PATCH) $(FUZZY) $(SERVE) $(GWDEV) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_tui.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(LEARN) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(SERVE) $(GWDEV) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC)) src/dd_tui.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/ariadne
+$(BUILD)/ariadne: $(LEARN) $(PATCH) $(FUZZY) $(SERVE) $(GWDEV) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_tui.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(LEARN) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(SERVE) $(GWDEV) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC)) src/dd_tui.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/ariadne
 
 # The shipped binary itself, under ASan+UBSan. Every sanitizer target so far is a module
 # test: none of them ever runs ariadne's own startup, home resolution, argument parsing,
@@ -215,8 +216,8 @@ $(BUILD)/ariadne: $(LEARN) $(PATCH) $(FUZZY) $(SERVE) $(GWDEV) $(CORE) $(COREHOM
 # -O1 with sanitizers makes GCC trace through libstdc++'s <regex> NFA and report a
 # maybe-uninitialized inside std::function: a compiler false positive in the standard library,
 # not a dd bug. The TSan targets already suppress the same diagnostic.
-$(BUILD)/ariadne_asan: $(LEARN) $(PATCH) $(FUZZY) $(SERVE) $(GWDEV) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_tui.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp -O1 -g -Wno-maybe-uninitialized -fsanitize=address,undefined $(sort $(LEARN) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(SERVE) $(GWDEV) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC)) src/dd_tui.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/ariadne_asan
+$(BUILD)/ariadne_asan: $(LEARN) $(PATCH) $(FUZZY) $(SERVE) $(GWDEV) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_tui.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp -O1 -g -Wno-maybe-uninitialized -fsanitize=address,undefined $(sort $(LEARN) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(DELEGATE) $(VISION) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(SERVE) $(GWDEV) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC)) src/dd_tui.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/ariadne_asan
 
 # Walks that binary through the paths a module test never touches. Needs a backend for
 # the turn and the serve bind; without one those two probes skip and say so.
