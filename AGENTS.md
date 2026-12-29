@@ -15,7 +15,7 @@ make install              # installs ariadne into $(INSTALL_DIR) (default ~/aria
 make clean
 ```
 
-- **Whole-target builds, no object files.** Each binary/test is one `g++` invocation over every source it needs. Editing a shared `.cpp` or any header recompiles every dependent binary from scratch, so `make test` from cold takes roughly 20–25 min. Plan for that.
+- **Whole-target builds, no object files.** Each binary/test is one `g++` invocation over every source it needs. Editing a shared `.cpp` or any header recompiles every dependent binary from scratch. Always run the gate as `make -j$(nproc) test`: the build phase is 128 giant single-invocation compiles, and the test target fans the binaries out over all cores (xargs -P). The last full gate (128 binaries, warm build) took ~7 min on 16 cores; a cold rebuild is longer. Plan for that.
 - Products: `src/dd_tui.cpp` → `ariadne` (interactive TUI, also `serve`/gateway, and `ariadne limbo` for the local inference stack), `src/dd_agent_main.cpp` → `ariadne-agent` (headless, message from stdin/args), `src/cli_main.cpp` → `ariadne-skills` (skill catalogue CLI: `list`, `replay`, …).
 - Source groups (`CORE`, `AGENT`, `CONTEXT`, `KNOW`, `LIMBO`, …) are variables at the top of `Makefile`. A new `.cpp` must be added to the right group, or it is not linked into anything.
 - `src/core/default_config.cpp` is **generated** (gitignored) from `examples/ariadne/config.yaml`, byte for byte. Edit the YAML, never the `.cpp`.
@@ -26,7 +26,7 @@ make clean
 No test framework. Each `tests/*_test.cpp` is a standalone binary with a local `CHECK` macro that returns non-zero on failure. Rules for test binaries live in `Makefile` and in `mk/*.mk` (one fragment per subsystem, see `mk/README.md`). Each fragment appends to `TEST_BINS`.
 
 ```bash
-make test                 # builds + runs every TEST_BINS binary serially, continues past failures; green = "0 test binary(ies) failed"
+make -j$(nproc) test      # builds + runs every TEST_BINS binary in parallel (xargs -P nproc); per-test logs under build/testlogs/, failing output dumped at the end; green = "all test binaries passed"
 make tsan                 # ThreadSanitizer twins (TSAN_BINS), halt_on_error=1; not part of `make test`
 make doc-audit            # bench/doc_audit.py: wiring + path:line citation check; must be clean
 
