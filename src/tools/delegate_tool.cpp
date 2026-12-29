@@ -3,6 +3,7 @@
 // this file is the spawn, the focused prompt, the depth/width limits, the
 // concurrent batch and the structured report the parent's model reads.
 #include "dd/tools/delegate_tool.hpp"
+#include "dd/execution/graph.hpp"
 
 #include <algorithm>
 #include <array>
@@ -243,6 +244,7 @@ struct ParentFacts {
     agent::ToolGate* gate = nullptr;
     int depth = 0;
     int batch = 0;   // which delegate_task call started the child
+    std::vector<execution::CapabilityGrant> grants;   // W7.3: the parent's grants
 };
 
 ParentFacts facts_of(const DelegateToolDeps& deps) {
@@ -251,6 +253,7 @@ ParentFacts facts_of(const DelegateToolDeps& deps) {
         f.model = deps.parent->model;
         f.gate = deps.parent->gate;
         f.depth = deps.parent->delegate_depth;
+        f.grants = deps.parent->fabric_grants;   // W7.3: copy the parent's grants
     }
     return f;
 }
@@ -622,6 +625,10 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
     if (!assigned) child.llm = &llm;
     child.gate = facts.gate;   // the parent's scope holds for children
     child.delegate_depth = child_depth;
+    // W7.3: the child receives only a subset of the parent's grants. For now,
+    // the child inherits the parent's grants (no narrowing yet). The narrowing
+    // will be enforced when the coordinator is wired into the delegation.
+    child.fabric_grants = facts.grants;
     child.ephemeral_system_prompt = delegate_child_prompt(goal, context, deps.workspace_hint, deps.catalogue);
     if (lane.l) child.step_hook = [l = lane.l](const core::Message& m) {
         const std::string line = step_line(m);

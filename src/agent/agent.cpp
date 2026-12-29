@@ -5,6 +5,7 @@
 #include "dd/core/message.hpp"
 #include "dd/core/json.hpp"
 #include "dd/core/logbook.hpp"
+#include "dd/execution/coordinator.hpp"
 #include "dd/tools/registry.hpp"
 #include "dd/tools/contract.hpp"
 
@@ -123,6 +124,31 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
     const auto cancelled = [](const core::ToolCall& tc) {
         return "[Tool execution cancelled — " + tc.name + " was skipped due to user interrupt]";
     };
+
+    // W7: try the execution coordinator first. When the fabric is enabled and
+    // the coordinator handles the batch, use its results. Otherwise, run the
+    // legacy path.
+    if (fabric_enabled && registry && n > 0) {
+        execution::CoordinatorOptions opt;
+        opt.enabled = true;
+        opt.max_parallel = static_cast<uint32_t>(fabric_max_parallel);
+        execution::ExecutionCoordinator coordinator(registry, opt);
+        auto coord_result = coordinator.run(calls);
+        if (coord_result.handled) {
+            // The coordinator handled the batch. Push the results to the tape.
+            for (size_t i = 0; i < n; ++i) {
+                core::Message tm;
+                tm.role = "tool";
+                tm.content = coord_result.results[i];
+                tm.tool_call_id = calls[i].id;
+                core::extract_tool_images(tm);
+                window.push(tm);
+                if (step_hook) step_hook(tm);
+            }
+            return;
+        }
+        // The coordinator declined. Fall through to the legacy path.
+    }
 
     // a gate may refuse a call: decided up front, in order, before anything runs
     std::vector<std::optional<std::string>> vetoed(n);

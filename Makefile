@@ -41,7 +41,8 @@ SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
 TOOLS := src/tools/registry.cpp src/tools/todo_tool.cpp src/tools/contract.cpp
 EXECUTION := src/execution/graph.cpp src/execution/validate.cpp \
            src/execution/journal.cpp src/execution/artifact.cpp \
-           src/execution/scheduler.cpp src/core/crc32c.cpp
+           src/execution/scheduler.cpp src/execution/coordinator.cpp src/core/crc32c.cpp \
+           src/core/sha256.cpp
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 
 AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp src/agent/tape_window.cpp
@@ -171,8 +172,8 @@ $(BUILD)/dd_know_tests: $(CORE) $(KNOWDEP) $(KNOWPOD) $(wildcard include/dd/know
 $(BUILD)/dd_know_router_tests: $(CORE) $(KNOWDEP) $(KNOWPOD) $(wildcard include/dd/know/*.hpp) tests/know_router_test.cpp
 	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(KNOWDEP) $(KNOWPOD)) tests/know_router_test.cpp -pthread -lcurl -o $(BUILD)/dd_know_router_tests
 
-$(BUILD)/dd_know_rules_tests: $(CORE) $(KNOWDEP) $(KNOWPOD) $(AGENT) $(wildcard include/dd/know/*.hpp) tests/know_rules_test.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(KNOWDEP) $(KNOWPOD) $(AGENT)) tests/know_rules_test.cpp -pthread -lcurl -o $(BUILD)/dd_know_rules_tests
+$(BUILD)/dd_know_rules_tests: $(CORE) $(KNOWDEP) $(KNOWPOD) $(AGENT) $(EXECUTION) $(wildcard include/dd/know/*.hpp) tests/know_rules_test.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(KNOWDEP) $(KNOWPOD) $(AGENT) $(EXECUTION)) tests/know_rules_test.cpp -pthread -lcurl -o $(BUILD)/dd_know_rules_tests
 
 $(BUILD)/ariadne-skills: $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/cli_main.cpp
 	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD)) src/cli_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-skills
@@ -243,16 +244,16 @@ tune-probe: $(BUILD)/ariadne
 # a stub backend, and it costs a few seconds of wall clock.
 interrupt-probe: $(BUILD)/ariadne
 	@BIN=$(BUILD)/ariadne python3 tests/interrupt_live_probe.py
-$(BUILD)/dd_maze_tests: $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP) $(wildcard include/dd/context/*.hpp include/dd/know/*.hpp) tests/maze_test.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP)) tests/maze_test.cpp -pthread -lcurl -o $(BUILD)/dd_maze_tests
+$(BUILD)/dd_maze_tests: $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(EXECUTION) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP) $(wildcard include/dd/context/*.hpp include/dd/know/*.hpp) tests/maze_test.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(EXECUTION) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP)) tests/maze_test.cpp -pthread -lcurl -o $(BUILD)/dd_maze_tests
 
-$(BUILD)/dd_context_tests: $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP) $(wildcard include/dd/context/*.hpp include/dd/know/*.hpp) tests/context_test.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP)) tests/context_test.cpp -pthread -lcurl -o $(BUILD)/dd_context_tests
+$(BUILD)/dd_context_tests: $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(EXECUTION) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP) $(wildcard include/dd/context/*.hpp include/dd/know/*.hpp) tests/context_test.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(EXECUTION) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP)) tests/context_test.cpp -pthread -lcurl -o $(BUILD)/dd_context_tests
 
 # The Soaker under a race detector: the turn thread publishes into its ring, the spool worker
 # claims from it, and the ledger counters are read while the worker is still writing them.
-$(BUILD)/dd_context_tsan: $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP) $(wildcard include/dd/context/*.hpp include/dd/know/*.hpp) tests/context_test.cpp
-	$(CXX) $(CXXFLAGS) -pipe -g -Wno-unknown-pragmas -Wno-unused-function -Wno-unused-but-set-variable -Wno-maybe-uninitialized -fsanitize=thread $(sort $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP)) tests/context_test.cpp -pthread -lcurl -o $(BUILD)/dd_context_tsan
+$(BUILD)/dd_context_tsan: $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(EXECUTION) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP) $(wildcard include/dd/context/*.hpp include/dd/know/*.hpp) tests/context_test.cpp
+	$(CXX) $(CXXFLAGS) -pipe -g -Wno-unknown-pragmas -Wno-unused-function -Wno-unused-but-set-variable -Wno-maybe-uninitialized -fsanitize=thread $(sort $(CORE) $(TOOLS) $(TSEARCH) $(MCP) $(AGENT) $(EXECUTION) $(NET) $(HTTPLLM) $(CONTEXT) $(KNOWDEP)) tests/context_test.cpp -pthread -lcurl -o $(BUILD)/dd_context_tsan
 
 $(BUILD)/dd_chat_stream_tests: $(CORE) src/agent/chat_stream.cpp include/dd/agent/chat_stream.hpp tests/chat_stream_test.cpp
 	$(CXX) $(CXXFLAGS) $(CORE) src/agent/chat_stream.cpp tests/chat_stream_test.cpp -o $(BUILD)/dd_chat_stream_tests
@@ -283,49 +284,49 @@ $(BUILD)/dd_tools_tests: $(CORE) $(SKILLS) $(TOOLS) tests/tools_registry_test.cp
 $(BUILD)/dd_wire_shape_tests: $(CORE) $(TOOLS) tests/tools_wire_shape_test.cpp
 	$(CXX) $(CXXFLAGS) $(sort $(CORE) $(TOOLS)) tests/tools_wire_shape_test.cpp -o $(BUILD)/dd_wire_shape_tests
 
-$(BUILD)/dd_agent_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) tests/agent_loop_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) tests/agent_loop_test.cpp -o $(BUILD)/dd_agent_tests
+$(BUILD)/dd_agent_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/agent_loop_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/agent_loop_test.cpp -o $(BUILD)/dd_agent_tests
 
-$(BUILD)/dd_config_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) tests/config_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) tests/config_test.cpp -o $(BUILD)/dd_config_tests
+$(BUILD)/dd_config_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) tests/config_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) tests/config_test.cpp -o $(BUILD)/dd_config_tests
 
-$(BUILD)/dd_gateway_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) tests/gateway_registry_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) tests/gateway_registry_test.cpp -o $(BUILD)/dd_gateway_tests
+$(BUILD)/dd_gateway_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) tests/gateway_registry_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) tests/gateway_registry_test.cpp -o $(BUILD)/dd_gateway_tests
 
-$(BUILD)/dd_agent_retry_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) tests/agent_retry_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) tests/agent_retry_test.cpp -o $(BUILD)/dd_agent_retry_tests
+$(BUILD)/dd_agent_retry_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) tests/agent_retry_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) tests/agent_retry_test.cpp -o $(BUILD)/dd_agent_retry_tests
 
-$(BUILD)/dd_agent_misc_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) tests/agent_misc_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) tests/agent_misc_test.cpp -o $(BUILD)/dd_agent_misc_tests
+$(BUILD)/dd_agent_misc_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) tests/agent_misc_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) tests/agent_misc_test.cpp -o $(BUILD)/dd_agent_misc_tests
 
-$(BUILD)/dd_agent_boundary_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) tests/agent_boundary_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) tests/agent_boundary_test.cpp -o $(BUILD)/dd_agent_boundary_tests
+$(BUILD)/dd_agent_boundary_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) tests/agent_boundary_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) tests/agent_boundary_test.cpp -o $(BUILD)/dd_agent_boundary_tests
 
-$(BUILD)/dd_agent_tape_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) tests/agent_tape_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) tests/agent_tape_test.cpp -o $(BUILD)/dd_agent_tape_tests
+$(BUILD)/dd_agent_tape_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) tests/agent_tape_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) tests/agent_tape_test.cpp -o $(BUILD)/dd_agent_tape_tests
 
 # The loop's tape window is self-contained: the window class and the refusal parser, over core.
 $(BUILD)/dd_agent_tape_window_tests: $(CORE) src/agent/tape_window.cpp tests/agent_tape_window_test.cpp
 	$(CXX) $(CXXFLAGS) $(CORE) src/agent/tape_window.cpp tests/agent_tape_window_test.cpp -o $(BUILD)/dd_agent_tape_window_tests
 
-$(BUILD)/dd_cron_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) tests/cron_schedule_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) tests/cron_schedule_test.cpp -o $(BUILD)/dd_cron_tests
+$(BUILD)/dd_cron_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) tests/cron_schedule_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) tests/cron_schedule_test.cpp -o $(BUILD)/dd_cron_tests
 
-$(BUILD)/dd_cron_jobs_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) tests/cron_jobs_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) tests/cron_jobs_test.cpp -o $(BUILD)/dd_cron_jobs_tests
+$(BUILD)/dd_cron_jobs_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) tests/cron_jobs_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) tests/cron_jobs_test.cpp -o $(BUILD)/dd_cron_jobs_tests
 
 CRON_ALL := $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC)
-$(BUILD)/dd_cron_runner_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL) tests/cron_runner_test.cpp
-	$(CXX) $(CXXFLAGS) $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL)) tests/cron_runner_test.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/dd_cron_runner_tests
+$(BUILD)/dd_cron_runner_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL) tests/cron_runner_test.cpp
+	$(CXX) $(CXXFLAGS) $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL)) tests/cron_runner_test.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/dd_cron_runner_tests
 
-$(BUILD)/dd_cron_runner_tsan: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL) tests/cron_runner_test.cpp
-	$(CXX) $(CXXFLAGS) -pipe -g -Wno-unknown-pragmas -Wno-unused-function -Wno-unused-but-set-variable -Wno-maybe-uninitialized -fsanitize=thread $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL)) tests/cron_runner_test.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/dd_cron_runner_tsan
+$(BUILD)/dd_cron_runner_tsan: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL) tests/cron_runner_test.cpp
+	$(CXX) $(CXXFLAGS) -pipe -g -Wno-unknown-pragmas -Wno-unused-function -Wno-unused-but-set-variable -Wno-maybe-uninitialized -fsanitize=thread $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(INTERRUPT) $(HTTPLLM) $(NET) $(CRON_ALL)) tests/cron_runner_test.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/dd_cron_runner_tsan
 
-$(BUILD)/dd_sticker_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) tests/gateway_sticker_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) tests/gateway_sticker_test.cpp -o $(BUILD)/dd_sticker_tests
+$(BUILD)/dd_sticker_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) tests/gateway_sticker_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) tests/gateway_sticker_test.cpp -o $(BUILD)/dd_sticker_tests
 
-$(BUILD)/dd_pairing_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) $(PAIRING) tests/gateway_pairing_test.cpp
-	$(CXX) $(CXXFLAGS) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) $(PAIRING) tests/gateway_pairing_test.cpp -o $(BUILD)/dd_pairing_tests
+$(BUILD)/dd_pairing_tests: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) $(PAIRING) tests/gateway_pairing_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) $(CONFIG) $(GATEWAY) $(RETRY) $(CLASSIFICATION) $(PROMPT_CACHE) $(BOUNDARY) $(TAPE) $(CRON) $(CRON_JOBS) $(STICKER) $(PAIRING) tests/gateway_pairing_test.cpp -o $(BUILD)/dd_pairing_tests
 
 $(BUILD)/dd_tools_output_envelope_tests: $(CORE) $(TOOLS) $(TOOLRUN) $(CONFIG) $(COREHOME) $(TOOLLIMITS) $(THINTS) tests/tools_output_envelope_test.cpp
 	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(TOOLRUN) $(CONFIG) $(COREHOME) $(TOOLLIMITS) $(THINTS) tests/tools_output_envelope_test.cpp -o $(BUILD)/dd_tools_output_envelope_tests

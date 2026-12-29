@@ -25,6 +25,7 @@
 #include <functional>
 #include <dd/tools/registry.hpp>
 #include <dd/agent/iteration_budget.hpp>
+#include <dd/execution/graph.hpp>
 
 namespace dd {
 namespace agent {
@@ -109,6 +110,18 @@ public:
     LLMClient* llm = nullptr;
     ContextEngine* context = nullptr;
     ToolGate* gate = nullptr;
+
+    // ---- execution fabric (W7) ----
+    // When true, execute_tool_calls tries the execution coordinator first. The
+    // coordinator adapts the batch into a validated graph and runs it through
+    // the Scheduler. When the coordinator declines (fabric off, unclassified
+    // tool, validation failure), the legacy path runs.
+    bool fabric_enabled = false;
+    // The concurrency cap for the fabric. 1 means strictly serial.
+    int fabric_max_parallel = 1;
+    // The capability grants this agent may exercise. A child receives only a
+    // subset of its parent's grants (W7.3). Empty means no fabric grants.
+    std::vector<execution::CapabilityGrant> fabric_grants;
 
     // ---- owned state ----
     std::unique_ptr<IterationBudget> budget;
