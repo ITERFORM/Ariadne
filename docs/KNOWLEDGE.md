@@ -26,8 +26,8 @@ model; we have 498 skills and a 54.6k rebase mark.
 
 | # | Finding | Evidence |
 |---|---|---|
-| F1 | Retrieval fires at the turn boundary (`router_->on(t)`) and on a rebase (`Rebased`); nothing looked anything up after the first tool call until W7 added the steering follow-up (`router_->on(f)`). | `src/context/engine.cpp:437`, `src/context/engine.cpp:498`, `src/context/engine.cpp:855` |
-| F2 | Closed. The system prompt once had three voices that contradicted each other: the preamble ("memory recall is only for past decisions"), the pod's ~860-token `instructions` pasted verbatim ("RECALL FIRST ... NO EXCEPTIONS", "SAVE PER TURN", `session_search`, a tool this harness does not have), and the harness paragraph ("already done ... only for what the block lacks"). Server prose is now masked, never pasted as authority: tool descriptions and the instructions text go through `SecretPolicy::ServerProse`. | `include/dd/know/prompt.hpp:6`, `src/dd_tui.cpp:1211`, `src/dd_tui.cpp:1257`, `src/tools/mcp_client.cpp:296` |
+| F1 | Retrieval fires at the turn boundary (`router_->on(t)`) and on a rebase (`Rebased`); nothing looked anything up after the first tool call until W7 added the steering follow-up (`router_->on(f)`). | `src/context/engine.cpp:437`, `src/context/engine.cpp:498`, `src/context/engine.cpp:915` |
+| F2 | Closed. The system prompt once had three voices that contradicted each other: the preamble ("memory recall is only for past decisions"), the pod's ~860-token `instructions` pasted verbatim ("RECALL FIRST ... NO EXCEPTIONS", "SAVE PER TURN", `session_search`, a tool this harness does not have), and the harness paragraph ("already done ... only for what the block lacks"). Server prose is now masked, never pasted as authority: tool descriptions and the instructions text go through `SecretPolicy::ServerProse`. | `include/dd/know/prompt.hpp:6`, `src/dd_tui.cpp:1211`, `src/dd_tui.cpp:2233`, `src/tools/mcp_client.cpp:296` |
 | F3 | Skill matching is blind and noisy.
 | F4 | Closed: the catalogue is not read once. `ariadne` builds a merged `SkillCatalogue` through `know::make_skill_catalogue` and refreshes it — `Refresher` on a timer, `poke` after a skill is opened — so a pod that was down at launch fills in while the session runs. | `src/dd_tui.cpp:1237,1355-1357,1385`, `src/know/wiring.cpp` |
 | F5 | Catalogue quality. 611 `skill:` rows are 498 skills + 5 notes posing as skills (`fix-i3-services-not-starting` was *offered* as one) + 1 AFE fragment. 107 names exist in both `builtin` and `local` (95 identical sha, 4 differ, 8 unknown). 101 cards have no body slices (`load()` then returns the 650-char card as "the skill"). 96 legacy cards carry raw frontmatter in the text. Only 134 cards have tags. | maze census |
@@ -35,7 +35,7 @@ model; we have 498 skills and a 54.6k rebase mark.
 | F7 | Nothing is measured: no offered-to-opened counter. | |
 | F8 | Closed: `build_skills` in the config schema declares `enabled`, `auto_route`, `maze`, `external_dirs`, `disabled`, and every one of them is read — the wiring layer resolves them, and `auto_route` off is a policy, not a bug. | `src/core/harness_config.hpp:289`, `src/know/wiring.cpp:22-29`, `src/know/policy.cpp:24-28` |
 | F9 | The deep recall blocks the turn start: 6-8 s scoped to `skill:*`, 12-17 s for the pod's `lean`/`semantic` modes. The scope leaks (`auto:reasoning`, `skillsrc` rows come back) and one card (a security-diagnosis skill with a long description) is a hub: 6 of 8 queries. Unscoped, the top 8 held zero skills. | probes |
-| F10 | Closed: `resolve_home` puts every state beside the binary and refuses `~/.daedalus`; both binaries resolve it before anything is read, and spill and the soak spool ride that root rather than the cwd. | `src/core/home.cpp:106`, `src/dd_agent_main.cpp:145-150` |
+| F10 | Closed: `resolve_home` puts every state beside the binary and refuses `~/.daedalus`; both binaries resolve it before anything is read, and spill and the soak spool ride that root rather than the cwd. | `src/core/home.cpp:149`, `src/dd_agent_main.cpp:145-150` |
 
 ### Replay: the current matcher on real prompts
 
@@ -263,7 +263,7 @@ epoch-start collapse pass (`render.cpp`, aged tool groups) knows groups, not not
 `Item::note` and collapses a note together with the group it follows.
 
 The seam, as types. `know` hands over through two interfaces only: `agent::ContextEngine` on the loop
-side (`include/dd/agent/agent.hpp:44`, implemented by `TapeEngine`, `include/dd/context/engine.hpp:82`)
+side (`include/dd/agent/agent.hpp:44`, implemented by `TapeEngine`, `include/dd/context/engine.hpp:87`)
 and `EventSink` / `Overlay` to whoever wants feedback (`include/dd/know/event.hpp:45`,
 `include/dd/know/event.hpp:63`), so `learn` can be absent without `know` knowing it is. A refusal is a
 gate, not a branch: `TripwireGate` implements `agent::ToolGate` (`include/dd/know/tripwire.hpp:77`,

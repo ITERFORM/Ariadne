@@ -16,9 +16,9 @@ out of a README.
 | Rules | Tripwires that cost nothing until a pattern fires, loaded from `./rules/*.md` and `rule:` rows, `knowledge.rules` on/off | `src/dd_tui.cpp:1320-1326` |
 | Learning | `dd::learn` service: episodes, credit, priors, drafted skills, lifecycle | `docs/LEARN.md`, `src/learn/*` |
 | One prompt voice | A single `PromptComposer`, the pod's protocol text is not pasted | `src/dd_tui.cpp:1295-1304` |
-| Verbosity | off / normal / full: card caps lift, arguments unclipped, reasoning card forced open, and a cut result states the tool's dropped count instead of the card's cap. `full` is the instrument, not a bigger card: every call leaves a `Kind::Wire` line — the status that answered and the one that started a re-send, the sends and the wall clock the pauses cost, the prompt and the share of it served from cache, the session totals, the epoch and the tape, the watermarks, the ledger's revision and whether it is anchored, the last rebase decision — plus a second line with the response headers that are not transport plumbing; the status row adds `in`, `cache N (M%)`, `sent N · <waited>`, `http`, `rev`, `rebases`; the engine panel adds `in`/`sends`/`http`/`hdrs` and the tape panel `marks`/`rebase`/`ledger` | `Verbosity` and `Kind::Wire` in `include/dd/ui.hpp:277`, `wire_line` at `src/ui.cpp:1800`, pushed at `src/ui.cpp:1760`, the engine's `in` row at `src/ui.cpp:2581`, the tape's `marks` row at `src/ui.cpp:2658`, `/verbose` + `display.verbose` + env `DD_VERBOSE` |
+| Verbosity | off / normal / full: card caps lift, arguments unclipped, reasoning card forced open, and a cut result states the tool's dropped count instead of the card's cap. `full` is the instrument, not a bigger card: every call leaves a `Kind::Wire` line — the status that answered and the one that started a re-send, the sends and the wall clock the pauses cost, the prompt and the share of it served from cache, the session totals, the epoch and the tape, the watermarks, the ledger's revision and whether it is anchored, the last rebase decision — plus a second line with the response headers that are not transport plumbing; the status row adds `in`, `cache N (M%)`, `sent N · <waited>`, `http`, `rev`, `rebases`; the engine panel adds `in`/`sends`/`http`/`hdrs` and the tape panel `marks`/`rebase`/`ledger` | `Verbosity` and `Kind::Wire` in `include/dd/ui.hpp:282`, `wire_line` at `src/ui.cpp:1800`, pushed at `src/ui.cpp:1714`, the engine's `in` row at `src/ui.cpp:2581`, the tape's `marks` row at `src/ui.cpp:2658`, `/verbose` + `display.verbose` + env `DD_VERBOSE` |
 | Workflow contract | One `PromptComposer::workflow_contract()` section in the composed prompt: plan before multi-step work, facts from running, done means run-and-looked, skills are guidance | `src/know/prompt.cpp:46-57`, wired at `src/dd_tui.cpp:1297-1298`, `agent.contract` toggles it |
-| Plan ledger | `todo` registered in both binaries; every state is also written to the maze as an append-only revision (`ariadne:plan:<session>:<rev>`, newest wins), adopted back by a fresh start, `/resume` and `/clear`, and carried into the turn's deep recall query; the ledger is handed over as the agent's ephemeral prompt and the tape engine commits it as numbered revisions on the tape — an anchor carrying the list, deltas after it, the list restated whenever no anchor survives a rebase, never in the request's tail — and an emptied ledger retires itself — and the ledger's last transition (all items closed) also writes one `status:plan:<session>:<rev>` node carrying the outcome, so a single recall answers "that work is done, and what was in it" without walking the revisions; the findings themselves stay the model's to write, and the prompt asks for one memory per fact | `src/dd_tui.cpp:1340`, `src/dd_agent_main.cpp:135`, `src/dd_tui.cpp:1736`, `src/ui.cpp:2458`, `src/dd_tui.cpp:1714`, `src/context/engine.cpp:381` |
+| Plan ledger | `todo` registered in both binaries; every state is also written to the maze as an append-only revision (`ariadne:plan:<session>:<rev>`, newest wins), adopted back by a fresh start, `/resume` and `/clear`, and carried into the turn's deep recall query; the ledger is handed over as the agent's ephemeral prompt and the tape engine commits it as numbered revisions on the tape — an anchor carrying the list, deltas after it, the list restated whenever no anchor survives a rebase, never in the request's tail — and an emptied ledger retires itself — and the ledger's last transition (all items closed) also writes one `status:plan:<session>:<rev>` node carrying the outcome, so a single recall answers "that work is done, and what was in it" without walking the revisions; the findings themselves stay the model's to write, and the prompt asks for one memory per fact | `src/dd_tui.cpp:1340`, `src/dd_agent_main.cpp:135`, `src/dd_tui.cpp:1736`, `src/ui.cpp:1882`, `src/dd_tui.cpp:1714`, `src/context/engine.cpp:881` |
 | Code colouring, from data | A fence names a language and a file answers it: `GrammarSet::load` walks every skill root for `highlight.yaml`, `code_color` orders the skin's own `colors.code_*` line over the language file over the palette default, a tag no file defines claims no keyword, and only a language the file declares `diff: true` colours a `-` as a deletion | `GrammarSet::load` and `code_color` in `src/ui_grammar.cpp:273-325`, `highlight_row` in `src/ui.cpp:1419-1515`, where patch colouring outside a fence is scoped to a hunk header's claim (`hunk_contract` at `src/ui.cpp:1344-1375`: `@@ -a,b +c,d @@` promises at most b + c rows and an inflated claim is capped), roots at `src/dd_tui.cpp:1120-1137`, defaults shipped as `skills/highlight.yaml` and copied by `installer/ariadne_install.cpp:179-186` |
 | Palette contrast | Every foreground that carries glyphs is measured against the skin's ground by WCAG luminance and lifted toward the pole the ground is not, so a hue keeps its hue and only luminance gives way; a stripe whose ground is the ground it sits on drops the fill before the colour, an achromatic claim falls back to the palette's hue for that kind, and what moved is counted on the status row | `lift` and `Theme::readable` at `src/ui.cpp:746-762`, the load pass at `src/ui.cpp:856-897`, `GrammarSet::reconcile` at `src/ui_grammar.cpp:296-315`, the readout at `src/ui.cpp:2652`, asserted in `tests/ui_test.cpp:1160-1230` |
 
@@ -271,7 +271,7 @@ the next replay is measured against; the budgets (`knowledge.budget.*`) are the 
 
 The three seams the ledger above claims, as shipped objects. The highlight seam is what the Rust grammar table
 becomes: roots are read once at startup and the pointers travel through the paint chain, so a render pass parses
-nothing (`src/dd_tui.cpp:1306-1320`, `include/dd/ui.hpp:227`, `include/dd/ui.hpp:262`). The hand-off seam is the same
+nothing (`src/dd_tui.cpp:1306-1320`, `include/dd/ui.hpp:410`, `include/dd/ui.hpp:410`). The hand-off seam is the same
 object at both ends — a lock-free ring whose capacity is its ceiling (`include/dd/core/slot_ring.hpp:75-108`).
 
 ```mermaid
@@ -342,10 +342,10 @@ classDiagram
     Agent ..> TapeEngine : steer_hook polled at segment boundaries
 ```
 
-Anchors: `include/dd/ui.hpp:83` (Canvas), `:101` (Frame), `:206-220` (GrammarSet::load), `:234-243` (CodeCtx),
+Anchors: `include/dd/ui.hpp:2` (Canvas), `:101` (Frame), `:206-220` (GrammarSet::load), `:234-243` (CodeCtx),
 `:381` (Scene), `:485` (`SlotRing<kEventSlots, Event> q_`), `:502` (LiveBuf), `:521-522` (the paint cache),
-`include/dd/agent/agent.hpp:99` (`steer_hook`), `include/dd/context/engine.hpp:86` (`on_steering`),
-`include/dd/learn/sink.hpp:43`, `include/dd/know/router.hpp:78`, `src/context/maze.cpp:270`
+`include/dd/agent/agent.hpp:66` (`steer_hook`), `include/dd/context/engine.hpp:86` (`on_steering`),
+`include/dd/learn/sink.hpp:43`, `include/dd/know/router.hpp:78`, `src/context/maze.cpp:277`
 (`SlotRing<256, Job>`).
 
 ## Plan
@@ -370,7 +370,7 @@ each step built, tested, then looked at:
    still on the wire rather than whether some revision is: when no anchor
    survives the cut, the list is restated as the epoch's own anchor and the
    deltas that rode with the dropped one go with it
-   (`src/context/engine.cpp:132`, `src/context/engine.cpp:630`). An emptied
+   (`src/context/engine.cpp:53`, `src/context/engine.cpp:630`). An emptied
    ledger retires itself with a revision that says so. Sidebar panel, `/plan`,
    and a count on the status row in verbose.
    *Corrected 2026-10-28:* the premise was wrong on Strata's hybrid models. The
@@ -436,7 +436,7 @@ stream was interrupted and could not be recovered. Please retry the request.` �
 nothing handed out, every time; and a 200 whose body is a JSON error rather than a stream was read as a
 successful call with no words at all. Both are `Transient` now, capped at one more send, because a
 verdict on the request comes back identically the second time (`src/agent/retry.cpp:66`,
-`src/agent/http_llm.cpp:535`, the cap at `src/agent/http_llm.cpp:419`). And the same gate run against a
+`src/agent/http_llm.cpp:535`, the cap at `src/agent/http_llm.cpp:543`). And the same gate run against a
  keep-alive endpoint — no `Content-Length`, no `Connection: close`, socket held 4s past the last byte — which is how
  llama-server, vLLM and OpenAI actually answer: the turn has to end at `data: [DONE]`, not at EOF, so a whole answer
  arrives in under a second on exactly one send, a reader that stops mid-stream counts as `completed`
