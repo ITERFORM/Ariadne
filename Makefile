@@ -39,7 +39,8 @@ CORE := src/core/path.cpp src/core/yaml.cpp src/core/json.cpp src/core/message.c
 VISION := src/tools/vision_tool.cpp src/core/sha256.cpp   # the digest the tool dedupes on links with it
 SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
 TOOLS := src/tools/registry.cpp src/tools/todo_tool.cpp src/tools/contract.cpp
-EXECUTION := src/execution/graph.cpp src/execution/validate.cpp
+EXECUTION := src/execution/graph.cpp src/execution/validate.cpp \
+           src/execution/journal.cpp src/execution/artifact.cpp src/core/crc32c.cpp
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 
 AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp src/agent/tape_window.cpp

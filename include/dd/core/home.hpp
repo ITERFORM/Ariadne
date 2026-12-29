@@ -63,6 +63,7 @@ struct Home {
     std::filesystem::path cache() const { return root / "cache"; }
     std::filesystem::path logs() const { return root / "logs"; }
     std::filesystem::path learn() const { return root / "learn"; }
+    std::filesystem::path execution() const { return root / "execution"; }
 };
 
 // The home for this run. Absolute, lexically normal. When the result names the

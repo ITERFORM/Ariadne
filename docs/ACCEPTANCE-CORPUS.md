@@ -81,6 +81,14 @@ conditions: restart reconstructs `NEEDS_RECOVERY`; the operation is not blindly
 repeated; reconciliation determines effect state or asks the operator; recovery
 is idempotent.
 
+**Enforced (journal half, W5):** `tests/execution_journal_test.cpp` — a crash
+that leaves a torn tail is cut on reopen and the hash chain resumes from the
+last good record; replay is a pure function of the bytes (the same directory
+replayed twice yields the same records); reconstruction marks a node still in
+flight when the journal ends `NEEDS_RECOVERY`, so it is never blindly repeated.
+The durable `OperationIntent` record written before each effect is what the
+reconciliation half (W6/W7) reads to decide effect state.
+
 ## Case H — cancellation
 
 Interrupt before start, during a cancellable process, after a non-cancellable
