@@ -647,8 +647,15 @@ tsan: $(TSAN_BINS)
 		echo "$$fail tsan binary(ies) failed"; [ $$fail -eq 0 ]
 
 test: $(TEST_BINS)
-	@fail=0; for t in $(TEST_BINS); do echo "== $$t"; DD_TEST_TMP=$(BUILD)/tmp ./$$t || { echo "FAILED: $$t"; fail=$$((fail+1)); }; done; \
-	echo "$$fail test binary(ies) failed"; [ $$fail -eq 0 ]
+	@rm -rf $(BUILD)/testlogs $(BUILD)/test_failures; mkdir -p $(BUILD)/tmp $(BUILD)/testlogs; \
+	printf '%s\n' $(TEST_BINS) | xargs -P$$(nproc) -n1 sh -c 'echo "== $$0"; DD_TEST_TMP=$(BUILD)/tmp ./$$0 > $(BUILD)/testlogs/$$(echo $$0 | tr / _).log 2>&1 || echo "$$0" >> $(BUILD)/test_failures'; \
+	if [ -s $(BUILD)/test_failures ]; then \
+		echo; echo "=== failing tests ==="; \
+		while read -r t; do echo "-- $$t"; cat $(BUILD)/testlogs/$$(echo $$t | tr / _).log; done < $(BUILD)/test_failures; \
+		echo "$$(wc -l < $(BUILD)/test_failures) test binary(ies) failed"; exit 1; \
+	else \
+		echo "all test binaries passed"; \
+	fi
 
 doc-audit:
 	@python3 bench/doc_audit.py
