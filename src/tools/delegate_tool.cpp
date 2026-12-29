@@ -245,6 +245,14 @@ struct ParentFacts {
     int depth = 0;
     int batch = 0;   // which delegate_task call started the child
     std::vector<execution::CapabilityGrant> grants;   // W7.3: the parent's grants
+    // W10: the parent's fabric posture — flag, cap, persistence dirs, gate.
+    bool fabric_enabled = false;
+    int fabric_max_parallel = 1;
+    std::string fabric_journal_dir;
+    std::string fabric_artifact_dir;
+    bool fabric_resource_gate = false;
+    double fabric_mem_floor_mb = 512.0;
+    int fabric_min_parallel = 1;
 };
 
 ParentFacts facts_of(const DelegateToolDeps& deps) {
@@ -254,6 +262,13 @@ ParentFacts facts_of(const DelegateToolDeps& deps) {
         f.gate = deps.parent->gate;
         f.depth = deps.parent->delegate_depth;
         f.grants = deps.parent->fabric_grants;   // W7.3: copy the parent's grants
+        f.fabric_enabled = deps.parent->fabric_enabled;
+        f.fabric_max_parallel = deps.parent->fabric_max_parallel;
+        f.fabric_journal_dir = deps.parent->fabric_journal_dir;
+        f.fabric_artifact_dir = deps.parent->fabric_artifact_dir;
+        f.fabric_resource_gate = deps.parent->fabric_resource_gate;
+        f.fabric_mem_floor_mb = deps.parent->fabric_mem_floor_mb;
+        f.fabric_min_parallel = deps.parent->fabric_min_parallel;
     }
     return f;
 }
@@ -629,6 +644,16 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
     // the child inherits the parent's grants (no narrowing yet). The narrowing
     // will be enforced when the coordinator is wired into the delegation.
     child.fabric_grants = facts.grants;
+    // W10: the child inherits the parent's fabric posture — same flag, same
+    // cap, same persistence dirs, same gate. A child batch the coordinator
+    // declines still runs through the legacy path.
+    child.fabric_enabled = facts.fabric_enabled;
+    child.fabric_max_parallel = facts.fabric_max_parallel;
+    child.fabric_journal_dir = facts.fabric_journal_dir;
+    child.fabric_artifact_dir = facts.fabric_artifact_dir;
+    child.fabric_resource_gate = facts.fabric_resource_gate;
+    child.fabric_mem_floor_mb = facts.fabric_mem_floor_mb;
+    child.fabric_min_parallel = facts.fabric_min_parallel;
     child.ephemeral_system_prompt = delegate_child_prompt(goal, context, deps.workspace_hint, deps.catalogue);
     if (lane.l) child.step_hook = [l = lane.l](const core::Message& m) {
         const std::string line = step_line(m);

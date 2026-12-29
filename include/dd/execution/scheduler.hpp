@@ -23,11 +23,26 @@
 #include "dd/core/json.hpp"
 #include "dd/execution/graph.hpp"
 #include "dd/execution/journal.hpp"
+#include "dd/execution/telemetry.hpp"
 #include "dd/execution/validate.hpp"
 #include "dd/tools/contract.hpp"
 
 namespace dd {
 namespace execution {
+
+// W10: bounded resource-aware scheduling (§11). When enabled, the scheduler
+// samples resources before each batch; when available memory falls below the
+// floor it clamps that batch's concurrency to min_parallel. The clamp only
+// ever goes DOWN — the gate can throttle a batch, never widen a cap, never
+// grant a capability, never reorder a schedule. Every throttle is noted in
+// the logbook and summarized in the task's terminal journal record.
+struct ResourceGate {
+    bool enabled = false;
+    std::uint32_t min_parallel = 1;
+    double mem_available_floor_mb = 512.0;
+    // Injected sampler for deterministic tests; nullptr -> sample_resources().
+    std::function<ResourceSnapshot()> sampler;
+};
 
 struct ScheduleOptions {
     // The concurrency cap: the largest number of operations the scheduler
@@ -37,6 +52,12 @@ struct ScheduleOptions {
     // Wall-clock deadline, ns since the epoch. 0 disables. An operation not
     // yet started when the deadline passes is not dispatched.
     std::uint64_t deadline_ns = 0;
+    // W10: the registry generation stamped onto operation intents (§10:
+    // "tool_name and registry generation"). 0 = not supplied/unknown.
+    std::size_t registry_generation = 0;
+    // W10: bounded resource-aware scheduling. Disabled by default; when on,
+    // may only clamp max_parallel down (see ResourceGate).
+    ResourceGate gate;
 };
 
 // The outcome of one operation, as the executor reports it. The scheduler
@@ -47,6 +68,10 @@ struct OperationOutcome {
     core::Json result;  // the tool's result; large outputs belong in the
                         // artifact store and are referenced by hash
     std::string error;  // what went wrong, in words a model can act on
+    // W10: set by the executor when it stored the (large) result in the
+    // artifact store; the scheduler then journals the hash reference
+    // (ArtifactHashRecorded) instead of the bytes alone.
+    std::string artifact_id;
 };
 
 // Executes one operation. Injected so the scheduler is testable with a mock
@@ -115,6 +140,10 @@ private:
     void execute_one(std::size_t idx);
     // Fold one outcome into a node transition + journal record (main thread).
     void advance_node(std::size_t idx, const OperationOutcome& out);
+    // W10: the stable operation id of node idx. Derived from the graph digest
+    // so it is reproducible across runs of the same graph and joinable in the
+    // journal without needing a counter (correlation key, masterplan §10).
+    std::string op_id(std::size_t idx) const;
 
     ValidatedGraph graph_;  // copied: the scheduler outlives the caller's scope
     Journal* journal_;
@@ -126,6 +155,13 @@ private:
     std::vector<ScheduledNode> schedule_;
     std::vector<core::Json> results_;    // per dispatched node, graph order
     std::vector<OperationOutcome> outcomes_;  // pre-sized, one slot per node
+    // W10 telemetry: wall duration per operation, graph order. Written only
+    // by the thread that claimed the slot (same contract as outcomes_).
+    std::vector<std::uint64_t> durations_;
+    // W10 gate state (driving thread only): how many batches were throttled
+    // and why. Summarized in the TaskTerminal record.
+    std::uint64_t throttled_batches_ = 0;
+    std::vector<std::string> throttle_reasons_;
 };
 
 }  // namespace execution

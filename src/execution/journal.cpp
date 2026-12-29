@@ -5,6 +5,7 @@
 #include "dd/execution/journal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include "dd/core/crc32c.hpp"
 #include "dd/core/sha256.hpp"
@@ -477,6 +479,32 @@ bool node_state_for(EventType t, NodeState& out) {
     }
 }
 
+// W10: whether `to` is reachable from `from` by legal task transitions. The
+// executor walks the machine in memory (Validated -> Running -> Verifying ->
+// terminal) but the journal only records the terminal state; a terminal record
+// that names a state reachable from the recorded state is authoritative about
+// where the executor landed. Bounded search -- the machine has ten states.
+bool task_state_reaches(TaskState from, TaskState to) {
+    constexpr int kStates = 10;  // TaskState has exactly ten enumerators
+    std::array<bool, kStates> seen{};
+    std::vector<TaskState> frontier{from};
+    seen[static_cast<int>(from)] = true;
+    for (int depth = 0; depth < 8 && !frontier.empty(); ++depth) {
+        std::vector<TaskState> next;
+        for (TaskState s : frontier) {
+            for (int t = 0; t < kStates; ++t) {
+                const TaskState cand = static_cast<TaskState>(t);
+                if (seen[static_cast<int>(cand)] || !task_transition_ok(s, cand)) continue;
+                if (cand == to) return true;
+                seen[static_cast<int>(cand)] = true;
+                next.push_back(cand);
+            }
+        }
+        frontier = std::move(next);
+    }
+    return false;
+}
+
 void apply_event(TaskRecord& t, const JournalEvent& ev) {
     t.last_seq = std::max(t.last_seq, ev.seq);
     switch (ev.type) {
@@ -498,7 +526,18 @@ void apply_event(TaskRecord& t, const JournalEvent& ev) {
             else if (name == "cancelled") want = TaskState::Cancelled;
             else if (name == "partial") want = TaskState::Partial;
             else return;
-            if (task_transition_ok(t.task_state, want)) t.task_state = want;
+            if (task_transition_ok(t.task_state, want)) {
+                t.task_state = want;
+                return;
+            }
+            // W10: the executor walked the machine in memory but the journal
+            // records only the terminal state. When the named state is
+            // reachable from the recorded state by legal transitions, the fold
+            // advances to it: the record is authoritative about where the
+            // executor landed and the machine fixes the route -- nothing is
+            // guessed. An unreachable name (e.g. a terminal state that cannot
+            // lead to another) leaves the fold where the records put it.
+            if (task_state_reaches(t.task_state, want)) t.task_state = want;
             return;
         }
         default:

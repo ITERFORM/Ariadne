@@ -122,6 +122,18 @@ public:
     // The capability grants this agent may exercise. A child receives only a
     // subset of its parent's grants (W7.3). Empty means no fabric grants.
     std::vector<execution::CapabilityGrant> fabric_grants;
+    // W10: the fabric's durable trace. Empty = run without persisting. The
+    // coordinator gives every task its own journal directory under
+    // journal_dir (single-writer rule) and stores results above the artifact
+    // threshold content-addressed in artifact_dir.
+    std::string fabric_journal_dir;
+    std::string fabric_artifact_dir;
+    // W10: bounded resource-aware scheduling (§11). When on, the Scheduler
+    // clamps batch concurrency under memory pressure; it never widens a cap,
+    // never grants, never reorders.
+    bool fabric_resource_gate = false;
+    double fabric_mem_floor_mb = 512.0;
+    int fabric_min_parallel = 1;
 
     // ---- owned state ----
     std::unique_ptr<IterationBudget> budget;

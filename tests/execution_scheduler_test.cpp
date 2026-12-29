@@ -17,12 +17,16 @@
 #include "dd/execution/validate.hpp"
 #include "dd/execution/journal.hpp"
 #include "dd/tools/registry.hpp"
+#include "dd/execution/telemetry.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -473,6 +477,206 @@ static void test_capability_refused_blocks_node() {
     CHECK(sched.node_states()[0] == NodeState::BlockedForOperator);
 }
 
+
+// ---- W10: telemetry payloads, verification ids, the resource gate ----
+
+// An executor that holds the node for a moment, so wall-clock telemetry is
+// measurable and concurrency is observable.
+static OperationExecutor slow_executor(std::atomic<int>* in_flight,
+                                       std::atomic<int>* max_in_flight,
+                                       int hold_ms) {
+    return [in_flight, max_in_flight, hold_ms](const OperationSpec&) -> OperationOutcome {
+        const int n = in_flight->fetch_add(1) + 1;
+        int prev = max_in_flight->load();
+        while (n > prev && !max_in_flight->compare_exchange_weak(prev, n)) {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+        in_flight->fetch_sub(1);
+        OperationOutcome out;
+        out.ok = true;
+        out.result = core::json_obj();
+        return out;
+    };
+}
+
+static void test_w10_telemetry_payloads() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.nodes.push_back(write_node("a", "/home/alca/proj/a"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    const std::string dir = fresh_dir("sched-telem");
+    std::string err;
+    JournalOptions jopt;
+    std::unique_ptr<Journal> jnl = Journal::open(dir, jopt, &err);
+    CHECK(jnl != nullptr);
+    if (!jnl) return;
+
+    std::atomic<int> in_flight{0}, max_in_flight{0};
+    ScheduleOptions opt;
+    opt.max_parallel = 1;
+    opt.registry_generation = 42;
+    {
+        Scheduler sched(vg, jnl.get(),
+                        slow_executor(&in_flight, &max_in_flight, 5), opt);
+        sched.run();
+    }
+    jnl->sync();
+
+    std::string intent_oid;
+    bool saw_intent = false, saw_result = false, saw_vs = false, saw_cp = false;
+    bool saw_committed = false, saw_terminal = false;
+    std::string vs_vid, cp_vid, commit_vid;
+    Journal::replay(dir, [&](const JournalEvent& ev) {
+        const core::Json* p;
+        switch (ev.type) {
+            case EventType::OperationIntent:
+                saw_intent = true;
+                CHECK(ev.node_id == "a");
+                p = core::json_get(ev.payload, "tool");
+                CHECK(p && p->str == "fx_write");
+                p = core::json_get(ev.payload, "operation_id");
+                CHECK(p && p->type == core::Json::Str);
+                if (p) intent_oid = p->str;
+                CHECK(intent_oid.rfind("a@", 0) == 0);
+                p = core::json_get(ev.payload, "effect");
+                CHECK(p && p->str == "write_fs");
+                p = core::json_get(ev.payload, "retry");
+                CHECK(p && p->str == "idempotent");
+                p = core::json_get(ev.payload, "parallel");
+                CHECK(p && p->str == "path_scoped");
+                p = core::json_get(ev.payload, "workspace");
+                CHECK(p && p->str == "/home/alca/proj");
+                p = core::json_get(ev.payload, "registry_generation");
+                CHECK(p && p->type == core::Json::Num && p->num == 42.0);
+                p = core::json_get(ev.payload, "scope_paths");
+                CHECK(p && p->type == core::Json::Arr && !p->arr.empty());
+                break;
+            case EventType::OperationResult:
+                saw_result = true;
+                p = core::json_get(ev.payload, "operation_id");
+                CHECK(p && p->str == intent_oid);
+                p = core::json_get(ev.payload, "result_category");
+                CHECK(p && p->str == "ok");
+                p = core::json_get(ev.payload, "duration_ns");
+                CHECK(p && p->type == core::Json::Num && p->num > 0.0);
+                p = core::json_get(ev.payload, "result_bytes");
+                CHECK(p && p->type == core::Json::Num && p->num >= 2.0);
+                break;
+            case EventType::VerificationStarted:
+                saw_vs = true;
+                p = core::json_get(ev.payload, "verification_id");
+                CHECK(p && p->type == core::Json::Str);
+                if (p) vs_vid = p->str;
+                break;
+            case EventType::CheckPassed:
+                saw_cp = true;
+                p = core::json_get(ev.payload, "verification_id");
+                CHECK(p && p->type == core::Json::Str);
+                if (p) cp_vid = p->str;
+                p = core::json_get(ev.payload, "basis");
+                CHECK(p && p->str == "w6-trivial-verifier");
+                break;
+            case EventType::NodeCommitted:
+                saw_committed = true;
+                p = core::json_get(ev.payload, "operation_id");
+                CHECK(p && p->str == intent_oid);
+                p = core::json_get(ev.payload, "verification_id");
+                CHECK(p && p->type == core::Json::Str);
+                if (p) commit_vid = p->str;
+                break;
+            case EventType::TaskTerminal: {
+                saw_terminal = true;
+                p = core::json_get(ev.payload, "committed");
+                CHECK(p && p->type == core::Json::Num && p->num == 1.0);
+                p = core::json_get(ev.payload, "total");
+                CHECK(p && p->type == core::Json::Num && p->num == 1.0);
+                p = core::json_get(ev.payload, "concurrency_cap");
+                CHECK(p && p->type == core::Json::Num && p->num == 1.0);
+                p = core::json_get(ev.payload, "throttled_batches");
+                CHECK(p && p->type == core::Json::Num && p->num == 0.0);
+                p = core::json_get(ev.payload, "throttle_reasons");
+                CHECK(p && p->type == core::Json::Arr && p->arr.empty());
+                // The W5 reconstruction fold advances the task only when the
+                // terminal record names its state.
+                p = core::json_get(ev.payload, "state");
+                CHECK(p && p->type == core::Json::Str && p->str == "succeeded");
+                break;
+            }
+            default:
+                break;
+        }
+    });
+
+    CHECK(saw_intent && saw_result && saw_vs && saw_cp && saw_committed && saw_terminal);
+    // The verification walk stamps one id across started/passed/committed.
+    CHECK(vs_vid == intent_oid + ":v");
+    CHECK(cp_vid == vs_vid);
+    CHECK(commit_vid == vs_vid);
+}
+
+static void test_resource_gate_clamps() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.nodes.push_back(write_node("a", "/home/alca/proj/a"));
+    g.nodes.push_back(write_node("b", "/home/alca/proj/b"));
+    g.nodes.push_back(write_node("c", "/home/alca/proj/c"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    auto run_with = [&](double mem_mb, std::uint32_t cap, int* throttled_out,
+                        std::atomic<int>* max_in_flight_out) {
+        const std::string dir = fresh_dir("sched-gate");
+        std::string err;
+        JournalOptions jopt;
+        std::unique_ptr<Journal> jnl = Journal::open(dir, jopt, &err);
+        if (!jnl) return false;
+        std::atomic<int> in_flight{0};
+        ScheduleOptions opt;
+        opt.max_parallel = cap;
+        opt.gate.enabled = true;
+        opt.gate.min_parallel = 1;
+        opt.gate.mem_available_floor_mb = 100000.0;
+        opt.gate.sampler = [mem_mb] {
+            ResourceSnapshot s;
+            s.ok = true;
+            s.mem_available_mb = mem_mb;
+            return s;
+        };
+        {
+            Scheduler sched(vg, jnl.get(),
+                            slow_executor(&in_flight, max_in_flight_out, 20), opt);
+            sched.run();
+        }
+        jnl->sync();
+        int throttled = -1;
+        Journal::replay(dir, [&](const JournalEvent& ev) {
+            if (ev.type == EventType::TaskTerminal) {
+                if (const core::Json* p = core::json_get(ev.payload, "throttled_batches");
+                    p && p->type == core::Json::Num)
+                    throttled = static_cast<int>(p->num);
+            }
+        });
+        *throttled_out = throttled;
+        return true;
+    };
+
+    // Memory below the floor: the batch is clamped to min_parallel, and the
+    // terminal record says the throttle happened.
+    std::atomic<int> max1{0};
+    int throttled1 = -1;
+    CHECK(run_with(10.0, 4, &throttled1, &max1));
+    CHECK(max1.load() == 1);  // clamped to serial despite cap 4
+    CHECK(throttled1 >= 1);
+
+    // Memory above the floor: the gate never widens and never throttles; the
+    // three independent nodes run beside each other up to the cap.
+    std::atomic<int> max2{0};
+    int throttled2 = -1;
+    CHECK(run_with(100000.0, 4, &throttled2, &max2));
+    CHECK(throttled2 == 0);
+    CHECK(max2.load() >= 2);
+}
+
 int main() {
     test_ready_and_order();
     test_exclusive_runs_alone();
@@ -481,6 +685,8 @@ int main() {
     test_exactly_one_result();
     test_journal_records_transitions();
     test_capability_refused_blocks_node();
+    test_w10_telemetry_payloads();
+    test_resource_gate_clamps();
 
     if (failures == 0) {
         std::cout << "execution_scheduler_test: all checks passed\n";

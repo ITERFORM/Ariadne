@@ -33,6 +33,18 @@ struct CoordinatorOptions {
     std::uint32_t max_parallel = 1;
     // The workspace the task runs in.
     std::string workspace;
+    // W10: the durable trace. When journal_dir is set, every fabric task gets
+    // its own journal directory under it (<journal_dir>/<task id>/) — the
+    // journal is single-writer, and two tasks never share a writer. When
+    // artifact_dir is set, results above artifact_threshold_bytes are stored
+    // content-addressed and the journal carries the hash reference. Both
+    // empty: the fabric runs without persisting (the pre-W10 behaviour).
+    std::string journal_dir;
+    std::string artifact_dir;
+    std::uint64_t artifact_threshold_bytes = 256u << 10;
+    // W10: bounded resource-aware scheduling passed through to the Scheduler.
+    // May only clamp max_parallel down; see ResourceGate.
+    ResourceGate gate;
 };
 
 struct CoordinationResult {

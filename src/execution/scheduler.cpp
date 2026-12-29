@@ -8,7 +8,9 @@
 #include <thread>
 #include <utility>
 
+#include "dd/core/logbook.hpp"
 #include "dd/execution/graph.hpp"
+#include "dd/execution/telemetry.hpp"
 
 namespace dd {
 namespace execution {
@@ -44,6 +46,7 @@ Scheduler::Scheduler(const ValidatedGraph& graph, Journal* journal,
     states_.assign(n, NodeState::Draft);
     results_.resize(n);
     outcomes_.resize(n);
+    durations_.assign(n, 0);
 }
 
 Scheduler::~Scheduler() = default;
@@ -76,6 +79,13 @@ void Scheduler::journal_event(const std::string& node_id, EventType type,
     ev.graph_revision = graph_.graph.revision;
     ev.payload = payload;
     journal_->append(ev);
+}
+
+std::string Scheduler::op_id(std::size_t idx) const {
+    const std::string& nid = graph_.graph.nodes[idx].id;
+    const std::string& dg = graph_.digest;
+    if (dg.size() >= 16) return nid + "@" + dg.substr(0, 16);
+    return nid + "@" + std::to_string(idx);
 }
 
 bool Scheduler::authorize_node(std::size_t idx) {
@@ -119,12 +129,19 @@ bool Scheduler::authorize_node(std::size_t idx) {
 
     core::Json ok = core::json_obj();
     core::obj_set(ok, "granted", core::json_bool(true));
+    // W10: which capabilities this decision covered (§10 capability_decision).
+    core::Json caps = core::json_arr();
+    for (const auto& cap : graph_.nodes[idx].required_capabilities) {
+        core::arr_push(caps, core::json_str(cap));
+    }
+    core::obj_set(ok, "capabilities", caps);
     journal_event(nid, EventType::NodeAuthorized, ok);
     return true;
 }
 
 void Scheduler::execute_one(std::size_t idx) {
     const OperationSpec& op = graph_.graph.nodes[idx].operation;
+    const std::uint64_t t0 = mono_ns();
     OperationOutcome out;
     try {
         out = executor_(op);
@@ -135,6 +152,9 @@ void Scheduler::execute_one(std::size_t idx) {
         out.ok = false;
         out.error = "executor threw an unknown exception";
     }
+    // W10 telemetry: wall duration of the executor call. This thread owns
+    // this slot (the same claim contract as outcomes_), so the write is safe.
+    durations_[idx] = mono_ns() - t0;
     outcomes_[idx] = std::move(out);
 }
 
@@ -146,24 +166,70 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
         states_[idx] = NodeState::ResultRecorded;
     }
 
+    // W10: the result record carries the correlation id and the measured
+    // telemetry (§10: "operation_id, category, duration, result bytes").
+    const std::string oid = op_id(idx);
     core::Json result_ev = core::json_obj();
     core::obj_set(result_ev, "ok", core::json_bool(out.ok));
+    core::obj_set(result_ev, "operation_id", core::json_str(oid));
+    core::obj_set(result_ev, "result_category",
+                  core::json_str(out.ok ? "ok" : "error"));
+    core::obj_set(result_ev, "duration_ns",
+                  core::json_num(static_cast<double>(durations_[idx])));
+    const std::size_t result_bytes = core::json_dump(out.result).size();
+    core::obj_set(result_ev, "result_bytes",
+                  core::json_num(static_cast<double>(result_bytes)));
+    if (!out.error.empty()) {
+        core::obj_set(result_ev, "error", core::json_str(out.error));
+    }
     journal_event(nid, EventType::OperationResult, result_ev);
 
     if (out.ok) {
+        // W10: when the executor stored a large result, the journal carries
+        // the content-addressed reference alongside the byte count.
+        if (!out.artifact_id.empty()) {
+            core::Json art = core::json_obj();
+            core::obj_set(art, "artifact_id", core::json_str(out.artifact_id));
+            core::obj_set(art, "operation_id", core::json_str(oid));
+            core::obj_set(art, "result_bytes",
+                          core::json_num(static_cast<double>(result_bytes)));
+            journal_event(nid, EventType::ArtifactHashRecorded, art);
+        }
+
         // ResultRecorded -> Verifying -> Verified -> Committed. W6 does the
         // state walk with a trivial verifier; W8 supplies the real acceptance
         // checks. The node reaches a terminal state either way.
         if (node_transition_ok(states_[idx], NodeState::Verifying)) {
             states_[idx] = NodeState::Verifying;
         }
+        // W10: the verification walk is journaled under a stable verification
+        // id, so a report can answer "what proved this result?" (§10). The
+        // basis names the trivial verifier this walk runs until W8's real
+        // acceptance checks are wired into the walk.
+        const std::string verification_id = oid + ":v";
+        core::Json vs = core::json_obj();
+        core::obj_set(vs, "verification_id", core::json_str(verification_id));
+        core::Json checks = core::json_arr();
+        for (const auto& check : graph_.graph.nodes[idx].acceptance_checks) {
+            core::arr_push(checks, core::json_str(check));
+        }
+        core::obj_set(vs, "checks", checks);
+        core::obj_set(vs, "verifier", core::json_str("w6-trivial"));
+        journal_event(nid, EventType::VerificationStarted, vs);
         if (node_transition_ok(states_[idx], NodeState::Verified)) {
             states_[idx] = NodeState::Verified;
         }
+        core::Json cp = core::json_obj();
+        core::obj_set(cp, "verification_id", core::json_str(verification_id));
+        core::obj_set(cp, "basis", core::json_str("w6-trivial-verifier"));
+        journal_event(nid, EventType::CheckPassed, cp);
         if (node_transition_ok(states_[idx], NodeState::Committed)) {
             states_[idx] = NodeState::Committed;
         }
-        journal_event(nid, EventType::NodeCommitted, core::json_obj());
+        core::Json committed = core::json_obj();
+        core::obj_set(committed, "operation_id", core::json_str(oid));
+        core::obj_set(committed, "verification_id", core::json_str(verification_id));
+        journal_event(nid, EventType::NodeCommitted, committed);
         results_[idx] = out.result;
     } else {
         // ResultRecorded -> Failed.
@@ -172,6 +238,7 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
         }
         core::Json fail = core::json_obj();
         core::obj_set(fail, "error", core::json_str(out.error));
+        core::obj_set(fail, "operation_id", core::json_str(oid));
         journal_event(nid, EventType::NodeFailed, fail);
         core::Json err = core::json_obj();
         core::obj_set(err, "error", core::json_str(out.error));
@@ -195,12 +262,36 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
 
     // Journal the durable intent before any external side effect, so a crash
     // mid-operation is recoverable rather than blindly repeated (W7/W8 read
-    // this record).
+    // this record). W10: the intent carries the full correlation payload
+    // (§10) — operation id, contract classes, resource scope, workspace,
+    // source revision and registry generation — so a report can answer "why
+    // did Ariadne run this command, what authorized it, what did it touch?"
+    // without consulting the graph again.
     for (std::size_t idx : authorized) {
+        const auto& node = graph_.graph.nodes[idx];
+        const auto& resolved = graph_.nodes[idx];   // contract + scope: resolved at accept
         core::Json intent = core::json_obj();
-        core::obj_set(intent, "tool",
-                      core::json_str(graph_.graph.nodes[idx].operation.tool));
-        journal_event(graph_.graph.nodes[idx].id, EventType::OperationIntent, intent);
+        core::obj_set(intent, "tool", core::json_str(node.operation.tool));
+        core::obj_set(intent, "operation_id", core::json_str(op_id(idx)));
+        core::obj_set(intent, "effect", core::json_str(
+                          tools::ToolContract::effect_name(resolved.contract.effect)));
+        core::obj_set(intent, "retry", core::json_str(
+                          tools::ToolContract::retry_name(resolved.contract.retry)));
+        core::obj_set(intent, "parallel", core::json_str(
+                          tools::ToolContract::parallel_name(resolved.contract.parallel)));
+        core::Json scope_paths = core::json_arr();
+        for (const auto& path : resolved.scope.paths) {
+            core::arr_push(scope_paths, core::json_str(path));
+        }
+        core::obj_set(intent, "scope_paths", scope_paths);
+        core::obj_set(intent, "program", core::json_str(resolved.scope.program));
+        core::obj_set(intent, "endpoint", core::json_str(resolved.scope.endpoint));
+        core::obj_set(intent, "workspace", core::json_str(graph_.graph.task.workspace));
+        core::obj_set(intent, "source_revision",
+                      core::json_str(graph_.graph.task.source_revision));
+        core::obj_set(intent, "registry_generation",
+                      core::json_num(static_cast<double>(opt_.registry_generation)));
+        journal_event(node.id, EventType::OperationIntent, intent);
     }
 
     // Authorized -> Running.
@@ -213,13 +304,39 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
         }
     }
 
+    // W10: bounded resource-aware scheduling (§11). The gate samples before
+    // dispatch and may only clamp concurrency DOWN; it never widens the cap,
+    // never grants anything, never reorders. The throttle is noted in the
+    // logbook and summarized in the TaskTerminal record.
+    std::uint32_t cap = opt_.max_parallel;
+    if (opt_.gate.enabled) {
+        const ResourceSnapshot snap =
+            opt_.gate.sampler ? opt_.gate.sampler() : sample_resources();
+        if (snap.ok && snap.mem_available_mb < opt_.gate.mem_available_floor_mb) {
+            cap = std::min<std::uint32_t>(
+                cap, std::max<std::uint32_t>(opt_.gate.min_parallel, 1));
+            ++throttled_batches_;
+            const std::string reason =
+                "mem_available_mb " + std::to_string(snap.mem_available_mb) +
+                " < floor " + std::to_string(opt_.gate.mem_available_floor_mb) +
+                " -> cap " + std::to_string(cap);
+            if (throttle_reasons_.size() < 16) throttle_reasons_.push_back(reason);
+            core::logbook::emit(core::logbook::Level::Warn, "execution", "resource.throttle",
+                                {{"task", core::logbook::S(graph_.graph.task.id)},
+                                 {"mem_available_mb", core::logbook::N(snap.mem_available_mb)},
+                                 {"floor_mb", core::logbook::N(opt_.gate.mem_available_floor_mb)},
+                                 {"effective_cap", core::logbook::N(static_cast<double>(cap))},
+                                 {"reason", core::logbook::S(reason)}});
+        }
+    }
+
     // Dispatch. Serial when capped at 1 or a single node; otherwise a bounded
     // set of worker threads claims batch slots through one atomic counter and
     // writes only its pre-assigned outcome slot — no lock, no shared mutable
     // state beyond the counter.
     const std::size_t n = authorized.size();
     std::vector<char> executed(n, 0);
-    if (opt_.max_parallel <= 1 || n == 1) {
+    if (cap <= 1 || n == 1) {
         for (std::size_t s = 0; s < n; ++s) {
             const std::size_t idx = authorized[s];
             if (cancel_requested()) break;  // not yet started: leave for cancel
@@ -229,7 +346,7 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
     } else {
         std::atomic<std::size_t> next{0};
         const unsigned nthreads =
-            static_cast<unsigned>(std::min<std::size_t>(n, opt_.max_parallel));
+            static_cast<unsigned>(std::min<std::size_t>(n, cap));
         std::vector<std::thread> threads;
         threads.reserve(nthreads);
         for (unsigned t = 0; t < nthreads; ++t) {
@@ -268,7 +385,30 @@ TaskState Scheduler::run() {
 
     TaskState task = TaskState::Validated;
     journal_event("", EventType::TaskCreated, core::json_obj());
-    journal_event("", EventType::GraphValidated, core::json_obj());
+    // W10: the validation record carries the task's durable context (§10):
+    // workspace, source revision, registry generation and the grants this
+    // run is allowed to exercise.
+    {
+        core::Json gv = core::json_obj();
+        core::obj_set(gv, "workspace", core::json_str(graph_.graph.task.workspace));
+        core::obj_set(gv, "source_revision",
+                      core::json_str(graph_.graph.task.source_revision));
+        core::obj_set(gv, "registry_generation",
+                      core::json_num(static_cast<double>(opt_.registry_generation)));
+        core::obj_set(gv, "nodes", core::json_num(static_cast<double>(n)));
+        core::Json grants = core::json_arr();
+        for (const auto& grant : graph_.graph.task.grants) {
+            core::Json g = core::json_obj();
+            core::obj_set(g, "capability", core::json_str(grant.capability));
+            core::obj_set(g, "scope", core::json_str(grant.resource_scope));
+            core::obj_set(g, "issuer", core::json_str(grant.issuer));
+            core::obj_set(g, "expires_at_ns",
+                          core::json_num(static_cast<double>(grant.expires_at_ns)));
+            core::arr_push(grants, g);
+        }
+        core::obj_set(gv, "grants", grants);
+        journal_event("", EventType::GraphValidated, gv);
+    }
     if (task_transition_ok(task, TaskState::Running)) task = TaskState::Running;
 
     // The deterministic loop (§6.4). Each pass re-derives the ready set, so a
@@ -368,6 +508,22 @@ TaskState Scheduler::run() {
     core::Json terminal = core::json_obj();
     core::obj_set(terminal, "committed", core::json_num(static_cast<double>(committed)));
     core::obj_set(terminal, "total", core::json_num(static_cast<double>(n)));
+    // W10: the terminal state's name. The W5 reconstruction fold advances the
+    // task state only when the terminal record names it (journal.cpp
+    // apply_event) -- without this, the reconstruction of a real fabric
+    // journal stops at "validated" and the trace report cannot say the task
+    // finished.
+    core::obj_set(terminal, "state", core::json_str(task_state_name(final_state)));
+    // W10: the terminal record summarizes the run's resource throttling (§11).
+    core::obj_set(terminal, "concurrency_cap",
+                  core::json_num(static_cast<double>(opt_.max_parallel)));
+    core::obj_set(terminal, "throttled_batches",
+                  core::json_num(static_cast<double>(throttled_batches_)));
+    core::Json reasons = core::json_arr();
+    for (const auto& reason : throttle_reasons_) {
+        core::arr_push(reasons, core::json_str(reason));
+    }
+    core::obj_set(terminal, "throttle_reasons", reasons);
     journal_event("", EventType::TaskTerminal, terminal);
 
     return task;

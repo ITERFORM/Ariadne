@@ -5,6 +5,9 @@
 #include "dd/execution/coordinator.hpp"
 
 #include "dd/core/json.hpp"
+#include "dd/core/logbook.hpp"
+#include "dd/execution/artifact.hpp"
+#include "dd/execution/journal.hpp"
 #include "dd/execution/scheduler.hpp"
 #include "dd/execution/validate.hpp"
 #include "dd/tools/contract.hpp"
@@ -12,7 +15,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <set>
+
+#include <unistd.h>
 
 namespace dd {
 namespace execution {
@@ -37,9 +43,12 @@ std::optional<ExecutionGraph> ExecutionCoordinator::build_graph(
     const std::vector<core::ToolCall>& calls, std::string& decline_reason) {
     ExecutionGraph g;
 
-    // Task identity.
+    // Task identity. W10: the id must be unique across processes too — the
+    // journal directory is keyed by it, and two agents sharing a journal root
+    // would otherwise write into the same directory (single-writer rule).
     const auto seq = g_task_counter.fetch_add(1, std::memory_order_relaxed);
-    g.task.id = "fabric-" + std::to_string(seq);
+    g.task.id = "fabric-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+                std::to_string(seq);
     g.task.workspace = opt_.workspace;
     g.task.requested_outcome = "execute tool batch";
     g.task.acceptance_criteria = {"all calls returned a result"};
@@ -118,27 +127,79 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
         return result;
     }
 
+    // W10: the accepted graph carries the revision the journal records; when
+    // the graph arrived without one, the acceptance digest is the revision.
+    ValidatedGraph vg = *acc.graph;
+    if (vg.graph.revision.empty()) vg.graph.revision = vg.digest;
+
+    // W10: open the durable trace. The journal is single-writer, so every
+    // fabric task gets its own directory under journal_dir. A journal that
+    // cannot be opened declines the batch: the legacy path still runs the
+    // calls, and the decline reason says why nothing was journaled.
+    std::unique_ptr<Journal> journal;
+    Journal* journal_ptr = nullptr;
+    if (!opt_.journal_dir.empty()) {
+        const std::filesystem::path jdir =
+            std::filesystem::path(opt_.journal_dir) / vg.graph.task.id;
+        std::string err;
+        journal = Journal::open(jdir, {}, &err);
+        if (!journal) {
+            result.decline_reason = "execution journal could not be opened: " + err;
+            return result;
+        }
+        journal_ptr = journal.get();
+    }
+
+    // The artifact store is enrichment, not a gate: when it cannot be opened,
+    // results still flow through the journal with their byte counts.
+    std::unique_ptr<ArtifactStore> store;
+    if (!opt_.artifact_dir.empty()) {
+        std::string err;
+        store = ArtifactStore::open(opt_.artifact_dir, &err);
+        if (!store) {
+            core::logbook::emit(core::logbook::Level::Warn, "execution", "artifact.open_failed",
+                                {{"why", core::logbook::S(err)}});
+        }
+    }
+
     // Run the Scheduler.
     ScheduleOptions opt;
     opt.max_parallel = opt_.max_parallel;
+    // W10: stamp the registry generation onto every operation intent (§10).
+    opt.registry_generation = registry_->generation();
+    opt.gate = opt_.gate;
 
-    OperationExecutor exec = [this](const OperationSpec& op) -> OperationOutcome {
+    OperationExecutor exec = [this, &store, &vg](const OperationSpec& op) -> OperationOutcome {
         OperationOutcome out;
         std::string raw = registry_->dispatch(op.tool, op.arguments);
         // Parse the result into a Json.
+        bool parsed = true;
         try {
             out.result = core::json_parse_strict(raw);
             out.ok = true;
         } catch (...) {
             // The result is not valid JSON. Wrap it.
+            parsed = false;
             out.result = core::json_obj();
             core::obj_set(out.result, "__raw__", core::json_str(raw));
             out.ok = true;
         }
+        // W10: large results live in the artifact store; the journal carries
+        // the content-addressed reference (ArtifactHashRecorded).
+        if (store && raw.size() > opt_.artifact_threshold_bytes) {
+            ArtifactMeta meta;
+            meta.media_type = parsed ? "application/json" : "text/plain";
+            meta.task_id = vg.graph.task.id;
+            meta.locator = op.tool;
+            meta.source_revision = vg.graph.revision;
+            meta.retention = "run";
+            ArtifactRecord rec;
+            if (store->put(raw, meta, rec)) out.artifact_id = rec.id;
+        }
         return out;
     };
 
-    Scheduler sched(*acc.graph, nullptr, exec, opt);
+    Scheduler sched(vg, journal_ptr, exec, opt);
     sched.run();
 
     // Map the results back to the call order.

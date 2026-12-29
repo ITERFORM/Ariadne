@@ -404,6 +404,45 @@ static void test_reconstruct_states() {
         CHECK(t.nodes.at("n1").state == NodeState::Committed);
     }
 
+    // W10: a terminal record that names a state the machine can legally reach
+    // advances the fold -- the executor walked Validated -> Running ->
+    // Verifying -> Succeeded in memory, the journal only records the landing.
+    {
+        const std::string dir = fresh_dir("recon_terminal");
+        std::string err;
+        auto j = Journal::open(dir, JournalOptions{}, &err);
+        CHECK(j != nullptr);
+        JournalEvent a = mk_event(EventType::TaskCreated, "t1", "");
+        CHECK(j->append(a) != 0);
+        JournalEvent b = mk_event(EventType::GraphValidated, "t1", "");
+        CHECK(j->append(b) != 0);
+        JournalEvent c = mk_event(EventType::TaskTerminal, "t1", "");
+        core::obj_set(c.payload, "state", core::json_str("succeeded"));
+        CHECK(j->append(c) != 0);
+
+        const Reconstruction r = reconstruct(dir);
+        CHECK(r.tasks.at("t1").task_state == TaskState::Succeeded);
+    }
+
+    // A terminal record whose state name is not one the fold knows leaves the
+    // fold where the records put it: nothing is guessed.
+    {
+        const std::string dir = fresh_dir("recon_terminal_unroutable");
+        std::string err;
+        auto j = Journal::open(dir, JournalOptions{}, &err);
+        CHECK(j != nullptr);
+        JournalEvent a = mk_event(EventType::TaskCreated, "t1", "");
+        CHECK(j->append(a) != 0);
+        JournalEvent b = mk_event(EventType::GraphValidated, "t1", "");
+        CHECK(j->append(b) != 0);
+        JournalEvent c = mk_event(EventType::TaskTerminal, "t1", "");
+        core::obj_set(c.payload, "state", core::json_str("nonsense"));
+        CHECK(j->append(c) != 0);
+
+        const Reconstruction r = reconstruct(dir);
+        CHECK(r.tasks.at("t1").task_state == TaskState::Validated);
+    }
+
     // A node still in flight when the journal ends is marked NeedsRecovery: the
     // crash window, where a side effect may have happened.
     {

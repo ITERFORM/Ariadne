@@ -159,6 +159,26 @@ int main(int argc, char** argv) {
     agent.registry = &reg;
     agent.llm = &llm;
 
+    // W10: the execution fabric's durable trace (same keys as the TUI, under
+    // execution.fabric.*; dormant unless execution.fabric.enabled is set).
+    agent.fabric_enabled = cfg.get_bool("execution.fabric.enabled");
+    agent.fabric_max_parallel = cfg.has("execution.fabric.max_parallel")
+                                    ? static_cast<int>(cfg.get_int("execution.fabric.max_parallel"))
+                                    : 1;
+    agent.fabric_journal_dir = cfg.get_string("execution.fabric.journal_dir");
+    if (agent.fabric_journal_dir.empty())
+        agent.fabric_journal_dir = (home.state() / "execution" / "journal").string();
+    agent.fabric_artifact_dir = cfg.get_string("execution.fabric.artifact_dir");
+    if (agent.fabric_artifact_dir.empty())
+        agent.fabric_artifact_dir = (home.state() / "execution" / "artifacts").string();
+    agent.fabric_resource_gate = cfg.get_bool("execution.fabric.gate");
+    agent.fabric_mem_floor_mb = cfg.has("execution.fabric.mem_floor_mb")
+                                    ? static_cast<double>(cfg.get_int("execution.fabric.mem_floor_mb"))
+                                    : 512.0;
+    agent.fabric_min_parallel = cfg.has("execution.fabric.min_parallel")
+                                    ? static_cast<int>(cfg.get_int("execution.fabric.min_parallel"))
+                                    : 1;
+
     // the same ledger the TUI keeps: the plan rides the ephemeral prompt, not the tape
     dd::tools::TodoStore todos;
     {

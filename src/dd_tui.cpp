@@ -1940,6 +1940,29 @@ int main(int argc, char** argv) {
     agent.context = &engine;
     agent.gate = &gate;
 
+    // W10: the execution fabric's durable trace. Journals and artifacts live
+    // under home/state so the trace survives the run; the gate clamps
+    // concurrency under memory pressure (never widens a cap). Every key sits
+    // under execution.fabric.*; the fabric stays dormant unless
+    // execution.fabric.enabled is set, so the rollback lever is one key.
+    agent.fabric_enabled = cfg.get_bool("execution.fabric.enabled");
+    agent.fabric_max_parallel = cfg.has("execution.fabric.max_parallel")
+                                    ? static_cast<int>(cfg.get_int("execution.fabric.max_parallel"))
+                                    : 1;
+    agent.fabric_journal_dir = cfg.get_string("execution.fabric.journal_dir");
+    if (agent.fabric_journal_dir.empty())
+        agent.fabric_journal_dir = (home.state() / "execution" / "journal").string();
+    agent.fabric_artifact_dir = cfg.get_string("execution.fabric.artifact_dir");
+    if (agent.fabric_artifact_dir.empty())
+        agent.fabric_artifact_dir = (home.state() / "execution" / "artifacts").string();
+    agent.fabric_resource_gate = cfg.get_bool("execution.fabric.gate");
+    agent.fabric_mem_floor_mb = cfg.has("execution.fabric.mem_floor_mb")
+                                    ? static_cast<double>(cfg.get_int("execution.fabric.mem_floor_mb"))
+                                    : 512.0;
+    agent.fabric_min_parallel = cfg.has("execution.fabric.min_parallel")
+                                    ? static_cast<int>(cfg.get_int("execution.fabric.min_parallel"))
+                                    : 1;
+
     // The first line of every run, and the one a later reading needs to make sense of the rest:
     // what this process is, where its home is, which model it speaks to, what it was given to work
     // with, and whether the pod it remembers through answered at boot. No key, no prompt text.

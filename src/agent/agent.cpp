@@ -132,6 +132,12 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         execution::CoordinatorOptions opt;
         opt.enabled = true;
         opt.max_parallel = static_cast<uint32_t>(fabric_max_parallel);
+        // W10: the durable trace and bounded resource-aware scheduling.
+        opt.journal_dir = fabric_journal_dir;
+        opt.artifact_dir = fabric_artifact_dir;
+        opt.gate.enabled = fabric_resource_gate;
+        opt.gate.mem_available_floor_mb = fabric_mem_floor_mb;
+        opt.gate.min_parallel = static_cast<uint32_t>(fabric_min_parallel);
         execution::ExecutionCoordinator coordinator(registry, opt);
         auto coord_result = coordinator.run(calls);
         if (coord_result.handled) {
