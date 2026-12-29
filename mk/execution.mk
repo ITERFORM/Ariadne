@@ -30,3 +30,11 @@ $(BUILD)/dd_execution_verifier_tests: $(CORE) $(TOOLS) $(EXECUTION) include/dd/e
 	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(EXECUTION) tests/execution_verifier_test.cpp -pthread -o $(BUILD)/dd_execution_verifier_tests
 
 TEST_BINS += $(BUILD)/dd_execution_verifier_tests
+
+# W9 — OS isolation and capability enforcement. The sandbox module provides
+# restricted execution profiles that control what commands can be run, sets
+# resource limits, and tracks sandbox state in the journal.
+$(BUILD)/dd_execution_sandbox_tests: $(CORE) $(TOOLS) $(EXECUTION) include/dd/execution/sandbox.hpp tests/execution_sandbox_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(EXECUTION) tests/execution_sandbox_test.cpp -pthread -o $(BUILD)/dd_execution_sandbox_tests
+
+TEST_BINS += $(BUILD)/dd_execution_sandbox_tests
