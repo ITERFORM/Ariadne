@@ -117,6 +117,29 @@ unsandboxed shell is not described as isolated; if isolation is required but
 unavailable, the operation is refused or escalated; network, filesystem and
 credentials match the declared profile.
 
+## Case K — architectural evolution is evidence-driven — ENFORCED
+
+Every step of the laboratory lifecycle is a journal record: hypothesis,
+candidate start, per-benchmark outcomes, scorecard, promotion decision,
+rollback. Pass conditions: the scorecard is a pure fold over the journal
+bytes — folding the same directory twice yields the same history, and an
+unknown experiment folds to the zero history, not an error; promotion
+happens only when the fold's verdict is "within" and the corpus's
+acceptance checks pass, and the decision is journaled together with the
+evidence it ran on; experiment ids are never reused. Enforced by
+`tests/laboratory_test.cpp` (`dd_laboratory_tests`).
+
+## Case L — a candidate cannot touch its own evidence — ENFORCED
+
+The candidate worktree lives outside the repo and outside the journal; the
+candidate holds no handle on the journal. Pass conditions: candidate
+commands run under the same shell guard a tool command gets — a denied
+command is refused, not failed; captured outputs go to the artifact store
+and the record carries only their hash, which reads back as proof of
+integrity; rollback removes the worktree and journals it, while the
+evidence survives. Enforced by `tests/laboratory_test.cpp`
+(`dd_laboratory_tests`).
+
 ## Corpus maintenance
 
 - Every wave that changes dispatch, scheduling, journaling or verification adds

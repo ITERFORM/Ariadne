@@ -77,6 +77,7 @@ This is not a concept deck. The following paths are implemented in the supplied 
   transcript, todo ledger and tool registry, inheriting only the parent's wire, ToolGate and shell
   denylist — capped at 3 concurrent children and 2 levels deep, every child reported back as a
   structured result (`include/dd/tools/delegate_tool.hpp:36-38`, `src/tools/delegate_tool.cpp:1`).
+- **Architectural evolution as a lifecycle:** `ariadne-skills lab` proposes, starts, runs, gates and rolls back experiments where every step is a journal record, the scorecard is a pure fold over the journal bytes, and promotion requires a "within" verdict plus passing acceptance checks (`src/cli_main.cpp:486`, `src/laboratory/`).
 - **The model knows the contract.** One composed system prompt (`PromptComposer`): the
   **workflow contract** (`PromptComposer::workflow_contract` in `src/know/prompt.cpp:46`,
   toggled by `agent.contract` at `src/dd_tui.cpp:1311-1312`) — a plan before multi-step work,
@@ -479,6 +480,18 @@ build/dd_sink_handback_probe <skills-root> learned <name>
 
 For a live prompt-cache or edit-tool experiment, see `bench/` and `DD_TAPE_LOG`. Test coverage and a successful local smoke run do not imply production hardening or isolation.
 
+## Architectural evolution: the laboratory
+
+The direction-of-travel loop — hypothesis, change, measurement, decision — is a command surface, not a slogan. `ariadne-skills lab` runs architectural evolution as a lifecycle where every step is a journal record (`src/cli_main.cpp:486`, `src/laboratory/`):
+
+- `lab next-id` / `lab propose` — a falsifiable hypothesis and the metric it will be judged by. Experiment ids are never reused, so two experiments can never share a journal directory.
+- `lab start <id> --ref` — cuts a detached candidate worktree under the home state, outside the repo and outside the journal. The candidate holds no handle on its own evidence.
+- `lab run <id> --corpus` — runs the corpus inside the candidate under the same shell guard every tool command runs under — a denied command is refused, not failed. Each captured result goes to the artifact store; the journal record carries only its hash, which reads back as proof of integrity.
+- `lab gate <id> --corpus` — folds the journal into a scorecard, compares against the corpus baselines by ratio and verdict, runs the corpus's acceptance checks. The scorecard and the promotion decision are journaled together with the evidence they ran on.
+- `lab status` / `lab rollback` — the fold is a pure function of the journal bytes: the same directory folded twice yields the same history. Rollback removes the worktree and journals it; the evidence survives the rollback.
+
+Nothing is promoted unless the fold says "within" and the acceptance checks pass. The scorecard is not an opinion — it is a fold over the same append-only bytes the execution fabric already trusts (`include/dd/laboratory/`, enforced by `tests/laboratory_test.cpp`, acceptance corpus cases K and L).
+
 ## Repository map
 
 ```text
@@ -494,6 +507,7 @@ For a live prompt-cache or edit-tool experiment, see `bench/` and `DD_TAPE_LOG`.
 │   ├── skills/      # Skill scanning and registry
 │   ├── cron/        # Scheduling
 │   ├── gateway/     # Platform registry, pairing, sticker cache
+│   ├── laboratory/  # Architectural evolution: hypothesis, candidate worktree, scorecard fold, promotion gate
 │   └── ui.cpp ui_simd.cpp ui_grammar.cpp   # the renderer: widgets, scene, canvas, frame diff, grammar
 ├── include/dd/      # Public/internal C++ headers
 ├── tests/           # Test suites

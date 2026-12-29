@@ -1,0 +1,11 @@
+{
+  "benchmarks": [
+    {
+      "name": "liveness",
+      "command": "printf 'lab-corpus-ok'",
+      "baseline": { "wall_ms": 5000, "cpu_ms": 100, "bytes": 13, "samples": 3 }
+    }
+  ],
+  "acceptance_checks": [],
+  "exceed_ratio": 2.0
+}

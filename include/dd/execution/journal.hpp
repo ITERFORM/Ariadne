@@ -62,6 +62,17 @@ enum class EventType : std::uint16_t {
     CompensationIntent,     // compensation intent durable
     CompensationResult,     // compensation result observed
     TaskTerminal,           // task reached a terminal state
+    // W11 — the architectural evolution laboratory. These ride the same
+    // journal format as every other record: the scorecard is a pure fold over
+    // these bytes, and the journal lives in the home state, outside every
+    // candidate worktree, so a candidate holds no journal handle and cannot
+    // append, rewrite or delete its own evidence (masterplan W11).
+    ExperimentProposed,     // hypothesis recorded: falsifiable statement + metric
+    CandidateStarted,       // candidate worktree created from a git ref
+    CandidateFinished,      // candidate corpus run completed; per-command results
+    ScorecardComputed,      // the fold's verdict over the recorded outcomes
+    PromotionDecided,       // approval-gate verdict, with the evidence it ran on
+    RollbackPerformed,      // candidate worktree removed; promotion reverted
 };
 
 const char* event_type_name(EventType);

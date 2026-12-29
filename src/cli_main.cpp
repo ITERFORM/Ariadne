@@ -9,6 +9,9 @@
 //                                                       through the catalogue: offers, hits and misses per threshold
 //   ariadne-skills learn status|why SKILL|report|forget SKILL|export   what the router has learned (read-only, except forget)
 //   ariadne-skills import-daedalus [--from DIR] [--skills] [--skins] [--with-config]   copy from the Python Daedalus's home, once
+//   ariadne-skills lab next-id|propose|start|run|gate|status|rollback ...   the architectural evolution laboratory (W11):
+//                                                       propose a hypothesis, cut a candidate worktree, run the corpus,
+//                                                       gate promotion, inspect or roll back — every step a journal record
 //
 // flags: --home DIR  --config FILE  --maze URL  --no-maze  (config.yaml sits beside the binary)
 #include <algorithm>
@@ -30,6 +33,9 @@
 #include "dd/core/home.hpp"
 #include "dd/core/json.hpp"
 #include "dd/know/policy.hpp"
+#include "dd/laboratory/gate.hpp"
+#include "dd/laboratory/records.hpp"
+#include "dd/laboratory/runner.hpp"
 #include "dd/learn/inspect.hpp"
 #include "dd/know/skills.hpp"
 #include "dd/know/text.hpp"
@@ -462,11 +468,157 @@ int cmd_learn(const Args& a) {
     return r.ok ? 0 : 1;
 }
 
+// ---- lab: the architectural evolution laboratory (masterplan W11) ----
+//
+// The lifecycle, one action per step, every step a journal record:
+//   next-id            the next experiment id ("exp-<N+1>"; ids are never reused)
+//   propose            record the falsifiable hypothesis + metric; prints the new id
+//   start <id> --ref   cut a detached candidate worktree from git_ref under --worktrees
+//   run <id> --corpus  run the corpus inside the candidate; captures each result as an artifact
+//   gate <id> --corpus fold the journal, compare against the baselines, run the acceptance
+//                      checks; journal the scorecard and the promotion decision
+//   status <id>        fold the experiment's journal and print the history
+//   rollback <id>      remove the candidate worktree; journal the rollback
+//
+// State lives in the home state by default (execution/lab/journals and
+// execution/lab/worktrees), outside every candidate worktree — a candidate
+// holds no journal handle and cannot touch its own evidence.
+int cmd_lab(int argc, char** argv) {
+    if (argc < 3) {
+        std::cerr << "usage: ariadne-skills lab next-id|propose|start|run|gate|status|rollback ...\n";
+        return 1;
+    }
+    const std::string action = argv[2];
+    std::vector<std::string> pos;
+    std::string journals, worktrees, repo, corpus_path, hypothesis, metric, git_ref;
+    for (int i = 3; i < argc; ++i) {
+        const std::string s = argv[i];
+        auto val = [&](std::string& dst) { if (i + 1 < argc) dst = argv[++i]; };
+        if (s == "--journals") val(journals);
+        else if (s == "--worktrees") val(worktrees);
+        else if (s == "--repo") val(repo);
+        else if (s == "--corpus") val(corpus_path);
+        else if (s == "--hypothesis") val(hypothesis);
+        else if (s == "--metric") val(metric);
+        else if (s == "--ref") val(git_ref);
+        else pos.push_back(s);
+    }
+    const fs::path lab_root = dd::core::get_ariadne_home() / "execution" / "lab";
+    if (journals.empty()) journals = (lab_root / "journals").string();
+    if (worktrees.empty()) worktrees = (lab_root / "worktrees").string();
+    if (repo.empty()) repo = fs::current_path().string();
+    const fs::path journals_p(journals), worktrees_p(worktrees);
+    std::string err;
+
+    auto load_corpus_file = [&](dd::laboratory::Corpus& out) -> bool {
+        std::ifstream f(corpus_path);
+        if (!f) { std::cerr << "lab: cannot open corpus: " << corpus_path << "\n"; return false; }
+        std::stringstream ss;
+        ss << f.rdbuf();
+        if (!dd::laboratory::load_corpus(ss.str(), out, &err)) {
+            std::cerr << "lab: " << err << "\n";
+            return false;
+        }
+        return true;
+    };
+
+    if (action == "next-id") {
+        std::cout << dd::laboratory::next_experiment_id(journals_p) << "\n";
+        return 0;
+    }
+    if (action == "propose") {
+        if (hypothesis.empty() || metric.empty()) {
+            std::cerr << "usage: ariadne-skills lab propose --hypothesis TEXT --metric TEXT\n";
+            return 1;
+        }
+        const std::string id = dd::laboratory::next_experiment_id(journals_p);
+        auto j = dd::laboratory::open_experiment_journal(journals_p, id, &err);
+        if (!j) { std::cerr << "lab: " << err << "\n"; return 1; }
+        dd::laboratory::ExperimentProposedRecord rec;
+        rec.hypothesis = hypothesis;
+        rec.metric = metric;
+        if (!dd::laboratory::record_experiment_proposed(*j, id, rec, &err)) {
+            std::cerr << "lab: " << err << "\n";
+            return 1;
+        }
+        std::cout << id << "\n";
+        return 0;
+    }
+    if (pos.empty()) {
+        std::cerr << "usage: ariadne-skills lab " << action << " <exp_id> ...\n";
+        return 1;
+    }
+    const std::string exp_id = pos[0];
+
+    dd::laboratory::WorktreeRunner runner(journals_p, worktrees_p, repo);
+    if (action == "start") {
+        if (git_ref.empty()) { std::cerr << "usage: ariadne-skills lab start <exp_id> --ref GIT_REF\n"; return 1; }
+        if (!runner.start_candidate(exp_id, git_ref, &err)) { std::cerr << "lab: " << err << "\n"; return 1; }
+        std::cout << "candidate started: " << runner.worktree_dir(exp_id) << "\n";
+        return 0;
+    }
+    if (action == "run") {
+        if (corpus_path.empty()) { std::cerr << "usage: ariadne-skills lab run <exp_id> --corpus FILE\n"; return 1; }
+        dd::laboratory::Corpus corpus;
+        if (!load_corpus_file(corpus)) return 1;
+        dd::laboratory::CandidateRun cr;
+        if (!runner.run_benchmarks(exp_id, corpus, cr, &err)) { std::cerr << "lab: " << err << "\n"; return 1; }
+        for (const auto& o : cr.outcomes) {
+            std::cout << o.name << ": " << (o.ok ? "ok" : (o.refused ? "refused" : "failed"))
+                      << " exit=" << o.exit_code << " wall_ms=" << o.wall_ms << " bytes=" << o.bytes;
+            if (!o.artifact_id.empty()) std::cout << " artifact=" << o.artifact_id;
+            std::cout << "\n";
+        }
+        std::cout << (cr.all_ok ? "all benchmarks ok" : "some benchmarks failed") << "\n";
+        return cr.all_ok ? 0 : 1;
+    }
+    if (action == "gate") {
+        if (corpus_path.empty()) { std::cerr << "usage: ariadne-skills lab gate <exp_id> --corpus FILE\n"; return 1; }
+        dd::laboratory::Corpus corpus;
+        if (!load_corpus_file(corpus)) return 1;
+        auto j = dd::laboratory::open_experiment_journal(journals_p, exp_id, &err);
+        if (!j) { std::cerr << "lab: " << err << "\n"; return 1; }
+        auto g = dd::laboratory::approval_gate(*j, exp_id, corpus, &err);
+        for (const auto& e : g.evidence) std::cout << "evidence: " << e << "\n";
+        std::cout << "verdict: " << g.verdict << "\n";
+        std::cout << (g.promote_ok ? "promotion: APPROVED" : "promotion: refused") << "\n";
+        if (!g.promote_ok && !err.empty()) std::cerr << "lab: " << err << "\n";
+        return g.promote_ok ? 0 : 1;
+    }
+    if (action == "status") {
+        dd::laboratory::ExperimentHistory h;
+        if (!dd::laboratory::fold_experiment(journals_p, exp_id, h, &err)) {
+            std::cerr << "lab: " << err << "\n";
+            return 1;
+        }
+        std::cout << "experiment: " << h.exp_id << "\n"
+                  << "records: " << h.records << "\n"
+                  << "hypothesis: " << (h.hypothesis.empty() ? "(none)" : h.hypothesis) << "\n"
+                  << "metric: " << (h.metric.empty() ? "(none)" : h.metric) << "\n"
+                  << "started: " << (h.started ? "yes" : "no") << "\n";
+        if (h.started) std::cout << "worktree: " << h.worktree << " (from " << h.git_ref << ")\n";
+        std::cout << "finished: " << (h.finished ? "yes" : "no") << "\n"
+                  << "outcomes: " << h.outcomes.size() << "\n"
+                  << "scorecard: " << (h.scored ? h.scorecard_verdict : "(none)") << "\n"
+                  << "promotion: " << (h.promotion_decided ? (h.promoted ? "approved" : "refused") : "(none)") << "\n";
+        if (h.promotion_decided && !h.promotion_why.empty()) std::cout << "why: " << h.promotion_why << "\n";
+        std::cout << "rolled_back: " << (h.rolled_back ? "yes" : "no") << "\n";
+        return 0;
+    }
+    if (action == "rollback") {
+        if (!runner.remove_candidate(exp_id, &err)) { std::cerr << "lab: " << err << "\n"; return 1; }
+        std::cout << "rollback journaled for " << exp_id << "\n";
+        return 0;
+    }
+    std::cerr << "unknown lab action: " << action << "\n";
+    return 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "usage: ariadne-skills <list|view|resolve|find|skills check|replay|learn|import-daedalus> ...\n";
+        std::cerr << "usage: ariadne-skills <list|view|resolve|find|skills check|replay|learn|import-daedalus|lab> ...\n";
         return 1;
     }
     const std::string cmd = argv[1];
@@ -485,6 +637,7 @@ int main(int argc, char** argv) {
     if (cmd == "replay") return cmd_replay(a);
     if (cmd == "learn") return cmd_learn(a);
     if (cmd == "import-daedalus") return cmd_import(a);
+    if (cmd == "lab") return cmd_lab(argc, argv);
     std::cerr << "unknown command: " << cmd << "\n";
     return 1;
 }

@@ -44,6 +44,9 @@ EXECUTION := src/execution/graph.cpp src/execution/validate.cpp \
            src/execution/scheduler.cpp src/execution/coordinator.cpp src/execution/verifier.cpp src/execution/sandbox.cpp \
            src/execution/telemetry.cpp src/execution/trace.cpp src/core/crc32c.cpp \
            src/core/sha256.cpp
+# W11 — the architectural evolution laboratory: journal records, the worktree
+# candidate runner, the scorecard fold and the approval gate.
+LABORATORY := src/laboratory/records.cpp src/laboratory/runner.cpp src/laboratory/gate.cpp
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 
 AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp src/agent/tape_window.cpp
@@ -176,8 +179,10 @@ $(BUILD)/dd_know_router_tests: $(CORE) $(KNOWDEP) $(KNOWPOD) $(wildcard include/
 $(BUILD)/dd_know_rules_tests: $(CORE) $(KNOWDEP) $(KNOWPOD) $(AGENT) $(EXECUTION) $(wildcard include/dd/know/*.hpp) tests/know_rules_test.cpp
 	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(KNOWDEP) $(KNOWPOD) $(AGENT) $(EXECUTION)) tests/know_rules_test.cpp -pthread -lcurl -o $(BUILD)/dd_know_rules_tests
 
-$(BUILD)/ariadne-skills: $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/cli_main.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD)) src/cli_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-skills
+# The lab subcommand lives here: the laboratory's records, runner and gate,
+# over the execution fabric's journal and the shell runner it scopes through.
+$(BUILD)/ariadne-skills: $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(EXECUTION) $(TOOLRUN) $(THINTS) $(LABORATORY) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/cli_main.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(EXECUTION) $(TOOLRUN) $(THINTS) $(LABORATORY)) src/cli_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-skills
 
 # $(HTTPLLM) and $(NET) are here because this binary runs the harness's own transport, not a
 # copy of it: one send policy, one Retry-After parser, one place a 429 is understood.
