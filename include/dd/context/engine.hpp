@@ -52,6 +52,7 @@ struct EngineConfig {
     int recall_limit = 6;
     long recall_timeout_ms = 30000;
     bool prewarm = true;            // compression.prewarm: next epoch between turns
+    std::string workspace;          // the repository this session works in; a retrieval facet, "" when unknown
 };
 
 struct TapeStats {

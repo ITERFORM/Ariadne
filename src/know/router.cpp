@@ -29,6 +29,12 @@ std::string join(const std::vector<std::string>& v, const char* sep) {
     return s;
 }
 
+const Hit* hit_in(const std::vector<Hit>& pool, const Uri& u) {
+    for (const auto& h : pool)
+        if (h.card.uri == u) return &h;
+    return nullptr;
+}
+
 }  // namespace
 
 Router::Router(Catalogues cats, Policy policy, std::shared_ptr<context::Memory> pod)
@@ -258,6 +264,9 @@ void Router::run(const Intent& in, Delivery& d, std::vector<std::string>& notes)
     declined_ = 0;   // the count is this signal's, not the process's
     Shown shown;
     std::vector<Hit> kept_skills;
+    // which of the offered pointers cleared their kind's confidence floor, as opposed to being
+    // offered anyway on a near miss. Only the first are evidence the router believes.
+    std::vector<std::string> sure;
 
     if (policy_.auto_route) {
         for (Kind k : in.kinds) {
@@ -288,6 +297,7 @@ void Router::run(const Intent& in, Delivery& d, std::vector<std::string>& notes)
                 if (!conf.offers(h, cat->size()) || seen(h.card.uri, in.where)) continue;
                 if (refused(h.card.uri)) continue;   // offered often, opened rarely: it does not get this slot
                 if (k == Kind::Skill && !h.card.has_body) continue;   // a pointer to nothing
+                sure.push_back(h.card.uri.str());
                 bucket.push_back(std::move(h));
             }
         }
@@ -338,23 +348,39 @@ void Router::run(const Intent& in, Delivery& d, std::vector<std::string>& notes)
             note_offer(u);
             ws_.offered(u, title, 40);
             {
+                const auto& pool = u.kind == Kind::Memory ? shown.memory : u.kind == Kind::Tool ? shown.tools : shown.skills;
+                const Hit* h = hit_in(pool, u);
+                if (h) {
+                    ws_.note_rev(u, h->card.rev);   // the revision now in hand; a later offer with another one is stale
+                    if (std::find(sure.begin(), sure.end(), u.str()) != sure.end()) ws_.mark_relevant(u);
+                }
                 Event e = ev(Event::Type::Offered, u, in.reason);
                 e.where = in.where;
                 e.key = in.key;
                 for (const auto& t : in.query.terms) e.terms.push_back(t.text);
-                const auto& pool = u.kind == Kind::Memory ? shown.memory : u.kind == Kind::Tool ? shown.tools : shown.skills;
-                for (const auto& h : pool)
-                    if (h.card.uri == u) {
-                        e.score = static_cast<float>(h.score);
-                        e.mass = static_cast<float>(h.mass);
-                        e.matched = h.matched;
-                        break;
-                    }
+                if (h) {
+                    e.score = static_cast<float>(h->score);
+                    e.mass = static_cast<float>(h->mass);
+                    e.matched = h->matched;
+                }
                 sink_->emit(std::move(e));
             }
             d.offered.push_back(u);
             ++stats_.offered;
         }
+        // two confident cards about one group, offered in the same breath: the model has to resolve
+        // them, so the working set must be able to say that it did, not that it chose between them
+        for (size_t i = 0; i < offered.size(); ++i)
+            for (size_t j = i + 1; j < offered.size(); ++j) {
+                const auto& pi = offered[i].kind == Kind::Memory ? shown.memory : offered[i].kind == Kind::Tool ? shown.tools : shown.skills;
+                const auto& pj = offered[j].kind == Kind::Memory ? shown.memory : offered[j].kind == Kind::Tool ? shown.tools : shown.skills;
+                const Hit* a = hit_in(pi, offered[i]);
+                const Hit* b = hit_in(pj, offered[j]);
+                if (a && b && !a->card.group.empty() && a->card.group == b->card.group) {
+                    ws_.mark_conflicting(offered[i]);
+                    ws_.mark_conflicting(offered[j]);
+                }
+            }
         if (head_in) {
             Uri u = shown.skills.front().card.uri;
             note_demand_open(u);   // the router opened it for the model: that is demand satisfied, not an offer
@@ -407,6 +433,7 @@ Delivery Router::on(const Signal& s) {
         signal = "turn";
         ws_.new_turn(t->text);
         ws_.new_epoch(t->epoch);
+        ws_.set_engineering(from_turn(*t));   // kept: a failure later in this turn is asked about in these terms
         shift_deeps_ = 0;
         waited_ms_ = 0;
         answered_again_ = false;
@@ -670,6 +697,7 @@ void Router::log(const char* signal, const Delivery& d, const std::string& reaso
     if (!on_log) return;
     using core::Json;
     auto sp = [](Json v) { return std::make_shared<Json>(std::move(v)); };
+    const EvidenceUse use = ws_.evidence();
     Json offered = core::json_arr(), opened = core::json_arr();
     for (const auto& u : d.offered) core::arr_push(offered, core::json_str(u.str()));
     for (const auto& u : d.opened) core::arr_push(opened, core::json_str(u.str()));
@@ -682,6 +710,18 @@ void Router::log(const char* signal, const Delivery& d, const std::string& reaso
                                            {"open_lost", sp(core::json_num(static_cast<double>(stats_.opened_lost.load(std::memory_order_relaxed))))},
                                            {"tokens", sp(core::json_num(static_cast<double>(deliver_.tokens(d.note))))},
                                            {"deep", sp(core::json_str(deep))},
+                                           // what became of the evidence this session has been given.
+                                           // The whole point of offering a pointer is that something
+                                           // happens to it; without these six the log can only say
+                                           // the router spoke, never whether it was read or acted on.
+                                           {"evidence", sp(core::json_obj({
+                                                {"offered", sp(core::json_num(static_cast<double>(use.offered)))},
+                                                {"opened", sp(core::json_num(static_cast<double>(use.opened)))},
+                                                {"relevant", sp(core::json_num(static_cast<double>(use.relevant)))},
+                                                {"stale", sp(core::json_num(static_cast<double>(use.stale)))},
+                                                {"conflicting", sp(core::json_num(static_cast<double>(use.conflicting)))},
+                                                {"used", sp(core::json_num(static_cast<double>(use.used)))},
+                                           }))},
                                            {"ms", sp(core::json_num(d.ms))}})));
 }
 

@@ -49,6 +49,16 @@ void WorkingSet::opened(const Uri& u, const std::string& title, size_t tokens) {
 
 namespace {
 bool same(const Uri& a, const Uri& b) { return a.kind == b.kind && a.id == b.id; }
+
+// did this call act on that pointer? A call names one by its id in the arguments it sent, or by the
+// title of what it points at when that title is long enough to be a name and not a coincidence.
+bool names(const WorkingSet::Entry& e, const CallRecord& c) {
+    auto in = [](const std::string& hay, const std::string& needle) {
+        return !needle.empty() && hay.find(needle) != std::string::npos;
+    };
+    if (e.uri.id.size() >= 4 && (in(c.args, e.uri.id) || in(c.intent, e.uri.id))) return true;
+    return e.title.size() >= 6 && (in(c.args, e.title) || in(c.intent, e.title));
+}
 }  // namespace
 
 bool WorkingSet::offered_this_turn(const Uri& u) const {
@@ -93,7 +103,42 @@ void WorkingSet::record(const std::vector<CallRecord>& calls) {
             if (!c.error.empty()) ++fail_sig_[c.error];
             ++fail_tool_[c.tool];
         }
+        for (auto& e : entries_)
+            if (e.opened && !e.used && names(e, c)) e.used = true;
     }
+}
+
+void WorkingSet::mark_relevant(const Uri& u) {
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it)
+        if (same(it->uri, u)) { it->relevant = true; break; }
+}
+
+void WorkingSet::mark_conflicting(const Uri& u) {
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it)
+        if (same(it->uri, u)) { it->conflicting = true; break; }
+}
+
+void WorkingSet::note_rev(const Uri& u, const std::string& rev) {
+    if (rev.empty()) return;   // no news is not a change
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+        if (!same(it->uri, u)) continue;
+        if (!it->rev.empty() && it->rev != rev) it->stale = true;
+        it->rev = rev;
+        break;
+    }
+}
+
+EvidenceUse WorkingSet::evidence() const {
+    EvidenceUse e;
+    for (const auto& x : entries_) {
+        ++e.offered;
+        if (x.opened) ++e.opened;
+        if (x.relevant) ++e.relevant;
+        if (x.stale) ++e.stale;
+        if (x.conflicting) ++e.conflicting;
+        if (x.used) ++e.used;
+    }
+    return e;
 }
 
 int WorkingSet::identical_streak() const {

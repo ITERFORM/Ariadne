@@ -316,7 +316,7 @@ static void test_triggers() {
             deep = in.deep;
             chk(in.key == bad.error && in.where == Placement::AfterTools, "failure: keyed by the signature, after the tools");
         }
-    chk(failure && !deep, "failure: a first failure: a local lookup, not the pod");
+    chk(failure && deep, "failure: a first contract failure escalates to the pod");
     fl.ws.record(fc.calls);
     p = fl.plan(fc);
     deep = false;
@@ -717,6 +717,44 @@ static void test_router_memory_head(const fs::path& tmp) {
     auto s2 = make_stack(tmp, "memhead2");   // the bar out of reach: a pointer, as before
     auto e = s2->router->on(turn("restart the podman quadlet units, the symlink mess is back"));
     chk(!has(e.note, "<memory id=\"") && has(e.note, "invariant:podman-symlinks"), "memory head: under the open bar the row is a pointer");
+}
+
+// Case A (W2 exit gate): the GGUF regression — the stored Limbo enum/format contract is
+// retrieved and opened before parser changes. The model then inspects the current header and fixture.
+static void test_router_gguf_contract(const fs::path& tmp) {
+    auto s = make_stack(tmp, "gguf", Policy{}, true);
+    s->pod->add("fact:limbo-gguf-vtype",
+        "Limbo GGUF VType enum: U8=0, I8=1, U16=2, I16=3, U32=4, I32=5, F32=6, BOOL=7, STRING=8, ARRAY=9, U64=10, I64=11, F64=12");
+    s->memory->refresh();
+    auto d = s->router->on(turn("the limbo gguf vtype enum is wrong, fix the parser"));
+    bool mem_opened = false;
+    for (const auto& u : d.opened) mem_opened = mem_opened || u.kind == Kind::Memory;
+    chk(mem_opened, "gguf contract: the stored enum is opened for the model before parser changes");
+    chk(has(d.note, "U8=0") || has(d.note, "VType") || has(d.note, "gguf"),
+        "gguf contract: the note carries the contract text: " + d.note.substr(0, 200));
+}
+
+// Case B (W2 exit gate): a first novel parser failure triggers targeted retrieval in the same
+// turn, not after repeated blind retries.
+static void test_router_first_failure(const fs::path& tmp) {
+    auto s = make_stack(tmp, "first_failure");
+    // establish a turn context without a deep recall (skip_deep isolates the failure trigger)
+    TurnStarted t = turn("fix the gguf parser in src/gguf.cpp");
+    t.skip_deep = true;
+    s->router->on(t);
+    const int recalls_before = s->pod->recalls.load();
+    // a first-sighting novel parser error
+    CallRecord bad;
+    bad.tool = "run_terminal";
+    bad.intent = "building the parser";
+    bad.failed = true;
+    bad.error = "error: unexpected token in gguf vtype enum";
+    bad.binaries = {"make"};
+    CallsFinished fc;
+    fc.calls = {bad};
+    s->router->on(fc);
+    chk(s->pod->recalls.load() > recalls_before,
+        "first failure: the pod was asked on the first sighting, not after repeats");
 }
 
 // The memory is owed to the turn: before a draft becomes the answer, the recall still in flight is waited for.
@@ -1462,6 +1500,8 @@ int main() {
     test_router_turn(tmp);
     test_router_open_head(tmp);
     test_router_memory_head(tmp);
+    test_router_gguf_contract(tmp);
+    test_router_first_failure(tmp);
     test_router_await(tmp);
     test_model_open_is_logged(tmp);
     test_router_budget(tmp);

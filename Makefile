@@ -105,7 +105,7 @@ RU := src/agent/retry_utils.cpp
 KVW := src/agent/kv_watermarks.cpp
 MS := src/agent/message_sanitization.cpp
 HOMEINIT := src/core/home_init.cpp src/core/default_config.cpp
-KNOW := src/know/types.cpp src/know/text.cpp src/know/bm25.cpp src/know/catalogue.cpp src/know/skills.cpp src/know/wiring.cpp src/know/signal.cpp src/know/working_set.cpp src/know/trigger.cpp src/know/deliver.cpp src/know/prompt.cpp src/know/memory_catalogue.cpp src/know/tool_catalogue.cpp src/know/router.cpp src/know/policy.cpp src/know/resolver.cpp src/know/tripwire.cpp src/know/scan.cpp
+KNOW := src/know/types.cpp src/know/text.cpp src/know/bm25.cpp src/know/catalogue.cpp src/know/skills.cpp src/know/wiring.cpp src/know/signal.cpp src/know/engineering.cpp src/know/working_set.cpp src/know/trigger.cpp src/know/deliver.cpp src/know/prompt.cpp src/know/memory_catalogue.cpp src/know/tool_catalogue.cpp src/know/router.cpp src/know/policy.cpp src/know/resolver.cpp src/know/tripwire.cpp src/know/scan.cpp
 # what the know module links against: the skill scanner, sha256, config, the home; and the pod's side (recall, maze, deck)
 LEARN := $(wildcard src/learn/*.cpp) src/core/crc32c.cpp $(PROVENANCE)   # the sink names its writer
 KNOWDEP := $(KNOW) $(SKILLS) $(SHA256) $(CONFIG) $(COREHOME)

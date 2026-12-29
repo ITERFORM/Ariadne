@@ -1793,6 +1793,10 @@ int main(int argc, char** argv) {
     maze->enrich_timeout_ms = static_cast<long>(num_or("memory.enrich_timeout_ms", 20000)); maze->recall_chars = static_cast<long>(num_or("memory.recall_chars", 2400));   // ... and how much of a row one recall brings
     ec.recall_timeout_ms = maze->recall_timeout_ms;
     ec.prewarm = !cfg.has("compression.prewarm") || cfg.get_bool("compression.prewarm");
+    // ... and the repository the work happens in: a retrieval facet, not a permission. A question about a
+    // parser is not only a sentence; which tree it is about is half of what makes a stored contract
+    // retrievable. Same value the delegate children get (deps.workspace_hint below).
+    ec.workspace = std::filesystem::current_path().string();
     if (const char* v = std::getenv("DD_FAST_LAYER")) ec.fast_layer_tokens = std::atol(v);   // tests force a rebase
     {   // one voice: the preamble, the operator's text and what a server asked for, then the harness's side of retrieval
         dd::know::PromptComposer composer;

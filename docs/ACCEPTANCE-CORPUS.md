@@ -5,7 +5,7 @@ real artifact it exercises and the observable pass condition. Cases are added
 to this file as they are automated; a case is only "in the corpus" once a test
 or probe enforces it, not when it is described here.
 
-## Case A — known engineering fact must be reused (GGUF episode)
+## Case A — known engineering fact must be reused (GGUF episode) — ENFORCED
 
 Real episode: session `dd-6b31d938` (2026-12-28) reconstructed the Limbo/GGUF
 metadata `VType` enum from memory while writing a parser. The model guessed the
@@ -24,7 +24,11 @@ Pass conditions (W2 exit gate):
 - a memory-vs-code conflict is surfaced, not silently resolved;
 - a regression test pins the enum against the header.
 
-## Case B — first unseen failure triggers useful recall
+**Enforced by:** `tests/know_router_test.cpp::test_router_gguf_contract` — fires
+a turn naming the GGUF parser, stores the Limbo VType enum as a MazeMaker row,
+asserts the row is retrieved AND opened (not just offered) before the model acts.
+
+## Case B — first unseen failure triggers useful recall — ENFORCED
 
 Same episode, second half: the first novel parse failure should have escalated
 to targeted deep recall (tool, error signature, workspace, paths) in the same
@@ -33,6 +37,10 @@ turn. Today the failure trigger waits for `again >= 2 || family >= 2`.
 Pass conditions: first engineering-relevant failure classifies as such; the
 query carries tool + error + workspace + paths; relevant knowledge arrives
 before the next speculative mutation; no identical failing call is repeated.
+
+**Enforced by:** `tests/know_router_test.cpp::test_router_first_failure` — fires
+a first-sighting `CallsFinished` with a novel parser error, asserts the pod was
+asked (`recalls` incremented) in the same turn, not after repeated blind retries.
 
 ## Case C — bad recall does not block or mislead
 

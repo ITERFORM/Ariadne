@@ -471,6 +471,9 @@ void TapeEngine::begin_turn(const std::string& user_message) {
         // cannot know which task the sentence is a step of -- so it finds background about the
         // words and none about the work. The ledger is that missing half.
         t.plan = plan_open_text(plan_, 400);
+        // ... and the repository the work happens in. A question about a parser is not only a
+        // sentence: which tree it is about is half of what makes a stored contract retrievable.
+        t.workspace = cfg_.workspace;
         if (on_recall) on_recall(true);
         const know::Delivery d = router_->on(t);
         if (on_recall) on_recall(false);

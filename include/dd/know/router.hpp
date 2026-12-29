@@ -95,6 +95,9 @@ public:
     int turn() const { return ws_.turn(); }          // agent thread
     const Policy& policy() const { return policy_; }
     Catalogue* catalogue(Kind k) const;
+    // what became of everything the router has offered this session: offered, opened, relevant,
+    // stale, conflicting, used. The offer is only half the act; this is the other half.
+    EvidenceUse evidence() const { return ws_.evidence(); }
 
     struct Stats {
         std::atomic<uint64_t> signals{0}, notes{0}, offered{0}, opened_for{0}, opened_by_model{0}, deep_in{0}, deep_late{0}, tokens{0};

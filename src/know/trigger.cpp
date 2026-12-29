@@ -20,6 +20,26 @@ std::string join(const std::vector<std::string>& v) {
     return s;
 }
 
+// Fold more words into a query at a lower weight, deduplicated, then keep the rarest-and-heaviest.
+// The merge may pass the distiller's ceiling, so a long ledger or a long file list cannot buy the
+// whole query: the asked sentence keeps its own weights and still outranks what hangs off it.
+void fold(Query& q, const Distiller& d, IdfFn idf, const std::string& text, float w, size_t cap) {
+    if (text.empty()) return;
+    for (auto& term : d.text(text, idf).terms) {
+        term.weight *= w;
+        bool dup = false;
+        for (const auto& have : q.terms)
+            if (have.text == term.text) { dup = true; break; }
+        if (!dup) q.terms.push_back(term);
+    }
+    std::stable_sort(q.terms.begin(), q.terms.end(), [&](const Term& a, const Term& b) {
+        const float va = a.weight * (idf ? idf(a.text) : 0.1f);
+        const float vb = b.weight * (idf ? idf(b.text) : 0.1f);
+        return va > vb;
+    });
+    if (q.terms.size() > cap) q.terms.resize(cap);
+}
+
 // what a batch of calls says about the task: the model's own intent, the programs, the files, the errors
 std::vector<std::pair<std::string, float>> pieces_of(const std::vector<CallRecord>& calls) {
     std::vector<std::pair<std::string, float>> p;
@@ -52,34 +72,28 @@ void TurnStartTrigger::plan(const Signal& s, const PlanContext& c, Plan& out) co
     in.kinds = {Kind::Skill, Kind::Memory, Kind::Tool};
     in.query = c.distill.text(asked, c.idf);
     in.query.text = asked;   // the deep leg searches by the words as written
+    // ... and by the repository the work happens in. A question about a parser is not only a
+    // sentence: it is a workspace, a subsystem, the files in play, the symbols named in them. Those
+    // are the facets that make a stored contract retrievable — "limbo gguf vtype enum" finds the
+    // row, "fix the parser" does not. Bounded, and never invented: a facet with no source in the
+    // signal stays empty and contributes nothing.
+    const EngineeringQuery eq = from_turn(*t);
+    if (!eq.workspace.empty()) in.query.text += "\nrepository: " + eq.workspace;
+    if (!eq.subsystem.empty()) in.query.text += "\nsubsystem: " + eq.subsystem;
+    if (!eq.paths.empty()) in.query.text += "\nfiles: " + join(eq.paths);
+    if (!eq.symbols.empty()) in.query.text += "\nsymbols: " + join(eq.symbols);
+    // the subsystem and the symbols join the local query too, at half weight: a skill about this
+    // part of this repository must be offerable even when the asked sentence alone is too thin
+    const size_t cap = c.distill.options().max_terms;
+    fold(in.query, c.distill, c.idf, eq.subsystem, 0.5f, cap);
+    fold(in.query, c.distill, c.idf, join(eq.symbols), 0.5f, cap);
     // ... and by the work in flight. A ledger with open items is part of what this turn is
     // about: a recall that hears only the sentence cannot know which task the sentence is a
     // step of, and the memory the turn most needs is the one about the item it is on.
     if (!t->plan.empty()) in.query.text += "\nworking on: " + t->plan;
     // ... and the ledger's TERMS join the local query at half weight: a skill that fits the work
     // in flight must be offerable even when the asked sentence alone is too thin to match it.
-    // The question keeps its own weights, so the topic still outranks the ledger.
-    if (!t->plan.empty()) {
-        Query plan_q = c.distill.text(t->plan, c.idf);
-        for (auto& term : plan_q.terms) {
-            term.weight *= 0.5f;
-            bool dup = false;
-            for (const auto& have : in.query.terms)
-                if (have.text == term.text) { dup = true; break; }
-            if (!dup) in.query.terms.push_back(term);
-        }
-        // The merge may pass the distiller's ceiling: keep the rarest-and-heaviest, the same
-        // ordering pick() would have used, so a long ledger cannot buy the whole query.
-        const size_t cap = c.distill.options().max_terms;
-        if (in.query.terms.size() > cap) {
-            std::stable_sort(in.query.terms.begin(), in.query.terms.end(), [&](const Term& a, const Term& b) {
-                const float va = a.weight * (c.idf ? c.idf(a.text) : 0.1f);
-                const float vb = b.weight * (c.idf ? c.idf(b.text) : 0.1f);
-                return va > vb;
-            });
-            in.query.terms.resize(cap);
-        }
-    }
+    fold(in.query, c.distill, c.idf, t->plan, 0.5f, cap);
     in.deep = !t->skip_deep;
     in.wait_ms = asks_about_the_past(t->text) ? c.policy.deep_recall_ms : c.policy.deep_ms;
     in.where = Placement::QuestionNote;
@@ -119,11 +133,24 @@ void FailureTrigger::plan(const Signal& s, const PlanContext& c, Plan& out) cons
         if (!call.failed || call.error.empty() || call.error.rfind("[rule ", 0) == 0) continue;   // a rule's refusal is not an error to look up
         if (c.ws.was_warned(call.error)) continue;   // the router marks a signature once it has spoken
         const int again = c.ws.failures(call.error), family = c.ws.family_failures(call.tool);
+        // A contract failure the session has never seen is worth the pod's time on its FIRST
+        // sighting. The GGUF regression was a stored enum reconstructed from memory: by the second
+        // identical failure the wrong numbering was already in the tree. A repeat of a known
+        // signature is worth it too — there the model simply has not read what it was told.
+        const bool contract = engineering_failure(call);
+        const bool first = again < 2 && family < 2;
         Intent in;
         in.kinds = {Kind::Memory, Kind::Skill};
-        in.query = c.distill.terms({{call.error, 1.5f}, {call.intent, 1.0f}, {join(call.binaries), 1.0f}}, c.idf);
-        in.deep = again >= 2 || family >= 2;   // a repeat is worth the pod's time
-        in.wait_ms = 0;
+        // the failure in the terms of the work it happened in: the tool, the error, the programs,
+        // and the repository, files and symbols this turn is already about
+        const EngineeringQuery eq = from_failure(call, c.ws.engineering());
+        in.query = c.distill.terms({{call.error, 1.5f}, {call.intent, 1.0f}, {join(call.binaries), 1.0f},
+                                     {join(eq.paths), 1.0f}, {eq.workspace, 0.8f}}, c.idf);
+        in.deep = again >= 2 || family >= 2 || contract;
+        // and the words it is asked by. An empty text meant the pod was never asked at all, however
+        // deep the intent said it was.
+        in.query.text = render(eq, 400);
+        in.wait_ms = contract && first ? c.policy.deep_ms : 0;
         in.where = Placement::AfterTools;
         in.tokens = c.policy.failure_tokens;
         in.reason = "failure: " + call.error;
