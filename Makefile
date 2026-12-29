@@ -41,7 +41,7 @@ SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
 TOOLS := src/tools/registry.cpp src/tools/todo_tool.cpp src/tools/contract.cpp
 EXECUTION := src/execution/graph.cpp src/execution/validate.cpp \
            src/execution/journal.cpp src/execution/artifact.cpp \
-           src/execution/scheduler.cpp src/execution/coordinator.cpp src/core/crc32c.cpp \
+           src/execution/scheduler.cpp src/execution/coordinator.cpp src/execution/verifier.cpp src/core/crc32c.cpp \
            src/core/sha256.cpp
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 

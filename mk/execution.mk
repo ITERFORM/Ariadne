@@ -22,3 +22,11 @@ $(BUILD)/dd_execution_scheduler_tests: $(CORE) $(TOOLS) $(EXECUTION) include/dd/
 	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(EXECUTION) tests/execution_scheduler_test.cpp -pthread -o $(BUILD)/dd_execution_scheduler_tests
 
 TEST_BINS += $(BUILD)/dd_execution_scheduler_tests
+
+# W8 — verification adapters: independent checks that run after the execution
+# fabric has committed a node. The adapters are pure functions of their inputs;
+# the commit gate runs the adapters in order and returns true only when all pass.
+$(BUILD)/dd_execution_verifier_tests: $(CORE) $(TOOLS) $(EXECUTION) include/dd/execution/verifier.hpp tests/execution_verifier_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(EXECUTION) tests/execution_verifier_test.cpp -pthread -o $(BUILD)/dd_execution_verifier_tests
+
+TEST_BINS += $(BUILD)/dd_execution_verifier_tests
