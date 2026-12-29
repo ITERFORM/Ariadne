@@ -792,7 +792,7 @@ Ariadne is an evolving systems project. Its limitations should be as visible as 
 
 These are engineering boundaries, not footnotes to be hidden.
 
-**Ported but not wired.** `src/agent/` (backend_kind, classification, kv_watermarks, message_sanitization, payload_tape, prompt_cache_boundary, prompt_caching, retry_utils, ssl_guard), `src/core/` (sha1), `src/gateway/` (authz_mixin, channel_directory, hooks, mirror, pairing, platform_registry, sticker_cache), `src/tools/` (audio_container, binary_extensions, browser_camofox_state, budget_config, debug_helpers, delegation_output_schema, env_passthrough, osv_package_parse, schema_sanitizer, threat_patterns, tool_backend_helpers, website_policy) — 29 of 150 `.cpp` files, each with a reason in the plan file under \"Not in this plan\", and each reached by its own suite in `tests/` instead of by a product binary.
+**Ported but not wired.** `src/agent/` (backend_kind, classification, kv_watermarks, message_sanitization, payload_tape, prompt_cache_boundary, prompt_caching, retry_utils, ssl_guard), `src/core/` (sha1), `src/gateway/` (authz_mixin, channel_directory, hooks, mirror, pairing, platform_registry, sticker_cache), `src/tools/` (audio_container, binary_extensions, browser_camofox_state, budget_config, debug_helpers, delegation_output_schema, env_passthrough, osv_package_parse, schema_sanitizer, threat_patterns, tool_backend_helpers, website_policy) — 29 of 151 `.cpp` files, each with a reason in the plan file under \"Not in this plan\", and each reached by its own suite in `tests/` instead of by a product binary.
 
 ---
 

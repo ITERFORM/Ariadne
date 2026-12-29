@@ -72,7 +72,14 @@ rejected; TSan reports no race; output matches serial execution.
 **Enforced (validator half, W4):** `tests/execution_graph_test.cpp` — two
 unordered nodes whose resolved scopes conflict are rejected with
 `scope_conflict`; ordering them with `depends_on` serializes them and the
-graph is accepted. The scheduler half (W6) re-checks at batch formation.
+graph is accepted.
+
+**Enforced (scheduler half, W6):** `tests/execution_scheduler_test.cpp` —
+the scheduler re-checks at batch formation with the same `scopes_conflict`
+predicate the validator uses: an Exclusive node runs alone and nodes whose
+resolved scopes collide are split into separate batches, so they never run
+concurrently (`test_exclusive_runs_alone`); a parallel run is byte-identical
+to a serial one (`test_serial_parallel_equivalence`).
 
 ## Case G — crash after external side effect
 

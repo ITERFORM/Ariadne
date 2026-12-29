@@ -1,0 +1,132 @@
+// W6 — the deterministic scheduler and operation executor. The scheduler
+// turns a validated graph into an ordered sequence of batches and drives it
+// to a terminal state, journaling every transition before the state is
+// exposed. It is deliberately boring (masterplan §6.4): ready nodes are
+// selected by the dependency contract, ordered by a stable key, batched only
+// where the tool contracts and resource scopes allow, and run under a fixed
+// concurrency cap. No work stealing, no learned policy, no adaptive tuning.
+//
+// Concurrency: one thread drives run(). Within a batch the operations may run
+// beside each other, bounded by ScheduleOptions::max_parallel; the
+// coordination is a claimed-index counter and pre-assigned result slots, so
+// no lock is held and the journal stays single-writer (only the driving
+// thread appends). Cancellation is an atomic flag sampled between operations:
+// an operation not yet started is cancelled; one in flight is finished.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "dd/core/json.hpp"
+#include "dd/execution/graph.hpp"
+#include "dd/execution/journal.hpp"
+#include "dd/execution/validate.hpp"
+#include "dd/tools/contract.hpp"
+
+namespace dd {
+namespace execution {
+
+struct ScheduleOptions {
+    // The concurrency cap: the largest number of operations the scheduler
+    // will run beside each other. 1 means strictly serial. It bounds a batch
+    // so a wide graph cannot spawn unbounded concurrent work.
+    std::uint32_t max_parallel = 1;
+    // Wall-clock deadline, ns since the epoch. 0 disables. An operation not
+    // yet started when the deadline passes is not dispatched.
+    std::uint64_t deadline_ns = 0;
+};
+
+// The outcome of one operation, as the executor reports it. The scheduler
+// turns this into a node transition and a journal record; the executor never
+// touches the journal or the node state.
+struct OperationOutcome {
+    bool ok = false;
+    core::Json result;  // the tool's result; large outputs belong in the
+                        // artifact store and are referenced by hash
+    std::string error;  // what went wrong, in words a model can act on
+};
+
+// Executes one operation. Injected so the scheduler is testable with a mock
+// and so W7 can wire in the real tool dispatch. `op` is the node's operation
+// (tool name + arguments). The scheduler owns authorization, journaling,
+// result collection and ordering; the executor owns only the call. When
+// max_parallel > 1 the executor may be called from several threads at once,
+// so it must not share mutable state without its own synchronisation.
+using OperationExecutor = std::function<OperationOutcome(const OperationSpec&)>;
+
+// Where a node landed in the schedule. batch is 0-based dispatch order;
+// position is the node's index within its batch. The scheduler collects
+// results in graph order regardless of these.
+struct ScheduledNode {
+    std::string node_id;
+    std::size_t batch = 0;
+    std::size_t position = 0;
+};
+
+// The deterministic scheduler. Construct it with a graph that has already
+// been through accept_graph() — the executor never receives an unvalidated
+// graph — a journal to persist transitions, an executor, and options. run()
+// drives the graph to a terminal state and returns it; every node transition
+// is journaled before the state is exposed.
+class Scheduler {
+public:
+    Scheduler(const ValidatedGraph& graph, Journal* journal,
+              OperationExecutor executor, ScheduleOptions opt);
+    ~Scheduler();
+    Scheduler(const Scheduler&) = delete;
+    Scheduler& operator=(const Scheduler&) = delete;
+
+    // Runs the graph to a terminal state (Succeeded, Partial, Failed,
+    // Cancelled, ...). Returns the final task state.
+    TaskState run();
+
+    // Asks the scheduler to stop. Operations not yet started are cancelled;
+    // operations in flight are finished, then the task ends. Safe to call
+    // from another thread while run() is in flight.
+    void request_cancel();
+    bool cancel_requested() const;
+
+    // The schedule as produced: the nodes in dispatch order, each with its
+    // batch and position. Valid after run().
+    const std::vector<ScheduledNode>& schedule() const { return schedule_; }
+    // One result per dispatched node, in graph order. Exactly one per node
+    // that was dispatched; a node cancelled before it started has none.
+    const std::vector<core::Json>& results() const { return results_; }
+    // Each node's final state, in graph order. Valid after run().
+    const std::vector<NodeState>& node_states() const { return states_; }
+
+private:
+    // True when every node idx depends on has reached Committed.
+    bool deps_committed(std::size_t idx) const;
+    // Append one record to the journal (single-writer: the driving thread).
+    void journal_event(const std::string& node_id, EventType type,
+                       const core::Json& payload);
+    // Capability + budget recheck immediately before an operation. Returns
+    // false (and journals AuthorizationRefused) when the node may not run.
+    bool authorize_node(std::size_t idx);
+    // Run one batch: journal the intents, dispatch the operations (concurrently
+    // when allowed), then fold each outcome into a state transition.
+    void execute_batch(const std::vector<std::size_t>& batch);
+    // The executor call for one node, from whichever thread claimed it. Writes
+    // only outcomes_[idx]; never the journal or the states.
+    void execute_one(std::size_t idx);
+    // Fold one outcome into a node transition + journal record (main thread).
+    void advance_node(std::size_t idx, const OperationOutcome& out);
+
+    ValidatedGraph graph_;  // copied: the scheduler outlives the caller's scope
+    Journal* journal_;
+    OperationExecutor executor_;
+    ScheduleOptions opt_;
+    std::atomic<bool> cancel_{false};
+
+    std::vector<NodeState> states_;      // per node, graph order
+    std::vector<ScheduledNode> schedule_;
+    std::vector<core::Json> results_;    // per dispatched node, graph order
+    std::vector<OperationOutcome> outcomes_;  // pre-sized, one slot per node
+};
+
+}  // namespace execution
+}  // namespace dd
