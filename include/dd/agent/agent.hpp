@@ -132,6 +132,9 @@ private:
 };
 
 // ---- faithful helpers (namespace-level) ----
+// True when the batch may run unattended side by side. Decided from each
+// tool's declared contract and resolved resource scope; a null registry means
+// no contract is known, so nothing is parallel.
 bool should_parallelize(const std::vector<core::ToolCall>& calls, tools::ToolRegistry* reg);
 std::vector<core::ToolCall> dedup_tool_calls(const std::vector<core::ToolCall>& calls);
 std::vector<core::ToolCall> cap_delegate_calls(const std::vector<core::ToolCall>& calls, int max_children);

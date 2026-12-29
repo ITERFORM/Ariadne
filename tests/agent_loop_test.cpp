@@ -78,25 +78,53 @@ static int test_helpers() {
     CHECK(agent::get_budget_warning(8, 10, 0.9, 0.75).find("WARNING") == std::string::npos);
     CHECK(agent::get_budget_warning(2, 10, 0.9, 0.75).empty());
 
+    // Parallelism is decided from the registered contract, so the batch is
+    // tested against a registry that carries one.
+    tools::ToolRegistry preg;
+    tools::ToolEntry rf;
+    rf.name = "read_file";
+    rf.handler = [](const Json&) { return std::string("x"); };
+    preg.register_tool(rf);
+    tools::ToolEntry sh;
+    sh.name = "run_terminal";
+    sh.handler = [](const Json&) { return std::string("x"); };
+    preg.register_tool(sh);
+    tools::ToolEntry mcp;
+    mcp.name = "srv_read";
+    mcp.toolset = "srv";
+    mcp.handler = [](const Json&) { return std::string("x"); };
+    preg.register_tool(mcp);
+
     std::vector<core::ToolCall> p1 = {
         {"a", "read_file", "{\"path\":\"/x/f1\"}"},
         {"b", "read_file", "{\"path\":\"/y/f2\"}"},
     };
-    CHECK(agent::should_parallelize(p1, nullptr));
+    CHECK(agent::should_parallelize(p1, &preg));
     std::vector<core::ToolCall> p2 = {
         {"a", "read_file", "{\"path\":\"/x\"}"},
         {"b", "read_file", "{\"path\":\"/x/f1\"}"},
     };
-    CHECK(!agent::should_parallelize(p2, nullptr));
+    CHECK(!agent::should_parallelize(p2, &preg));
     std::vector<core::ToolCall> p3 = {
-        {"a", "clarify", "{}"},
-        {"b", "web_search", "{\"q\":\"x\"}"},
+        {"a", "run_terminal", "{\"command\":\"ls\"}"},
+        {"b", "read_file", "{\"path\":\"/y\"}"},
     };
-    CHECK(!agent::should_parallelize(p3, nullptr));
+    CHECK(!agent::should_parallelize(p3, &preg));   // Exclusive: the shell owns the machine
     std::vector<core::ToolCall> p4 = {{"a", "read_file", "{\"path\":\"/x\"}"}};
-    CHECK(!agent::should_parallelize(p4, nullptr));
+    CHECK(!agent::should_parallelize(p4, &preg));
     std::vector<core::ToolCall> p5 = {{"a", "weird", "{}"}, {"b", "weird2", "{}"}};
-    CHECK(!agent::should_parallelize(p5, nullptr));
+    CHECK(!agent::should_parallelize(p5, &preg));   // unregistered: no contract
+    std::vector<core::ToolCall> p6 = {
+        {"a", "srv_read", "{\"path\":\"/x\"}"},
+        {"b", "srv_read", "{\"path\":\"/y\"}"},
+    };
+    CHECK(!agent::should_parallelize(p6, &preg));   // MCP: legacy mode, never supervised
+    std::vector<core::ToolCall> p7 = {
+        {"a", "read_file", "{\"path\":\"/x\"}"},
+        {"b", "read_file", "not json"},
+    };
+    CHECK(!agent::should_parallelize(p7, &preg));   // cut arguments run alone
+    CHECK(!agent::should_parallelize(p1, nullptr)); // no registry: no contract known
     return 0;
 }
 

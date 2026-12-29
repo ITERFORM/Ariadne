@@ -460,13 +460,18 @@ core::Json bridge_tool_schemas(int deferred_count) {
         obj_set(np, "description", json_str("Exact tool name to invoke."));
         obj_set(props, "name", np);
         Json ap = json_obj();
-        obj_set(ap, "type", json_str("object"));
+        // The handler accepts an object or a JSON string, and a deferred tool
+        // with no parameters is called with neither. The schema says what it
+        // accepts, so dispatch validation cannot pre-empt the deck's own errors.
+        Json alt = json_arr();
+        arr_push(alt, json_str("object"));
+        arr_push(alt, json_str("string"));
+        obj_set(ap, "type", alt);
         obj_set(ap, "description", json_str("Arguments for the tool, matching its schema."));
         obj_set(props, "arguments", ap);
         obj_set(params, "properties", props);
         Json req = json_arr();
         arr_push(req, json_str("name"));
-        arr_push(req, json_str("arguments"));
         obj_set(params, "required", req);
         obj_set(fn, "parameters", params);
         obj_set(td, "function", fn);

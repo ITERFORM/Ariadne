@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dd/core/json.hpp"
+#include "dd/tools/contract.hpp"
 
 namespace dd {
 namespace tools {
@@ -16,6 +17,9 @@ struct ToolEntry {
     std::string name;
     std::string toolset;
     dd::core::Json schema;
+    // Filled from the built-in inventory at registration when the site leaves
+    // it default; MCP tools and harness bridges stay Unknown (legacy mode).
+    ToolContract contract;
     std::function<std::string(const dd::core::Json&)> handler;
     std::function<bool()> check_fn;
     std::vector<std::string> requires_env;

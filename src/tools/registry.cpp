@@ -1,6 +1,7 @@
 #include "dd/tools/registry.hpp"
 #include "dd/core/json.hpp"
 #include "dd/core/logbook.hpp"
+#include "dd/tools/contract.hpp"
 
 #include <algorithm>
 #include <set>
@@ -11,7 +12,8 @@ namespace tools {
 
 static constexpr std::size_t DEFAULT_RESULT_SIZE_CHARS = 100000;
 
-void ToolRegistry::register_tool(const ToolEntry& entry) {
+void ToolRegistry::register_tool(const ToolEntry& in) {
+    ToolEntry entry = in;
     auto it = tools_.find(entry.name);
     if (it != tools_.end() && it->second.toolset != entry.toolset) {
         // Tool name collision across toolsets: warn, then overwrite. The registry is a library
@@ -22,6 +24,14 @@ void ToolRegistry::register_tool(const ToolEntry& entry) {
                                  {"from", dd::core::logbook::S(it->second.toolset)},
                                  {"to", dd::core::logbook::S(entry.toolset)}});
     }
+    // Classification. A registration that declares no contract is classified
+    // from the built-in inventory by name. The toolset is an availability
+    // bucket, not an origin: a delegate child registers read_file under
+    // "file" and run_terminal under "terminal", and those are built-ins too.
+    // A name the inventory does not know stays Unknown — legacy mode, refused
+    // by supervised dispatch — which is every MCP tool and every bridge tool.
+    if (entry.contract.effect == dd::tools::Effect::Unknown && dd::tools::is_builtin_tool(entry.name))
+        entry.contract = dd::tools::builtin_contract(entry.name);
     tools_[entry.name] = entry;
     if (entry.check_fn && !toolset_checks_.count(entry.toolset))
         toolset_checks_[entry.toolset] = entry.check_fn;
@@ -141,6 +151,15 @@ std::map<std::string, std::string> ToolRegistry::get_tool_to_toolset_map() const
     return out;
 }
 
+ToolContract ToolRegistry::contract_of(const std::string& name) const {
+    auto it = tools_.find(name);
+    return it == tools_.end() ? ToolContract{} : it->second.contract;
+}
+
+bool ToolRegistry::supervised_allowed(const std::string& name) const {
+    return contract_of(name).supervised_ok();
+}
+
 std::vector<dd::core::Json> ToolRegistry::get_definitions(const std::vector<std::string>& tool_names,
                                                           bool quiet) const {
     (void)quiet;   // kept for the header's Python-faithful signature; the warning it gated is a log record now
@@ -241,6 +260,13 @@ std::string ToolRegistry::dispatch(const std::string& name, const dd::core::Json
         return dd::core::json_dump(dd::core::json_obj(
             {{"error", std::make_shared<dd::core::Json>(dd::core::json_str("Unknown tool: " + name))}}));
     const ToolEntry& e = it->second;
+    // The dispatch boundary. Malformed arguments stop here and never reach a
+    // handler: a write_file whose `content` arrived as a number must not be
+    // asked to interpret it.
+    if (const dd::core::Json* params = dd::tools::schema_parameters(e.schema)) {
+        if (auto errs = dd::tools::validate_arguments(*params, args); !errs.empty())
+            return dd::tools::arg_error_json(name, errs);
+    }
     try {
         if (!e.handler)
             return dd::core::json_dump(dd::core::json_obj(

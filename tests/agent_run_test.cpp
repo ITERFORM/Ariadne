@@ -212,7 +212,7 @@ static void test_interrupt_parallel() {
     seen.attach(ag);
     ag.registry = &reg;
     ag.llm = &llm;
-    chk(agent::should_parallelize(m.tool_calls, nullptr), "parallel interrupt: the batch is parallel");
+    chk(agent::should_parallelize(m.tool_calls, &reg), "parallel interrupt: the batch is parallel");
     ag.run("go");
     chk(seen.one_each(ids), "parallel interrupt: every id has exactly one result");
     chk(ran >= 1 && ran <= 8, "parallel interrupt: only the first batch ran, ran=" + std::to_string(ran.load()));

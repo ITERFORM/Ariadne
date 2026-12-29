@@ -35,6 +35,12 @@ public:
     std::string get_emoji(const std::string& name, const std::string& def = "\xE2\x9A\xA1") const;
     std::map<std::string, std::string> get_tool_to_toolset_map() const;
 
+    // Contract accessors. Unknown for anything not in the built-in inventory.
+    ToolContract contract_of(const std::string& name) const;
+    // Supervised mode = unattended execution (a parallel batch, a graph
+    // executor). Only a classified tool may enter it.
+    bool supervised_allowed(const std::string& name) const;
+
     bool is_toolset_available(const std::string& toolset) const;
     std::map<std::string, bool> check_toolset_requirements() const;
     std::vector<std::string> get_available_toolsets() const;

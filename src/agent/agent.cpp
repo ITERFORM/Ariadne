@@ -6,12 +6,11 @@
 #include "dd/core/json.hpp"
 #include "dd/core/logbook.hpp"
 #include "dd/tools/registry.hpp"
+#include "dd/tools/contract.hpp"
 
 #include <algorithm>
 #include <thread>
 #include <chrono>
-#include <filesystem>
-#include <cstdlib>
 #include <iostream>
 #include <vector>
 
@@ -21,39 +20,7 @@ namespace agent {
 namespace {
 constexpr int kBlankReplyRetries = 2;   // how many times an empty reply is asked for again
 constexpr int kCutReplyContinuations = 3;   // how many times a reply cut off mid-sentence is asked to go on
-// Parallel-safety sets (run_agent.py:246-277).
-const std::vector<std::string> NEVER_PARALLEL = {"clarify"};
-const std::vector<std::string> PARALLEL_SAFE = {
-    "ha_get_state", "ha_list_entities", "ha_list_services",
-    "mazemaker_graph", "mazemaker_recall", "mazemaker_think",
-    "read_file", "search_files", "session_search", "skill_view",
-    "skills_list", "vision_analyze", "web_extract", "web_search"};
-const std::vector<std::string> PATH_SCOPED = {"read_file", "write_file", "edit_file"};
 constexpr int MAX_TOOL_WORKERS = 8;
-
-bool in_set(const std::vector<std::string>& s, const std::string& v) {
-    return std::find(s.begin(), s.end(), v) != s.end();
-}
-
-// _paths_overlap: equal, or one is an ancestor directory of the other.
-bool paths_overlap(const std::string& a, const std::string& b) {
-    if (a == b) return true;
-    const std::string ap = a + "/";
-    const std::string bp = b + "/";
-    return ap.rfind(bp, 0) == 0 || bp.rfind(ap, 0) == 0;
-}
-
-// _extract_parallel_scope_path + expanduser/abspath normalization.
-std::string norm_path(std::string p) {
-    if (!p.empty() && p[0] == '~') {
-        // HOME set to nothing is not a home: expanding `~` against it would silently rewrite a
-        // `~/x` path to a path under the cwd, which is a different file than the operator named.
-        if (const char* h = std::getenv("HOME"); h && *h) p = std::string(h) + p.substr(1);
-    }
-    std::filesystem::path pp(p);
-    if (!pp.is_absolute()) pp = std::filesystem::current_path() / pp;
-    return pp.lexically_normal().string();
-}
 
 // The model ran out of output budget mid-arguments: the call must NOT run
 // (a cut write_file would store half a file), so answer as a tool error the
@@ -66,26 +33,34 @@ std::string bad_args_json(const core::Json& args, bool repaired) {
 }  // anon
 
 // ---- should_parallelize (run_agent.py:305) ----
-bool should_parallelize(const std::vector<core::ToolCall>& calls, tools::ToolRegistry*) {
+// A parallel batch is supervised execution: the calls run side by side with no
+// human between the model and the effect. So a call joins the batch only when
+// its declared contract says it may (effect, retry and parallel class all
+// known), and the batch is refused on resource conflict, not on tool name.
+bool should_parallelize(const std::vector<core::ToolCall>& calls, tools::ToolRegistry* reg) {
     if (calls.size() <= 1) return false;
-    for (const auto& tc : calls)
-        if (in_set(NEVER_PARALLEL, tc.name)) return false;
+    if (!reg) return false;
 
-    std::vector<std::string> reserved;
+    std::vector<tools::ResourceScope> taken;
     for (const auto& tc : calls) {
+        const tools::ToolContract c = reg->contract_of(tc.name);
+        if (!c.supervised_ok()) return false;
+        if (c.parallel == tools::Parallel::Exclusive) return false;
+
         bool repaired = false;
-        core::Json args = core::json_parse_args(tc.arguments, repaired);
+        const core::Json args = core::json_parse_args(tc.arguments, repaired);
         if (args.type != core::Json::Obj || repaired) return false;  // bad/cut args -> run it alone
-        if (in_set(PATH_SCOPED, tc.name)) {
-            const core::Json* p = core::json_get(args, "path");
-            if (!p || p->type != core::Json::Str || p->str.empty()) return false;
-            std::string norm = norm_path(p->str);
-            for (const auto& r : reserved)
-                if (paths_overlap(norm, r)) return false;
-            reserved.push_back(norm);
-            continue;
-        }
-        if (!in_set(PARALLEL_SAFE, tc.name)) return false;
+
+        const std::string toolset = reg->get_toolset_for_tool(tc.name);
+        const tools::ResourceScope scope =
+            tools::resolve_scope(c, tc.name, toolset, args);
+        if (!scope.resolved) return false;
+        // A tool that claims to be path-scoped but named no path told us
+        // nothing about what it touches: run it alone.
+        if (c.parallel == tools::Parallel::PathScoped && scope.paths.empty()) return false;
+        for (const auto& t : taken)
+            if (tools::scopes_conflict(scope, t)) return false;
+        taken.push_back(scope);
     }
     return true;
 }
