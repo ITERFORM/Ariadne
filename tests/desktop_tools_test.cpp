@@ -339,7 +339,7 @@ int main() {
         dc.enabled = true;
         dc.socket_path = sock;
         dc.timeout_ms = 2000;
-        dc.max_actions_per_task = 4;
+        dc.max_actions_per_task = 6;
         desktop::DesktopRuntimeClient client(dc);
 
         std::string summary;
@@ -349,7 +349,7 @@ int main() {
 
         tools::ToolRegistry reg;
         auto entries = tools::make_desktop_tool_entries(client);
-        CHECK(entries.size() == 17, "all 17 native desktop tools created");
+        CHECK(entries.size() == 18, "all 18 native desktop tools created");
         for (auto& e : entries) reg.register_tool(e);
 
         // Contract + ACP verification
@@ -376,6 +376,10 @@ int main() {
         CHECK(acp::build_tool_title("desktop_drag", core::json_parse(R"({"x1":10,"y1":20,"x2":30,"y2":40})")) ==
                   "desktop drag (10,20->30,40)",
               "ACP title formats screen-absolute drag");
+        CHECK(acp::get_tool_kind("desktop_act") == "execute", "ACP kind for desktop_act");
+        CHECK(acp::build_tool_title("desktop_act", core::json_parse(R"({"steps":[{"action":"click","x":1,"y":2},{"action":"click","x":3,"y":4}]})")) ==
+                  "desktop act (2 steps)",
+              "ACP title formats multi-step desktop_act");
         CHECK(acp::build_tool_title("desktop_type", core::json_parse(R"({"text":"pw","secret":true})"))
                       .find("redacted") != std::string::npos,
               "ACP title redacts secret desktop_type");
@@ -496,6 +500,20 @@ int main() {
                       core::json_get(dr, "changed")->b,
                   "screen-absolute desktop_drag succeeds and auto-observes change");
             CHECK(dm.images.size() == 1, "desktop_drag auto-attaches post-action live PNG");
+
+            // Multi-step desktop_act: 2 clicks + wait in ONE atomic call, auto-observed once
+            core::Message am;
+            am.role = "tool";
+            am.content = reg.dispatch(
+                "desktop_act",
+                core::json_parse(R"({"steps":[{"action":"click","x":320,"y":156,"wait_ms":10},{"action":"wait","ms":5},{"action":"click","x":363,"y":212}],"observe_ms":200,"settle_ms":0})"));
+            core::extract_tool_images(am);
+            const core::Json ar = core::json_parse(am.content);
+            CHECK(core::json_get(ar, "ok")->b &&
+                      static_cast<long long>(core::json_get(ar, "steps_executed")->num) == 3 &&
+                      core::json_get(ar, "changed")->b,
+                  "desktop_act executes multi-step move atomically and auto-observes");
+            CHECK(am.images.size() == 1, "desktop_act attaches single post-sequence live PNG");
         }
 
         // Stale revision click rejected by daemon and preserved as structured error (consumes budget #3)
@@ -515,13 +533,26 @@ int main() {
         CHECK(core::json_get(secret_j, "ok")->b && core::json_get(secret_j, "redacted")->b,
               "secret desktop_type marks redacted=true");
 
-        // Budget exhausted on 5th mutating action, while read-only status still works
+        // Budget exhausted on 7th mutating action, while read-only status still works
         const core::Json over = core::json_parse(
             reg.dispatch("desktop_key", core::json_parse(R"({"keys":["Return"]})")));
         CHECK(!core::json_get(over, "ok")->b && core::json_get(over, "error_code")->str == "rejected",
               "mutating action past max_actions_per_task rejected");
         const core::Json ro = core::json_parse(reg.dispatch("desktop_status", core::json_obj()));
         CHECK(core::json_get(ro, "ok")->b, "read-only desktop_status unaffected by action budget");
+
+        // Auto-grounding with DesktopPerceiver: click WITHOUT capture_id/revision auto-fills live state
+        client.reset_action_count();
+        {
+            tools::DesktopPerceiver live_perc;
+            tools::ToolRegistry live_reg;
+            for (auto& e : tools::make_desktop_tool_entries(client, &live_perc)) live_reg.register_tool(e);
+            const core::Json auto_click = core::json_parse(
+                live_reg.dispatch("desktop_click", core::json_parse(R"({"x":120,"y":140,"observe_ms":0})")));
+            CHECK(core::json_get(auto_click, "ok")->b && core::json_get(auto_click, "clicked")->b &&
+                      live_perc.last_capture_id == 42,
+                  "perceiver auto-grounds desktop_click without manual capture_id/revision");
+        }
 
         // Protocol fault modes: mismatched request_id, truncated EOF, timeout
         daemon.mode.store(static_cast<int>(FakeDesktopDaemon::Mode::WrongRequestId));

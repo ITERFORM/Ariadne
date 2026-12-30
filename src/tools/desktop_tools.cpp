@@ -1,11 +1,14 @@
 // src/tools/desktop_tools.cpp — native desktop ToolEntry factory (17 verbs).
 #include "dd/tools/desktop_tools.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -138,6 +141,130 @@ std::string json_str_or(const Json& o, const char* key, const char* fallback = "
     return (v && v->type == Json::Str) ? v->str : std::string(fallback);
 }
 
+bool is_grounded_coord_method(const std::string& method) {
+    return method == "desktop_click" || method == "desktop_drag" || method == "desktop_scroll";
+}
+
+// Refresh (capture_id, revision) silently from desktopd when perceiver has none yet
+// or when an internal capture bumped desktopd's counter.
+bool refresh_grounding(desktop::DesktopRuntimeClient& client, DesktopPerceiver& perceiver) {
+    const desktop::CallResult snap = client.call("desktop_snapshot", json_obj(), 2500);
+    if (!snap.ok) return false;
+    const std::int64_t cid = json_int_or(snap.data, "capture_id", 0);
+    perceiver.record_frame("", snap.revision, cid);
+    return cid > 0;
+}
+
+// Stamp live (capture_id, revision) from perceiver onto coordinate actions when omitted
+// or older than what the harness already observed — eliminating self-inflicted stale
+// capture_id errors between chained clicks/drags.
+void stamp_grounding(desktop::DesktopRuntimeClient& client, DesktopPerceiver* perceiver,
+                     const std::string& method, Json& wire_args) {
+    if (!perceiver || !is_grounded_coord_method(method) || wire_args.type != Json::Obj) return;
+    if (perceiver->last_capture_id <= 0) {
+        (void)refresh_grounding(client, *perceiver);
+    }
+    if (perceiver->last_capture_id > 0) {
+        const std::int64_t given_cid = json_int_or(wire_args, "capture_id", 0);
+        if (given_cid <= 0 || given_cid < perceiver->last_capture_id) {
+            obj_set(wire_args, "capture_id", json_num(static_cast<double>(perceiver->last_capture_id)));
+            if (perceiver->last_revision > 0) {
+                obj_set(wire_args, "revision", json_num(static_cast<double>(perceiver->last_revision)));
+            }
+        }
+    }
+}
+
+// Dispatch one coordinate/GUI verb, retrying ONCE after a silent grounding refresh if
+// perceiver is active and desktopd rejected only due to a drifted capture_id.
+desktop::CallResult call_with_grounding(desktop::DesktopRuntimeClient& client, DesktopPerceiver* perceiver,
+                                        const std::string& method, Json& wire_args) {
+    stamp_grounding(client, perceiver, method, wire_args);
+    desktop::CallResult r = client.call(method, wire_args);
+    if (!r.ok && perceiver && is_grounded_coord_method(method) &&
+        (r.code == desktop::ErrorCode::StaleSession || r.code == desktop::ErrorCode::VerificationFailed ||
+         r.error.find("capture_id") != std::string::npos)) {
+        if (refresh_grounding(client, *perceiver)) {
+            obj_set(wire_args, "capture_id", json_num(static_cast<double>(perceiver->last_capture_id)));
+            if (perceiver->last_revision > 0) {
+                obj_set(wire_args, "revision", json_num(static_cast<double>(perceiver->last_revision)));
+            }
+            r = client.call(method, wire_args);
+        }
+    }
+    if (r.ok && perceiver) {
+        perceiver->record_frame("", r.revision, json_int_or(r.data, "capture_id", 0));
+    }
+    return r;
+}
+
+// Observe screen after a mutating action or sequence: wait for pixel change, optionally
+// let animations/bot replies settle briefly, and attach the fresh PNG (or gridded PNG on miss).
+void attach_post_action_observation(desktop::DesktopRuntimeClient& client, DesktopPerceiver* perceiver,
+                                    const std::string& method, Json& o, std::uint64_t base_rev,
+                                    int observe_ms, int settle_ms, bool want_grid, bool allow_auto_grid) {
+    if (observe_ms <= 0) return;
+    Json dreq = json_obj();
+    obj_set(dreq, "timeout_ms", json_num(static_cast<double>(observe_ms)));
+    obj_set(dreq, "poll_ms", json_num(80.0));
+    obj_set(dreq, "include_png", json_bool(true));
+    const desktop::CallResult obs = client.call("desktop_detect_change", dreq, observe_ms + 3000);
+    if (!obs.ok) return;
+
+    const bool changed = json_bool_or(obs.data, "changed", false);
+    obj_set(o, "changed", json_bool(changed));
+    if (const Json* ratio = json_get(obs.data, "change_ratio"))
+        obj_set(o, "change_ratio", core::json_deep_copy(*ratio));
+    if (const Json* cp = json_get(obs.data, "changed_pixels"))
+        obj_set(o, "changed_pixels", core::json_deep_copy(*cp));
+    if (const Json* bbox = json_get(obs.data, "bbox"))
+        obj_set(o, "bbox", core::json_deep_copy(*bbox));
+
+    const std::vector<std::uint8_t>* frame_bin = &obs.binary;
+    std::uint64_t fresh_rev = obs.revision ? obs.revision : base_rev;
+    std::int64_t fresh_cid = json_int_or(obs.data, "capture_id", json_int_or(o, "capture_id", 0));
+
+    // If the UI changed quickly and caller requested settle_ms, let fast animations / opponent
+    // responses land before snapping the returned frame.
+    desktop::CallResult extra_obs;
+    if (changed && settle_ms > 0 && !want_grid) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(settle_ms, 50, 2000)));
+        extra_obs = client.call("desktop_snapshot", json_obj(), 3000);
+        if (extra_obs.ok && !extra_obs.binary.empty()) {
+            frame_bin = &extra_obs.binary;
+            if (extra_obs.revision) fresh_rev = extra_obs.revision;
+            if (const std::int64_t scid = json_int_or(extra_obs.data, "capture_id", 0); scid > 0)
+                fresh_cid = scid;
+        }
+    }
+
+    desktop::CallResult grid_obs;
+    if ((allow_auto_grid && !changed) || want_grid) {
+        Json greq = json_obj();
+        obj_set(greq, "grid", json_bool(true));
+        obj_set(greq, "grid_step", json_num(100.0));
+        grid_obs = client.call("desktop_screenshot", greq, 3000);
+        if (grid_obs.ok && !grid_obs.binary.empty()) {
+            frame_bin = &grid_obs.binary;
+            if (grid_obs.revision) fresh_rev = grid_obs.revision;
+            if (const std::int64_t gcid = json_int_or(grid_obs.data, "capture_id", 0); gcid > 0)
+                fresh_cid = gcid;
+            obj_set(o, "grid", json_bool(true));
+        }
+    }
+
+    obj_set(o, "revision", json_num(static_cast<double>(fresh_rev)));
+    if (fresh_cid > 0) obj_set(o, "capture_id", json_num(static_cast<double>(fresh_cid)));
+    if (perceiver) perceiver->record_frame("", fresh_rev, fresh_cid);
+
+    if (frame_bin && !frame_bin->empty() && has_png_magic(*frame_bin)) {
+        std::string perr, digest;
+        if (attach_png_image(o, *frame_bin, method, perr, &digest) && perceiver && !digest.empty()) {
+            perceiver->record_frame(digest, fresh_rev, fresh_cid);
+        }
+    }
+}
+
 // Forward a generic desktop verb, enforcing action budget for mutating verbs,
 // optionally lifting binary PNG attachments into multimodal image markers,
 // optionally auto-observing mutating GUI actions (1-round-trip action -> live
@@ -164,9 +291,7 @@ std::function<std::string(const Json&)> make_verb_handler(desktop::DesktopRuntim
         Json wire_args = args.type == Json::Obj ? core::json_deep_copy(args) : json_obj();
         if (default_observe_ms > 0 && wire_args.type == Json::Obj) {
             if (const Json* om = json_get(wire_args, "observe_ms"); om && om->type == Json::Num) {
-                observe_ms = static_cast<int>(om->num);
-                if (observe_ms < 0) observe_ms = 0;
-                if (observe_ms > 15000) observe_ms = 15000;
+                observe_ms = std::clamp(static_cast<int>(om->num), 0, 15000);
             }
             if (const Json* gr = json_get(wire_args, "grid"); gr && gr->type == Json::Bool) {
                 want_grid = gr->b;
@@ -176,7 +301,7 @@ std::function<std::string(const Json&)> make_verb_handler(desktop::DesktopRuntim
             });
         }
 
-        const desktop::CallResult r = client.call(method, wire_args);
+        const desktop::CallResult r = call_with_grounding(client, perceiver, method, wire_args);
         if (!r.ok) return error_envelope(r.code, r.error);
 
         // Secret typing: strip any accidental echoed text from the reply envelope.
@@ -209,56 +334,118 @@ std::function<std::string(const Json&)> make_verb_handler(desktop::DesktopRuntim
             return core::json_dump(o);
         }
 
-        // 1-round-trip live visual feedback after mutating GUI actions:
-        // wait briefly for screen change, return fresh capture_id/revision/changed/bbox
-        // and the new PNG frame directly on this tool result. If the action did not
-        // register (changed=false) or grid=true was requested, attach a gridded frame
-        // so the model immediately corrects coordinates without a second diagnostic turn.
         if (default_observe_ms > 0 && observe_ms > 0) {
-            Json dreq = json_obj();
-            obj_set(dreq, "timeout_ms", json_num(static_cast<double>(observe_ms)));
-            obj_set(dreq, "poll_ms", json_num(80.0));
-            obj_set(dreq, "include_png", json_bool(true));
-            const desktop::CallResult obs = client.call("desktop_detect_change", dreq, observe_ms + 3000);
-            if (obs.ok) {
-                const bool changed = json_bool_or(obs.data, "changed", false);
-                obj_set(o, "changed", json_bool(changed));
-                if (const Json* ratio = json_get(obs.data, "change_ratio"))
-                    obj_set(o, "change_ratio", core::json_deep_copy(*ratio));
-                if (const Json* cp = json_get(obs.data, "changed_pixels"))
-                    obj_set(o, "changed_pixels", core::json_deep_copy(*cp));
-                if (const Json* bbox = json_get(obs.data, "bbox"))
-                    obj_set(o, "bbox", core::json_deep_copy(*bbox));
+            const bool allow_grid = (method == "desktop_click" || method == "desktop_drag");
+            attach_post_action_observation(client, perceiver, method, o, r.revision, observe_ms, 0,
+                                           want_grid, allow_grid);
+        }
+        return core::json_dump(o);
+    };
+}
 
-                const std::vector<std::uint8_t>* frame_bin = &obs.binary;
-                std::uint64_t fresh_rev = obs.revision ? obs.revision : r.revision;
-                std::int64_t fresh_cid = json_int_or(obs.data, "capture_id", json_int_or(o, "capture_id", 0));
+// Atomic multi-step GUI sequence handler (`desktop_act`): executes a planned sequence of
+// click/drag/type/key/scroll/wait/focus/launch steps back-to-back in one tool call,
+// automatically carrying fresh (capture_id, revision) between steps, then observes ONCE
+// at the end and returns the settled live PNG frame.
+std::function<std::string(const Json&)> make_act_handler(desktop::DesktopRuntimeClient& client,
+                                                         DesktopPerceiver* perceiver) {
+    return [&client, perceiver](const Json& args) -> std::string {
+        const Json* steps = json_get(args, "steps");
+        if (!steps || steps->type != Json::Arr || steps->arr.empty())
+            return error_envelope(desktop::ErrorCode::InvalidRequest, "desktop_act requires a non-empty 'steps' array");
+        if (steps->arr.size() > 16)
+            return error_envelope(desktop::ErrorCode::InvalidRequest, "desktop_act accepts at most 16 steps");
 
-                desktop::CallResult grid_obs;
-                if ((!changed || want_grid) && (method == "desktop_click" || method == "desktop_drag")) {
-                    Json greq = json_obj();
-                    obj_set(greq, "grid", json_bool(true));
-                    obj_set(greq, "grid_step", json_num(100.0));
-                    grid_obs = client.call("desktop_screenshot", greq, 3000);
-                    if (grid_obs.ok && !grid_obs.binary.empty()) {
-                        frame_bin = &grid_obs.binary;
-                        if (grid_obs.revision) fresh_rev = grid_obs.revision;
-                        if (const std::int64_t gcid = json_int_or(grid_obs.data, "capture_id", 0); gcid > 0)
-                            fresh_cid = gcid;
-                        obj_set(o, "grid", json_bool(true));
-                    }
-                }
+        const int observe_ms = std::clamp(static_cast<int>(json_int_or(args, "observe_ms", 1500)), 0, 15000);
+        const int settle_ms = std::clamp(static_cast<int>(json_int_or(args, "settle_ms", 250)), 0, 2000);
+        const bool want_grid = json_bool_or(args, "grid", false);
 
-                obj_set(o, "revision", json_num(static_cast<double>(fresh_rev)));
-                if (fresh_cid > 0) obj_set(o, "capture_id", json_num(static_cast<double>(fresh_cid)));
+        // Local grounding tracker when perceiver is null (e.g. unit tests) so chained steps
+        // inside desktop_act still carry fresh capture_id/revision cleanly.
+        DesktopPerceiver local_perc;
+        DesktopPerceiver* perc = perceiver ? perceiver : &local_perc;
 
-                if (frame_bin && !frame_bin->empty() && has_png_magic(*frame_bin)) {
-                    std::string perr, digest;
-                    if (attach_png_image(o, *frame_bin, method, perr, &digest) && perceiver && !digest.empty()) {
-                        perceiver->record_frame(digest, fresh_rev, fresh_cid);
-                    }
-                }
+        Json results = json_arr();
+        std::uint64_t last_rev = perc->last_revision;
+        int executed = 0;
+
+        for (std::size_t i = 0; i < steps->arr.size(); ++i) {
+            const JsonSP& sp = steps->arr[i];
+            if (!sp || sp->type != Json::Obj) {
+                return error_envelope(desktop::ErrorCode::InvalidRequest,
+                                      "desktop_act step " + std::to_string(i) + " must be an object");
             }
+            const std::string action = json_str_or(*sp, "action");
+            if (action == "wait") {
+                const int ms = std::clamp(static_cast<int>(json_int_or(*sp, "ms", 150)), 1, 5000);
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                Json sr = json_obj();
+                obj_set(sr, "step", json_num(static_cast<double>(i)));
+                obj_set(sr, "action", json_str("wait"));
+                obj_set(sr, "ok", json_bool(true));
+                core::arr_push(results, std::move(sr));
+                ++executed;
+                continue;
+            }
+
+            std::string method;
+            if (action == "click") method = "desktop_click";
+            else if (action == "drag") method = "desktop_drag";
+            else if (action == "type") method = "desktop_type";
+            else if (action == "key") method = "desktop_key";
+            else if (action == "scroll") method = "desktop_scroll";
+            else if (action == "focus") method = "desktop_focus";
+            else if (action == "launch") method = "desktop_launch";
+            else {
+                return error_envelope(desktop::ErrorCode::InvalidRequest,
+                                      "desktop_act unknown step action '" + action + "'");
+            }
+
+            std::string berr;
+            if (!client.consume_action_budget(&berr))
+                return error_envelope(desktop::ErrorCode::Rejected, berr);
+
+            const int wait_after = std::clamp(static_cast<int>(json_int_or(*sp, "wait_ms", 80)), 0, 5000);
+            Json wire = core::json_deep_copy(*sp);
+            std::erase_if(wire.obj, [](const auto& kv) {
+                return kv.first == "action" || kv.first == "wait_ms";
+            });
+
+            const desktop::CallResult r = call_with_grounding(client, perc, method, wire);
+            if (!r.ok) {
+                Json fail = json_obj();
+                obj_set(fail, "ok", json_bool(false));
+                obj_set(fail, "error_code", json_str(desktop::error_code_name(r.code)));
+                obj_set(fail, "error", json_str("step " + std::to_string(i) + " (" + action + "): " + r.error));
+                obj_set(fail, "steps_executed", json_num(static_cast<double>(executed)));
+                obj_set(fail, "results", std::move(results));
+                return core::json_dump(fail);
+            }
+            if (r.revision) last_rev = r.revision;
+            ++executed;
+
+            Json sr = json_obj();
+            obj_set(sr, "step", json_num(static_cast<double>(i)));
+            obj_set(sr, "action", json_str(action));
+            obj_set(sr, "ok", json_bool(true));
+            core::arr_push(results, std::move(sr));
+
+            if (wait_after > 0 && i + 1 < steps->arr.size()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait_after));
+            }
+        }
+
+        Json o = json_obj();
+        obj_set(o, "ok", json_bool(true));
+        obj_set(o, "steps_executed", json_num(static_cast<double>(executed)));
+        obj_set(o, "results", std::move(results));
+        obj_set(o, "revision", json_num(static_cast<double>(last_rev)));
+        if (perc->last_capture_id > 0)
+            obj_set(o, "capture_id", json_num(static_cast<double>(perc->last_capture_id)));
+
+        if (observe_ms > 0) {
+            attach_post_action_observation(client, perc, "desktop_act", o, last_rev, observe_ms, settle_ms,
+                                           want_grid, true);
         }
         return core::json_dump(o);
     };
@@ -427,7 +614,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
     // 5. desktop_click (freshness-grounded; 1-round-trip auto-observe + auto-grid on miss)
     add("desktop_click",
         make_schema(
-            "Click via native XTEST at screen-absolute (x, y) OR window-relative (window_id|title + dx, dy). Automatically observes the UI response and returns changed, bbox, fresh capture_id/revision, and the new live PNG frame (auto-attaching a labeled coordinate grid if changed=false or grid=true).",
+            "Click via native XTEST at screen-absolute (x, y) OR window-relative (window_id|title + dx, dy). capture_id/revision are tracked automatically by the harness. Automatically observes the UI response and returns changed, bbox, fresh capture_id/revision, and the new live PNG frame (auto-attaching a labeled coordinate grid if changed=false or grid=true). For multi-click moves (e.g. click-from then click-to), prefer desktop_act.",
             {{"window_id", jsp(int_prop("window id (window-relative mode)"))},
              {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
              {"dx", jsp(int_prop("window-relative x offset in pixels"))},
@@ -436,18 +623,18 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"y", jsp(int_prop("screen-absolute y coordinate in pixels"))},
              {"right", jsp(bool_prop("true for right-click"))},
              {"double_click", jsp(bool_prop("true for double-click"))},
-             {"capture_id", jsp(int_prop("capture_id from <desktop-live> or last desktop reply"))},
-             {"revision", jsp(int_prop("revision from <desktop-live> or last desktop reply"))},
+             {"capture_id", jsp(int_prop("optional capture_id (auto-filled from live state when omitted)"))},
+             {"revision", jsp(int_prop("optional revision (auto-filled from live state when omitted)"))},
              {"observe_ms", jsp(int_prop("ms to wait for screen change after click (default 1200, 0 to skip)"))},
              {"grid", jsp(bool_prop("true to overlay yellow screen-coordinate grid on the returned frame"))}},
-            {"capture_id", "revision"}),
+            {}),
         write_contract(),
         make_verb_handler(client, "desktop_click", true, false, 1200, perceiver));
 
     // 6. desktop_drag (freshness-grounded smooth drag-and-drop; 1-round-trip auto-observe + auto-grid on miss)
     add("desktop_drag",
         make_schema(
-            "Drag-and-drop via smooth interpolated XTEST motion (e.g. chess pieces, sliders, files) at screen-absolute (x1, y1, x2, y2) OR window-relative (window_id|title + dx1, dy1, dx2, dy2). Automatically observes the UI response and returns changed, bbox, fresh capture_id/revision, and the new live PNG frame (auto-attaching a labeled coordinate grid if changed=false or grid=true).",
+            "Drag-and-drop via smooth interpolated XTEST motion (e.g. chess pieces, sliders, files) at screen-absolute (x1, y1, x2, y2) OR window-relative (window_id|title + dx1, dy1, dx2, dy2). capture_id/revision are tracked automatically. Automatically observes the UI response and returns changed, bbox, fresh capture_id/revision, and the new live PNG frame (auto-attaching a labeled coordinate grid if changed=false or grid=true).",
             {{"window_id", jsp(int_prop("window id (window-relative mode)"))},
              {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
              {"x1", jsp(int_prop("screen-absolute start x"))},
@@ -461,13 +648,55 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"steps", jsp(int_prop("interpolation steps (2..60, default 12)"))},
              {"duration_ms", jsp(int_prop("total drag duration in ms (40..3000, default 220)"))},
              {"right", jsp(bool_prop("true to drag with right mouse button"))},
-             {"capture_id", jsp(int_prop("capture_id from <desktop-live> or last desktop reply"))},
-             {"revision", jsp(int_prop("revision from <desktop-live> or last desktop reply"))},
+             {"capture_id", jsp(int_prop("optional capture_id (auto-filled from live state when omitted)"))},
+             {"revision", jsp(int_prop("optional revision (auto-filled from live state when omitted)"))},
              {"observe_ms", jsp(int_prop("ms to wait for screen change after drag (default 1200, 0 to skip)"))},
              {"grid", jsp(bool_prop("true to overlay yellow screen-coordinate grid on the returned frame"))}},
-            {"capture_id", "revision"}),
+            {}),
         write_contract(),
         make_verb_handler(client, "desktop_drag", true, false, 1200, perceiver));
+
+    // 7. desktop_act (multi-step atomic GUI sequence -> single settled observation)
+    {
+        Json step_item = json_obj({
+            {"type", jsp(json_str("object"))},
+            {"properties", jsp(json_obj({
+                {"action", jsp(str_prop("click | drag | type | key | scroll | wait | focus | launch"))},
+                {"x", jsp(int_prop("screen x (click/scroll)"))},
+                {"y", jsp(int_prop("screen y (click/scroll)"))},
+                {"x1", jsp(int_prop("drag start x"))},
+                {"y1", jsp(int_prop("drag start y"))},
+                {"x2", jsp(int_prop("drag end x"))},
+                {"y2", jsp(int_prop("drag end y"))},
+                {"text", jsp(str_prop("text to type (action=type)"))},
+                {"keys", jsp(str_array_prop("X11 keysym chord (action=key)"))},
+                {"clicks", jsp(int_prop("scroll notches (action=scroll)"))},
+                {"app_id", jsp(str_prop("catalog app_id (action=launch)"))},
+                {"title", jsp(str_prop("window title substring (focus/relative)"))},
+                {"window_id", jsp(int_prop("window id (focus/relative)"))},
+                {"ms", jsp(int_prop("wait duration in ms (action=wait)"))},
+                {"wait_ms", jsp(int_prop("delay after this step before next step (default 80 ms)"))},
+                {"right", jsp(bool_prop("right mouse button"))},
+                {"double_click", jsp(bool_prop("double-click"))},
+            }))},
+            {"required", jsp(json_arr({jsp(json_str("action"))}))},
+        });
+        Json steps_prop = json_obj({
+            {"type", jsp(json_str("array"))},
+            {"items", jsp(std::move(step_item))},
+            {"description", jsp(json_str("ordered sequence of 1..16 GUI actions to run atomically in one turn"))},
+        });
+        add("desktop_act",
+            make_schema(
+                "Execute a planned multi-step GUI sequence atomically in ONE call (e.g. click-from + click-to chess move, click + type + Return, drag + confirm) with automatic capture_id/revision tracking between steps, then observe ONCE at the end (wait for UI/opponent response + settle) and return the new live PNG frame.",
+                {{"steps", jsp(std::move(steps_prop))},
+                 {"observe_ms", jsp(int_prop("ms to wait for UI/opponent change after final step (default 1500, 0 to skip)"))},
+                 {"settle_ms", jsp(int_prop("ms to let animations/opponent reply settle after first change before final capture (default 250)"))},
+                 {"grid", jsp(bool_prop("true to overlay yellow coordinate grid on the returned frame"))}},
+                {"steps"}),
+            write_contract(),
+            make_act_handler(client, perceiver));
+    }
 
     // 7. desktop_type
     add("desktop_type",
@@ -501,10 +730,10 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"x", jsp(int_prop("optional screen-absolute x coordinate"))},
              {"y", jsp(int_prop("optional screen-absolute y coordinate"))},
              {"clicks", jsp(int_prop("scroll notches (>0 down, <0 up)"))},
-             {"capture_id", jsp(int_prop("capture_id from <desktop-live> or last desktop reply"))},
-             {"revision", jsp(int_prop("revision from <desktop-live> or last desktop reply"))},
+             {"capture_id", jsp(int_prop("optional capture_id (auto-filled from live state when omitted)"))},
+             {"revision", jsp(int_prop("optional revision (auto-filled from live state when omitted)"))},
              {"observe_ms", jsp(int_prop("ms to wait for UI change after scroll (default 600, 0 to skip)"))}},
-            {"clicks", "capture_id", "revision"}),
+            {"clicks"}),
         write_contract(),
         make_verb_handler(client, "desktop_scroll", true, false, 600, perceiver));
 

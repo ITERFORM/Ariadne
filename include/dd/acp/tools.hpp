@@ -84,7 +84,7 @@ inline std::string get_tool_kind(const std::string& tool_name) {
         {"desktop_wait_for_element", "read"},
         {"desktop_wait", "read"}, {"desktop_launch", "execute"},
         {"desktop_focus", "execute"}, {"desktop_click", "execute"},
-        {"desktop_drag", "execute"},
+        {"desktop_drag", "execute"}, {"desktop_act", "execute"},
         {"desktop_type", "execute"}, {"desktop_key", "execute"},
         {"desktop_scroll", "execute"}, {"desktop_close", "execute"},
         {"desktop_clipboard_set", "execute"},
@@ -148,6 +148,11 @@ inline std::string build_tool_title(const std::string& tool_name, const Json& ar
                    "->" + jget_str(args, "x2", "?") + "," + jget_str(args, "y2", "?") + ")";
         return "desktop drag (" + jget_str(args, "dx1", "?") + "," + jget_str(args, "dy1", "?") +
                "->" + jget_str(args, "dx2", "?") + "," + jget_str(args, "dy2", "?") + ")";
+    }
+    if (tool_name == "desktop_act") {
+        const Json* steps = json_get(args, "steps");
+        const std::size_t n = (steps && steps->type == Json::Arr) ? steps->arr.size() : 0;
+        return "desktop act (" + std::to_string(n) + " step" + (n == 1 ? "" : "s") + ")";
     }
     if (tool_name == "desktop_type") {
         return jget_truthy(args, "secret") ? std::string("desktop type: [redacted]") : std::string("desktop type");

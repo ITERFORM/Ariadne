@@ -1646,7 +1646,7 @@ int main(int argc, char** argv) {
     std::set<std::string> core_set{"read_file", "write_file", "edit_file", "list_dir", "run_terminal", "job", "find", "skill_load", "skills_list", "todo"};
     if (desktop_boot.ready) {
         // Keep primary interactive desktop verbs immediately callable on Turn 1 (zero find("desktop") round-trip).
-        for (const char* dv : {"desktop_click", "desktop_drag", "desktop_type", "desktop_key",
+        for (const char* dv : {"desktop_act", "desktop_click", "desktop_drag", "desktop_type", "desktop_key",
                                "desktop_scroll", "desktop_screenshot", "desktop_launch", "desktop_focus",
                                "desktop_find", "desktop_detect_change"}) {
             core_set.insert(dv);
