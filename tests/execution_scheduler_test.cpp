@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -738,6 +739,136 @@ static void test_resource_gate_clamps() {
     CHECK(max2.load() >= 2);
 }
 
+// ---- W13: durable-before-effect barrier and storage fault injection ----
+
+static void test_w13_durable_intent_before_effect() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.nodes.push_back(write_node("w1", "/home/alca/proj/out.txt"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    const std::string dir = fresh_dir("w13_barrier");
+    JournalOptions jopt;
+    jopt.sync_records = 256;  // default buffered policy: ONLY explicit Sync syncs
+    std::string err;
+    auto jnl = Journal::open(dir, jopt, &err);
+    CHECK(jnl != nullptr);
+    if (!jnl) return;
+
+    bool intent_durable_before_exec = false;
+    std::uint64_t syncs_at_exec = 0;
+    OperationExecutor exec = [&](const OperationSpec&) -> OperationOutcome {
+        syncs_at_exec = jnl->counters().syncs;
+        Journal::replay(dir, [&](const JournalEvent& ev) {
+            if (ev.type == EventType::OperationIntent && ev.node_id == "w1")
+                intent_durable_before_exec = true;
+        });
+        OperationOutcome out;
+        out.ok = true;
+        out.result = mk_obj({{"ok", core::json_bool(true)}});
+        return out;
+    };
+
+    ScheduleOptions opt;
+    opt.max_parallel = 1;
+    Scheduler sched(vg, jnl.get(), exec, opt);
+    CHECK(sched.run() == TaskState::Succeeded);
+    CHECK(syncs_at_exec >= 1);
+    CHECK(intent_durable_before_exec);
+}
+
+static void test_w13_intent_faults_block_side_effect() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.nodes.push_back(write_node("w1", "/home/alca/proj/out.txt"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    // 1. fdatasync fails (EIO) on OperationIntent -> side effect NEVER runs!
+    {
+        const std::string dir = fresh_dir("w13_intent_sync_eio");
+        JournalOptions jopt;
+        jopt.sync_fn = [](int) -> int { return EIO; };
+        std::string err;
+        auto jnl = Journal::open(dir, jopt, &err);
+        CHECK(jnl != nullptr);
+        if (!jnl) return;
+
+        CallLog log;
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        Scheduler sched(vg, jnl.get(), ok_executor(&log), opt);
+        const TaskState ts = sched.run();
+        CHECK(log.tools.empty());
+        CHECK(ts == TaskState::BlockedForOperator);
+        CHECK(sched.node_states()[0] == NodeState::BlockedForOperator);
+        CHECK(core::json_dump(sched.results()[0]).find("operation_intent") != std::string::npos);
+    }
+
+    // 2. write fails (ENOSPC) on OperationIntent (4th append: TaskCreated,
+    //    GraphValidated, NodeAuthorized, OperationIntent) -> side effect NEVER runs!
+    {
+        const std::string dir = fresh_dir("w13_intent_write_enospc");
+        int writes_seen = 0;
+        JournalOptions jopt;
+        jopt.write_fn = [&writes_seen](int fd, const void* buf, std::size_t len) -> int {
+            if (++writes_seen == 4) return ENOSPC;
+            const char* p = static_cast<const char*>(buf);
+            std::size_t rem = len;
+            while (rem > 0) {
+                ssize_t w = ::write(fd, p, rem);
+                if (w < 0) return errno;
+                p += w;
+                rem -= static_cast<std::size_t>(w);
+            }
+            return 0;
+        };
+        std::string err;
+        auto jnl = Journal::open(dir, jopt, &err);
+        CHECK(jnl != nullptr);
+        if (!jnl) return;
+
+        CallLog log;
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        Scheduler sched(vg, jnl.get(), ok_executor(&log), opt);
+        const TaskState ts = sched.run();
+        CHECK(log.tools.empty());
+        CHECK(ts == TaskState::BlockedForOperator);
+        CHECK(sched.node_states()[0] == NodeState::BlockedForOperator);
+    }
+}
+
+static void test_w13_result_sync_failure_marks_needs_recovery() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.nodes.push_back(write_node("w1", "/home/alca/proj/out.txt"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    const std::string dir = fresh_dir("w13_result_sync_eio");
+    int sync_calls = 0;
+    JournalOptions jopt;
+    // Allow sync #1 (OperationIntent) so the side effect runs, then fail sync #2
+    // (OperationResult) with EIO: node MUST enter NeedsRecovery, never Committed.
+    jopt.sync_fn = [&sync_calls](int fd) -> int {
+        if (++sync_calls >= 2) return EIO;
+        return ::fdatasync(fd) == 0 ? 0 : errno;
+    };
+    std::string err;
+    auto jnl = Journal::open(dir, jopt, &err);
+    CHECK(jnl != nullptr);
+    if (!jnl) return;
+
+    CallLog log;
+    ScheduleOptions opt;
+    opt.max_parallel = 1;
+    Scheduler sched(vg, jnl.get(), ok_executor(&log), opt);
+    const TaskState ts = sched.run();
+    CHECK(log.tools.size() == 1);  // side effect ran after durable intent
+    CHECK(sched.node_states()[0] == NodeState::NeedsRecovery);
+    CHECK(ts == TaskState::NeedsRecovery);
+    CHECK(core::json_dump(sched.results()[0]).find("needs_recovery") != std::string::npos);
+}
+
 int main() {
     test_ready_and_order();
     test_exclusive_runs_alone();
@@ -749,6 +880,9 @@ int main() {
     test_grant_budget_enforced();
     test_w10_telemetry_payloads();
     test_resource_gate_clamps();
+    test_w13_durable_intent_before_effect();
+    test_w13_intent_faults_block_side_effect();
+    test_w13_result_sync_failure_marks_needs_recovery();
 
     if (failures == 0) {
         std::cout << "execution_scheduler_test: all checks passed\n";

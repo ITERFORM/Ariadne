@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -309,6 +310,48 @@ std::vector<std::uint64_t> Journal::segments(const fs::path& dir) {
     return v;
 }
 
+// ---- collision-resistant task ids (W13) ----
+
+std::string make_task_id(std::string_view prefix) {
+    static std::atomic<std::uint64_t> seq_counter{0};
+    const std::uint64_t seq = seq_counter.fetch_add(1, std::memory_order_relaxed);
+
+    std::array<unsigned char, 16> rnd{};
+    std::size_t got = 0;
+    while (got < rnd.size()) {
+        const ssize_t n = ::getrandom(rnd.data() + got, rnd.size() - got, 0);
+        if (n > 0) {
+            got += static_cast<std::size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (got < rnd.size()) {
+        // Fallback if getrandom is unavailable: mix wall clock, steady clock, pid, seq.
+        const std::uint64_t t1 = static_cast<std::uint64_t>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const std::uint64_t t2 =
+            (static_cast<std::uint64_t>(::getpid()) << 32) ^ (seq * 0x9e3779b97f4a7c15ULL);
+        std::memcpy(rnd.data(), &t1, 8);
+        std::memcpy(rnd.data() + 8, &t2, 8);
+    }
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(prefix.size() + 1 + 32 + 1 + 20);
+    out.append(prefix);
+    out.push_back('-');
+    for (unsigned char b : rnd) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0fu]);
+    }
+    out.push_back('-');
+    out.append(std::to_string(seq));
+    return out;
+}
+
 // ---- open / recovery ----
 
 std::unique_ptr<Journal> Journal::open(const fs::path& dir, JournalOptions opt, std::string* err) {
@@ -318,9 +361,19 @@ std::unique_ptr<Journal> Journal::open(const fs::path& dir, JournalOptions opt, 
         if (err) *err = "cannot create " + dir.string() + ": " + ec.message();
         return nullptr;
     }
+
+    // W13: enforce single-writer ownership across threads AND processes via
+    // non-blocking kernel flock on a sidecar lock file in the journal dir.
+    auto lock = std::make_unique<core::FileLock>(dir / ".journal.lock", core::FileLock::try_lock_t{});
+    if (!lock->held()) {
+        if (err) *err = "journal directory is locked by another writer: " + dir.string();
+        return nullptr;
+    }
+
     auto j = std::unique_ptr<Journal>(new Journal);
     j->dir_ = dir;
-    j->opt_ = opt;
+    j->opt_ = std::move(opt);
+    j->lock_ = std::move(lock);
 
     // Re-establish the hash chain from the last good record and cut a torn tail
     // off the segment that was being written when the process died. The chain
@@ -372,7 +425,7 @@ void Journal::open_active(std::uint64_t index) {
 }
 
 bool Journal::rotate() {
-    sync();
+    if (!sync()) return false;
     if (fd_ >= 0) ::close(fd_);
     open_active(active_ + 1);
     if (fd_ < 0) return false;
@@ -382,15 +435,18 @@ bool Journal::rotate() {
 
 // ---- append ----
 
-std::uint64_t Journal::append(JournalEvent& ev) {
+AppendResult Journal::append_with(JournalEvent& ev, Durability durability) {
+    AppendResult res;
     std::string why;
     if (!ev.valid(&why)) {
         ++c_.write_errors;
-        return 0;
+        res.error = why;
+        return res;
     }
     if (fd_ < 0) {
         ++c_.write_errors;
-        return 0;
+        res.error = "journal segment is closed";
+        return res;
     }
     const std::uint64_t seq = next_seq_.load(std::memory_order_relaxed);
     ev.seq = seq;
@@ -400,7 +456,8 @@ std::uint64_t Journal::append(JournalEvent& ev) {
     const std::string payload = canonical_event_json(ev, true);
     if (payload.size() > kMaxRecordPayload) {
         ++c_.write_errors;  // a record is bounded metadata; large outputs go to the artifact store
-        return 0;
+        res.error = "record payload exceeds kMaxRecordPayload";
+        return res;
     }
 
     std::string frame;
@@ -408,37 +465,94 @@ std::uint64_t Journal::append(JournalEvent& ev) {
     frame_encode(frame, seq, payload);
     if (active_bytes_ > 0 && active_bytes_ + frame.size() > opt_.segment_bytes && !rotate()) {
         ++c_.write_errors;
-        return 0;
+        res.error = "journal segment rotation failed";
+        return res;
     }
-    if (!fsx::write_all(fd_, frame.data(), frame.size())) {
+
+    bool wrote = false;
+    int write_err = 0;
+    if (opt_.write_fn) {
+        write_err = opt_.write_fn(fd_, frame.data(), frame.size());
+        wrote = (write_err == 0);
+    } else {
+        wrote = fsx::write_all(fd_, frame.data(), frame.size());
+        if (!wrote) write_err = errno;
+    }
+    if (!wrote) {
         // A partial write leaves a torn record the next open cuts; stop writing behind it.
         ::close(fd_);
         fd_ = -1;
         ++c_.write_errors;
-        return 0;
+        res.error = std::string("journal write failed: ") +
+                    (write_err ? std::strerror(write_err) : "I/O error");
+        return res;
     }
+
     active_bytes_ += frame.size();
     if (unsynced_++ == 0) first_unsynced_ = std::chrono::steady_clock::now();
     ++c_.appended;
     next_seq_.store(seq + 1, std::memory_order_relaxed);
     last_digest_ = ev.digest;
-    if (unsynced_ >= opt_.sync_records) sync();
-    else maybe_sync();
-    return seq;
+    res.seq = seq;
+    res.appended = true;
+
+    if (durability == Durability::Sync) {
+        std::string sync_err;
+        if (sync(&sync_err)) {
+            res.durable = true;
+        } else {
+            res.durable = false;
+            res.error = sync_err;
+        }
+        return res;
+    }
+
+    if (unsynced_ >= opt_.sync_records) {
+        std::string sync_err;
+        res.durable = sync(&sync_err);
+        if (!res.durable) res.error = sync_err;
+    } else {
+        std::string sync_err;
+        const bool synced = maybe_sync(&sync_err);
+        res.durable = (unsynced_ == 0 && synced);
+        if (!synced) res.error = sync_err;
+    }
+    return res;
 }
 
-void Journal::maybe_sync() {
-    if (unsynced_ > 0 && std::chrono::steady_clock::now() - first_unsynced_ >= opt_.sync_interval) sync();
+std::uint64_t Journal::append(JournalEvent& ev) {
+    const AppendResult res = append_with(ev, Durability::Buffered);
+    return res.appended ? res.seq : 0;
 }
 
-void Journal::sync() {
-    if (unsynced_ == 0 || fd_ < 0) return;
-    // The data and the size; the segment's name was synced when it was created.
-    // A failed sync is not retried (the kernel may have dropped the pages): it is
-    // counted, and the health counters say so.
-    if (::fdatasync(fd_) != 0) ++c_.sync_errors;
+bool Journal::maybe_sync(std::string* err) {
+    if (unsynced_ > 0 && std::chrono::steady_clock::now() - first_unsynced_ >= opt_.sync_interval)
+        return sync(err);
+    return true;
+}
+
+bool Journal::sync(std::string* err) {
+    if (unsynced_ == 0) return true;
+    if (fd_ < 0) {
+        if (err) *err = "journal segment is closed";
+        return false;
+    }
+    // W13: a failed fdatasync does NOT clear unsynced_ and does NOT report
+    // success. Callers requiring durability fail closed.
+    int rc = 0;
+    if (opt_.sync_fn) {
+        rc = opt_.sync_fn(fd_);
+    } else if (::fdatasync(fd_) != 0) {
+        rc = errno;
+    }
+    if (rc != 0) {
+        ++c_.sync_errors;
+        if (err) *err = std::string("fdatasync failed: ") + std::strerror(rc);
+        return false;
+    }
     unsynced_ = 0;
     ++c_.syncs;
+    return true;
 }
 
 std::uint64_t Journal::last_seq() const { return next_seq_.load(std::memory_order_relaxed) - 1; }
@@ -478,6 +592,7 @@ namespace {
 bool node_state_for(EventType t, NodeState& out) {
     switch (t) {
         case EventType::NodeAuthorized: out = NodeState::Authorized; return true;
+        case EventType::OperationIntent: out = NodeState::Running; return true;
         case EventType::ProcessStarted: out = NodeState::Running; return true;
         case EventType::OperationResult: out = NodeState::ResultRecorded; return true;
         case EventType::VerificationStarted: out = NodeState::Verifying; return true;
@@ -537,6 +652,8 @@ void apply_event(TaskRecord& t, const JournalEvent& ev) {
             else if (name == "failed") want = TaskState::Failed;
             else if (name == "cancelled") want = TaskState::Cancelled;
             else if (name == "partial") want = TaskState::Partial;
+            else if (name == "needs_recovery") want = TaskState::NeedsRecovery;
+            else if (name == "blocked_for_operator") want = TaskState::BlockedForOperator;
             else return;
             if (task_transition_ok(t.task_state, want)) {
                 t.task_state = want;

@@ -134,8 +134,11 @@ private:
     // True when every node idx depends on has reached Committed.
     bool deps_committed(std::size_t idx) const;
     // Append one record to the journal (single-writer: the driving thread).
-    void journal_event(const std::string& node_id, EventType type,
-                       const core::Json& payload);
+    // W13: returns false when append or required durability (Sync) failed.
+    bool journal_event(const std::string& node_id, EventType type,
+                       const core::Json& payload,
+                       Durability durability = Durability::Buffered,
+                       std::string* err = nullptr);
     // Capability + budget recheck immediately before an operation. Returns
     // false (and journals AuthorizationRefused) when the node may not run.
     bool authorize_node(std::size_t idx);

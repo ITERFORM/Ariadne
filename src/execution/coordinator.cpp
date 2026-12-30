@@ -38,8 +38,6 @@ std::string error_json(const std::string& msg) {
     return core::json_dump(o);
 }
 
-std::atomic<std::uint64_t> g_task_counter{0};
-
 }  // anon
 
 ExecutionCoordinator::ExecutionCoordinator(tools::ToolRegistry* registry, CoordinatorOptions opt)
@@ -49,12 +47,9 @@ std::optional<ExecutionGraph> ExecutionCoordinator::build_graph(
     const std::vector<core::ToolCall>& calls, std::string& decline_reason) {
     ExecutionGraph g;
 
-    // Task identity. W10: the id must be unique across processes too — the
-    // journal directory is keyed by it, and two agents sharing a journal root
-    // would otherwise write into the same directory (single-writer rule).
-    const auto seq = g_task_counter.fetch_add(1, std::memory_order_relaxed);
-    g.task.id = "fabric-" + std::to_string(static_cast<long>(::getpid())) + "-" +
-                std::to_string(seq);
+    // W13: collision-resistant task identity (128-bit CSPRNG + monotonic seq),
+    // safe across PID reuse and concurrent agents sharing a journal root.
+    g.task.id = make_task_id("fabric");
     g.task.workspace = opt_.workspace;
     g.task.requested_outcome = "execute tool batch";
     g.task.acceptance_criteria = {"all calls returned a result"};

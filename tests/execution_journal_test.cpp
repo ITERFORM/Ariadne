@@ -17,14 +17,17 @@
 #include "dd/execution/artifact.hpp"
 #include "dd/core/sha256.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace dd::execution;
@@ -607,6 +610,155 @@ static void test_artifact_journal_integration() {
     CHECK(got == output);
 }
 
+// ---- W13: durability distinction, fault injection, locking, crash probe ----
+
+static void test_w13_appended_vs_durable() {
+    const std::string dir = fresh_dir("w13_dur");
+    std::string err;
+    JournalOptions opt;
+    opt.sync_records = 256;  // default buffered policy
+    auto j = Journal::open(dir, opt, &err);
+    CHECK(j != nullptr);
+    if (!j) return;
+
+    // Buffered append: appended=true, durable=false (no fdatasync yet).
+    JournalEvent ev1 = mk_event(EventType::TaskCreated, "t1");
+    const AppendResult r1 = j->append_with(ev1, Durability::Buffered);
+    CHECK(r1.seq == 1);
+    CHECK(r1.appended);
+    CHECK(!r1.durable);
+    CHECK(j->counters().syncs == 0);
+
+    // Sync append: appended=true AND durable=true (fdatasync executed).
+    JournalEvent ev2 = mk_event(EventType::OperationIntent, "t1", "n1");
+    const AppendResult r2 = j->append_durable(ev2);
+    CHECK(r2.seq == 2);
+    CHECK(r2.appended);
+    CHECK(r2.durable);
+    CHECK(r2.error.empty());
+    CHECK(j->counters().syncs == 1);
+}
+
+static void test_w13_sync_failure_and_write_failure() {
+    // 1. Sync failure (EIO): appended=true, durable=false, unsynced_ preserved.
+    {
+        const std::string dir = fresh_dir("w13_syncfail");
+        bool fail_sync = true;
+        JournalOptions opt;
+        opt.sync_fn = [&fail_sync](int) -> int { return fail_sync ? EIO : 0; };
+        std::string err;
+        auto j = Journal::open(dir, opt, &err);
+        CHECK(j != nullptr);
+        if (!j) return;
+
+        JournalEvent ev = mk_event(EventType::OperationIntent, "t1", "n1");
+        const AppendResult r = j->append_durable(ev);
+        CHECK(r.seq == 1);
+        CHECK(r.appended);
+        CHECK(!r.durable);
+        CHECK(!r.error.empty());
+        CHECK(j->counters().sync_errors == 1);
+        CHECK(j->counters().syncs == 0);
+
+        // Once the disk recovers, sync() still flushes the pending record
+        // (unsynced_ was NOT cleared on failure).
+        fail_sync = false;
+        std::string serr;
+        CHECK(j->sync(&serr));
+        CHECK(j->counters().syncs == 1);
+    }
+
+    // 2. Write failure (ENOSPC): seq==0, appended=false, durable=false, fd closed.
+    {
+        const std::string dir = fresh_dir("w13_writefail");
+        JournalOptions opt;
+        opt.write_fn = [](int, const void*, std::size_t) -> int { return ENOSPC; };
+        std::string err;
+        auto j = Journal::open(dir, opt, &err);
+        CHECK(j != nullptr);
+        if (!j) return;
+
+        JournalEvent ev = mk_event(EventType::OperationIntent, "t1", "n1");
+        const AppendResult r = j->append_durable(ev);
+        CHECK(r.seq == 0);
+        CHECK(!r.appended);
+        CHECK(!r.durable);
+        CHECK(!r.error.empty());
+        CHECK(j->counters().write_errors == 1);
+
+        // Subsequent append also fails closed because fd_ was closed.
+        JournalEvent ev2 = mk_event(EventType::OperationIntent, "t1", "n2");
+        const AppendResult r2 = j->append_durable(ev2);
+        CHECK(!r2.appended);
+        CHECK(r2.seq == 0);
+    }
+}
+
+static void test_w13_single_writer_lock() {
+    const std::string dir = fresh_dir("w13_lock");
+    std::string err1, err2, err3;
+    auto j1 = Journal::open(dir, JournalOptions{}, &err1);
+    CHECK(j1 != nullptr);
+    if (!j1) return;
+
+    // A second writer on the same directory is refused immediately (non-blocking flock).
+    auto j2 = Journal::open(dir, JournalOptions{}, &err2);
+    CHECK(j2 == nullptr);
+    CHECK(err2.find("locked") != std::string::npos);
+
+    // Releasing the first writer releases the lock so a new writer can open.
+    j1.reset();
+    auto j3 = Journal::open(dir, JournalOptions{}, &err3);
+    CHECK(j3 != nullptr);
+}
+
+static void test_w13_collision_resistant_ids() {
+    std::set<std::string> ids;
+    for (int i = 0; i < 64; ++i) {
+        const std::string id = make_task_id("fabric");
+        CHECK(id.rfind("fabric-", 0) == 0);
+        CHECK(id.size() > 32 && id.size() <= 128);
+        CHECK(ids.insert(id).second);
+    }
+}
+
+static void test_w13_crash_after_intent_reconstructs_needs_recovery() {
+    const std::string dir = fresh_dir("w13_crash");
+    pid_t pid = ::fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        // Child: open journal, durably persist intent, then crash abruptly
+        // without running destructors or writing OperationResult.
+        std::string err;
+        auto j = Journal::open(dir, JournalOptions{}, &err);
+        if (!j) ::_exit(2);
+        JournalEvent e1 = mk_event(EventType::TaskCreated, "tcrash");
+        JournalEvent e2 = mk_event(EventType::GraphValidated, "tcrash");
+        JournalEvent e3 = mk_event(EventType::NodeAuthorized, "tcrash", "n1");
+        JournalEvent e4 = mk_event(EventType::OperationIntent, "tcrash", "n1");
+        j->append(e1);
+        j->append(e2);
+        j->append(e3);
+        const AppendResult r = j->append_durable(e4);
+        ::_exit(r.durable ? 137 : 3);
+    }
+    int status = 0;
+    CHECK(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 137);
+
+    // Parent: reconstruct from disk after the child's abrupt crash.
+    const Reconstruction r = reconstruct(dir);
+    CHECK(r.clean);
+    CHECK(r.tasks.count("tcrash") == 1);
+    CHECK(r.tasks.at("tcrash").nodes.count("n1") == 1);
+    CHECK(r.tasks.at("tcrash").nodes.at("n1").state == NodeState::NeedsRecovery);
+
+    // Kernel automatically released the dead child's flock: reopen works cleanly.
+    std::string err;
+    auto reopened = Journal::open(dir, JournalOptions{}, &err);
+    CHECK(reopened != nullptr);
+}
+
 int main() {
     test_roundtrip();
     test_invalid_event_not_written();
@@ -623,6 +775,11 @@ int main() {
     test_artifact_torn_blob();
     test_artifact_invalid_id();
     test_artifact_journal_integration();
+    test_w13_appended_vs_durable();
+    test_w13_sync_failure_and_write_failure();
+    test_w13_single_writer_lock();
+    test_w13_collision_resistant_ids();
+    test_w13_crash_after_intent_reconstructs_needs_recovery();
 
     if (failures) {
         std::cerr << failures << " failure(s)\n";

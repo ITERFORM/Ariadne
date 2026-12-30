@@ -37,6 +37,28 @@ bool is_terminal(NodeState s) {
     return s == NodeState::Committed || s == NodeState::Cancelled;
 }
 
+// W13: explicit durability class by effect. Any mutating/consequential side
+// effect requires a write-ahead fdatasync barrier before execution starts and
+// durable persistence of its outcome/commit; pure reads stay buffered (while
+// still failing closed on append errors).
+Durability durability_for(tools::Effect effect) {
+    switch (effect) {
+        case tools::Effect::WriteFs:
+        case tools::Effect::Process:
+        case tools::Effect::ExternalWrite:
+            return Durability::Sync;
+        case tools::Effect::Read:
+        case tools::Effect::Network:
+        case tools::Effect::Unknown:
+            return Durability::Buffered;
+    }
+    return Durability::Sync;
+}
+
+const char* durability_name(Durability d) {
+    return d == Durability::Sync ? "sync" : "buffered";
+}
+
 }  // anon
 
 Scheduler::Scheduler(const ValidatedGraph& graph, Journal* journal,
@@ -68,9 +90,10 @@ bool Scheduler::deps_committed(std::size_t idx) const {
     return true;
 }
 
-void Scheduler::journal_event(const std::string& node_id, EventType type,
-                              const core::Json& payload) {
-    if (!journal_) return;
+bool Scheduler::journal_event(const std::string& node_id, EventType type,
+                              const core::Json& payload, Durability durability,
+                              std::string* err) {
+    if (!journal_) return true;
     JournalEvent ev;
     ev.task_id = graph_.graph.task.id;
     ev.node_id = node_id;
@@ -78,7 +101,22 @@ void Scheduler::journal_event(const std::string& node_id, EventType type,
     ev.type = type;
     ev.graph_revision = graph_.graph.revision;
     ev.payload = payload;
-    journal_->append(ev);
+    const AppendResult res = journal_->append_with(ev, durability);
+    const bool ok = res.appended && (durability != Durability::Sync || res.durable);
+    if (!ok) {
+        const std::string why =
+            res.error.empty() ? "journal persistence failed" : res.error;
+        core::logbook::emit(core::logbook::Level::Error, "execution", "journal.persist_failed",
+                            {{"task", core::logbook::S(graph_.graph.task.id)},
+                             {"node", core::logbook::S(node_id)},
+                             {"event", core::logbook::S(event_type_name(type))},
+                             {"durability", core::logbook::S(durability_name(durability))},
+                             {"appended", core::logbook::B(res.appended)},
+                             {"durable", core::logbook::B(res.durable)},
+                             {"why", core::logbook::S(why)}});
+        if (err) *err = why;
+    }
+    return ok;
 }
 
 std::string Scheduler::op_id(std::size_t idx) const {
@@ -167,7 +205,18 @@ bool Scheduler::authorize_node(std::size_t idx) {
         core::arr_push(caps, core::json_str(cap));
     }
     core::obj_set(ok, "capabilities", caps);
-    journal_event(nid, EventType::NodeAuthorized, ok);
+    std::string jerr;
+    if (!journal_event(nid, EventType::NodeAuthorized, ok, Durability::Buffered, &jerr)) {
+        if (node_transition_ok(states_[idx], NodeState::BlockedForOperator)) {
+            states_[idx] = NodeState::BlockedForOperator;
+        }
+        core::Json err = core::json_obj();
+        core::obj_set(err, "error",
+                      core::json_str("execution aborted: journal authorization record failed: " +
+                                     jerr));
+        results_[idx] = err;
+        return false;
+    }
     return true;
 }
 
@@ -192,14 +241,22 @@ void Scheduler::execute_one(std::size_t idx) {
 
 void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
     const std::string& nid = graph_.graph.nodes[idx].id;
+    const Durability dur = durability_for(graph_.nodes[idx].contract.effect);
 
-    // Running -> ResultRecorded: the result is observed and durable.
-    if (node_transition_ok(states_[idx], NodeState::ResultRecorded)) {
-        states_[idx] = NodeState::ResultRecorded;
-    }
+    auto mark_needs_recovery = [&](const std::string& stage, const std::string& why) {
+        if (node_transition_ok(states_[idx], NodeState::NeedsRecovery)) {
+            states_[idx] = NodeState::NeedsRecovery;
+        }
+        core::Json err = core::json_obj();
+        core::obj_set(err, "error",
+                      core::json_str("needs_recovery: journal persistence failed at " + stage +
+                                     ": " + why));
+        results_[idx] = err;
+    };
 
-    // W10: the result record carries the correlation id and the measured
-    // telemetry (§10: "operation_id, category, duration, result bytes").
+    // W10/W13: persist OperationResult before exposing ResultRecorded. For
+    // consequential operations, fdatasync must succeed or the node enters
+    // NeedsRecovery (the side effect already ran, outcome is not durable).
     const std::string oid = op_id(idx);
     core::Json result_ev = core::json_obj();
     core::obj_set(result_ev, "ok", core::json_bool(out.ok));
@@ -214,7 +271,16 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
     if (!out.error.empty()) {
         core::obj_set(result_ev, "error", core::json_str(out.error));
     }
-    journal_event(nid, EventType::OperationResult, result_ev);
+    std::string jerr;
+    if (!journal_event(nid, EventType::OperationResult, result_ev, dur, &jerr)) {
+        mark_needs_recovery("operation_result", jerr);
+        return;
+    }
+
+    // Running -> ResultRecorded: the result is observed and persisted.
+    if (node_transition_ok(states_[idx], NodeState::ResultRecorded)) {
+        states_[idx] = NodeState::ResultRecorded;
+    }
 
     if (out.ok) {
         // W10: when the executor stored a large result, the journal carries
@@ -225,19 +291,20 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
             core::obj_set(art, "operation_id", core::json_str(oid));
             core::obj_set(art, "result_bytes",
                           core::json_num(static_cast<double>(result_bytes)));
-            journal_event(nid, EventType::ArtifactHashRecorded, art);
+            if (!journal_event(nid, EventType::ArtifactHashRecorded, art, Durability::Buffered,
+                               &jerr)) {
+                mark_needs_recovery("artifact_hash_recorded", jerr);
+                return;
+            }
         }
 
         // ResultRecorded -> Verifying -> Verified -> Committed. W6 does the
-        // state walk with a trivial verifier; W8 supplies the real acceptance
-        // checks. The node reaches a terminal state either way.
+        // state walk with a trivial verifier; W14 replaces it with real
+        // acceptance checks. Every journal write is checked; a persistence
+        // failure before commit forces NeedsRecovery, never Committed.
         if (node_transition_ok(states_[idx], NodeState::Verifying)) {
             states_[idx] = NodeState::Verifying;
         }
-        // W10: the verification walk is journaled under a stable verification
-        // id, so a report can answer "what proved this result?" (§10). The
-        // basis names the trivial verifier this walk runs until W8's real
-        // acceptance checks are wired into the walk.
         const std::string verification_id = oid + ":v";
         core::Json vs = core::json_obj();
         core::obj_set(vs, "verification_id", core::json_str(verification_id));
@@ -247,21 +314,31 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
         }
         core::obj_set(vs, "checks", checks);
         core::obj_set(vs, "verifier", core::json_str("w6-trivial"));
-        journal_event(nid, EventType::VerificationStarted, vs);
+        if (!journal_event(nid, EventType::VerificationStarted, vs, Durability::Buffered, &jerr)) {
+            mark_needs_recovery("verification_started", jerr);
+            return;
+        }
         if (node_transition_ok(states_[idx], NodeState::Verified)) {
             states_[idx] = NodeState::Verified;
         }
         core::Json cp = core::json_obj();
         core::obj_set(cp, "verification_id", core::json_str(verification_id));
         core::obj_set(cp, "basis", core::json_str("w6-trivial-verifier"));
-        journal_event(nid, EventType::CheckPassed, cp);
-        if (node_transition_ok(states_[idx], NodeState::Committed)) {
-            states_[idx] = NodeState::Committed;
+        if (!journal_event(nid, EventType::CheckPassed, cp, Durability::Buffered, &jerr)) {
+            mark_needs_recovery("check_passed", jerr);
+            return;
         }
         core::Json committed = core::json_obj();
         core::obj_set(committed, "operation_id", core::json_str(oid));
         core::obj_set(committed, "verification_id", core::json_str(verification_id));
-        journal_event(nid, EventType::NodeCommitted, committed);
+        // W13: commit record must be durable before exposing Committed state.
+        if (!journal_event(nid, EventType::NodeCommitted, committed, Durability::Sync, &jerr)) {
+            mark_needs_recovery("node_committed", jerr);
+            return;
+        }
+        if (node_transition_ok(states_[idx], NodeState::Committed)) {
+            states_[idx] = NodeState::Committed;
+        }
         results_[idx] = out.result;
     } else {
         // ResultRecorded -> Failed.
@@ -271,7 +348,7 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
         core::Json fail = core::json_obj();
         core::obj_set(fail, "error", core::json_str(out.error));
         core::obj_set(fail, "operation_id", core::json_str(oid));
-        journal_event(nid, EventType::NodeFailed, fail);
+        journal_event(nid, EventType::NodeFailed, fail, dur);
         core::Json err = core::json_obj();
         core::obj_set(err, "error", core::json_str(out.error));
         results_[idx] = err;
@@ -292,16 +369,16 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
     }
     if (authorized.empty()) return;
 
-    // Journal the durable intent before any external side effect, so a crash
-    // mid-operation is recoverable rather than blindly repeated (W7/W8 read
-    // this record). W10: the intent carries the full correlation payload
-    // (§10) — operation id, contract classes, resource scope, workspace,
-    // source revision and registry generation — so a report can answer "why
-    // did Ariadne run this command, what authorized it, what did it touch?"
-    // without consulting the graph again.
+    // W13: write-ahead durability barrier before any external side effect.
+    // Every consequential operation requires Durability::Sync (write +
+    // fdatasync). If intent persistence fails, the node FAILS CLOSED before
+    // execution and is never dispatched.
+    std::vector<std::size_t> dispatchable;
+    dispatchable.reserve(authorized.size());
     for (std::size_t idx : authorized) {
         const auto& node = graph_.graph.nodes[idx];
         const auto& resolved = graph_.nodes[idx];   // contract + scope: resolved at accept
+        const Durability dur = durability_for(resolved.contract.effect);
         core::Json intent = core::json_obj();
         core::obj_set(intent, "tool", core::json_str(node.operation.tool));
         core::obj_set(intent, "operation_id", core::json_str(op_id(idx)));
@@ -311,6 +388,7 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
                           tools::ToolContract::retry_name(resolved.contract.retry)));
         core::obj_set(intent, "parallel", core::json_str(
                           tools::ToolContract::parallel_name(resolved.contract.parallel)));
+        core::obj_set(intent, "durability", core::json_str(durability_name(dur)));
         core::Json scope_paths = core::json_arr();
         for (const auto& path : resolved.scope.paths) {
             core::arr_push(scope_paths, core::json_str(path));
@@ -323,11 +401,25 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
                       core::json_str(graph_.graph.task.source_revision));
         core::obj_set(intent, "registry_generation",
                       core::json_num(static_cast<double>(opt_.registry_generation)));
-        journal_event(node.id, EventType::OperationIntent, intent);
+        std::string jerr;
+        if (!journal_event(node.id, EventType::OperationIntent, intent, dur, &jerr)) {
+            if (node_transition_ok(states_[idx], NodeState::BlockedForOperator)) {
+                states_[idx] = NodeState::BlockedForOperator;
+            }
+            core::Json err = core::json_obj();
+            core::obj_set(err, "error",
+                          core::json_str("execution aborted before side effect: durable "
+                                         "operation_intent failed: " +
+                                         jerr));
+            results_[idx] = err;
+            continue;
+        }
+        dispatchable.push_back(idx);
     }
+    if (dispatchable.empty()) return;
 
     // Authorized -> Running.
-    for (std::size_t idx : authorized) {
+    for (std::size_t idx : dispatchable) {
         if (node_transition_ok(states_[idx], NodeState::Authorized)) {
             states_[idx] = NodeState::Authorized;
         }
@@ -366,11 +458,11 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
     // set of worker threads claims batch slots through one atomic counter and
     // writes only its pre-assigned outcome slot — no lock, no shared mutable
     // state beyond the counter.
-    const std::size_t n = authorized.size();
+    const std::size_t n = dispatchable.size();
     std::vector<char> executed(n, 0);
     if (cap <= 1 || n == 1) {
         for (std::size_t s = 0; s < n; ++s) {
-            const std::size_t idx = authorized[s];
+            const std::size_t idx = dispatchable[s];
             if (cancel_requested()) break;  // not yet started: leave for cancel
             execute_one(idx);
             executed[s] = 1;
@@ -382,10 +474,10 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
         std::vector<std::thread> threads;
         threads.reserve(nthreads);
         for (unsigned t = 0; t < nthreads; ++t) {
-            threads.emplace_back([this, &next, &authorized, n] {
+            threads.emplace_back([this, &next, &dispatchable, n] {
                 std::size_t i;
                 while ((i = next.fetch_add(1, std::memory_order_relaxed)) < n) {
-                    execute_one(authorized[i]);
+                    execute_one(dispatchable[i]);
                 }
             });
         }
@@ -398,7 +490,7 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
     // (main thread). Slots a cancel left un-run keep their Authorized/Running
     // state for the terminal cancel pass.
     for (std::size_t s = 0; s < n; ++s) {
-        const std::size_t idx = authorized[s];
+        const std::size_t idx = dispatchable[s];
         if (executed[s] && states_[idx] == NodeState::Running) {
             advance_node(idx, outcomes_[idx]);
         }
@@ -416,11 +508,13 @@ TaskState Scheduler::run() {
     }
 
     TaskState task = TaskState::Validated;
-    journal_event("", EventType::TaskCreated, core::json_obj());
+    std::string init_err;
+    bool init_ok = journal_event("", EventType::TaskCreated, core::json_obj(),
+                                 Durability::Buffered, &init_err);
     // W10: the validation record carries the task's durable context (§10):
     // workspace, source revision, registry generation and the grants this
     // run is allowed to exercise.
-    {
+    if (init_ok) {
         core::Json gv = core::json_obj();
         core::obj_set(gv, "workspace", core::json_str(graph_.graph.task.workspace));
         core::obj_set(gv, "source_revision",
@@ -439,7 +533,22 @@ TaskState Scheduler::run() {
             core::arr_push(grants, g);
         }
         core::obj_set(gv, "grants", grants);
-        journal_event("", EventType::GraphValidated, gv);
+        init_ok = journal_event("", EventType::GraphValidated, gv, Durability::Buffered, &init_err);
+    }
+    if (!init_ok) {
+        // W13: persistence failed before any node started; fail closed.
+        for (std::size_t i = 0; i < n; ++i) {
+            if (node_transition_ok(states_[i], NodeState::BlockedForOperator)) {
+                states_[i] = NodeState::BlockedForOperator;
+            }
+            core::Json err = core::json_obj();
+            core::obj_set(err, "error",
+                          core::json_str("execution aborted: journal init failed: " + init_err));
+            results_[i] = err;
+        }
+        if (task_transition_ok(task, TaskState::BlockedForOperator))
+            task = TaskState::BlockedForOperator;
+        return task;
     }
     if (task_transition_ok(task, TaskState::Running)) task = TaskState::Running;
 
@@ -520,14 +629,22 @@ TaskState Scheduler::run() {
 
     // Fold the node outcomes into the task's terminal state.
     std::size_t committed = 0;
+    std::size_t needs_recovery = 0;
+    std::size_t blocked = 0;
     for (std::size_t i = 0; i < n; ++i) {
         if (states_[i] == NodeState::Committed) ++committed;
+        else if (states_[i] == NodeState::NeedsRecovery) ++needs_recovery;
+        else if (states_[i] == NodeState::BlockedForOperator) ++blocked;
     }
     TaskState final_state;
-    if (cancel_requested()) {
+    if (needs_recovery > 0) {
+        final_state = TaskState::NeedsRecovery;
+    } else if (cancel_requested()) {
         final_state = TaskState::Cancelled;
     } else if (committed == n) {
         final_state = TaskState::Succeeded;
+    } else if (committed == 0 && blocked > 0) {
+        final_state = TaskState::BlockedForOperator;
     } else if (committed == 0) {
         final_state = TaskState::Failed;
     } else {
@@ -540,13 +657,7 @@ TaskState Scheduler::run() {
     core::Json terminal = core::json_obj();
     core::obj_set(terminal, "committed", core::json_num(static_cast<double>(committed)));
     core::obj_set(terminal, "total", core::json_num(static_cast<double>(n)));
-    // W10: the terminal state's name. The W5 reconstruction fold advances the
-    // task state only when the terminal record names it (journal.cpp
-    // apply_event) -- without this, the reconstruction of a real fabric
-    // journal stops at "validated" and the trace report cannot say the task
-    // finished.
     core::obj_set(terminal, "state", core::json_str(task_state_name(final_state)));
-    // W10: the terminal record summarizes the run's resource throttling (§11).
     core::obj_set(terminal, "concurrency_cap",
                   core::json_num(static_cast<double>(opt_.max_parallel)));
     core::obj_set(terminal, "throttled_batches",
@@ -556,7 +667,7 @@ TaskState Scheduler::run() {
         core::arr_push(reasons, core::json_str(reason));
     }
     core::obj_set(terminal, "throttle_reasons", reasons);
-    journal_event("", EventType::TaskTerminal, terminal);
+    journal_event("", EventType::TaskTerminal, terminal, Durability::Sync);
 
     return task;
 }

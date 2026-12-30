@@ -31,6 +31,7 @@
 #include <string_view>
 #include <vector>
 
+#include "dd/core/fslock.hpp"
 #include "dd/core/json.hpp"
 #include "dd/execution/graph.hpp"
 
@@ -119,11 +120,36 @@ struct JournalEvent {
 // byte string the SHA-256 chain is computed over.
 std::string canonical_event_json(const JournalEvent& ev, bool include_digest);
 
+// ---- durability classes and append outcomes (W13) ----
+// Distinguishes "bytes written to the OS page cache" (appended) from
+// "fdatasync completed" (durable). Consequential operations require Sync
+// before the side effect starts; persistence failure fails closed.
+enum class Durability : std::uint8_t {
+    Buffered,  // write(2) succeeded; fdatasync follows JournalOptions policy
+    Sync,      // write(2) + fdatasync(2) must both succeed before returning
+};
+
+struct AppendResult {
+    std::uint64_t seq = 0;  // 0 when the record was not appended
+    bool appended = false;  // frame bytes were written to the active segment
+    bool durable = false;   // fdatasync succeeded covering this record
+    std::string error;      // non-empty on validation, write, or sync failure
+};
+
+// W13: collision-resistant task id (prefix + 128 bits of CSPRNG hex + atomic
+// monotonic sequence). Safe across PID reuse, restarts, and concurrent agents.
+std::string make_task_id(std::string_view prefix = "fabric");
+
 // ---- journal options and counters ----
 struct JournalOptions {
     std::size_t segment_bytes = 8u << 20;               // rotate before a record would pass this
     std::size_t sync_records = 256;                     // fdatasync after this many appends ...
     std::chrono::milliseconds sync_interval{2000};      // ... or when the oldest unsynced one is this old
+    // W13: optional I/O fault-injection hooks for tests/probes (null in
+    // production -> real write(2) and fdatasync(2)). Return 0 on success or a
+    // positive errno code to simulate storage failure.
+    std::function<int(int fd, const void* buf, std::size_t len)> write_fn;
+    std::function<int(int fd)> sync_fn;
 };
 
 struct JournalCounters {
@@ -155,13 +181,17 @@ public:
     Journal(const Journal&) = delete;
     Journal& operator=(const Journal&) = delete;
 
-    // Appends one record. Fills ev.seq, ev.prev_digest and ev.digest, frames
-    // it with length + crc32c, writes it, and applies the fsync policy.
-    // Returns the seq, or 0 when the write failed (counted). A record that is
-    // not valid() is never written.
+    // Appends one record with the requested durability class. Fills ev.seq,
+    // ev.prev_digest and ev.digest, frames it with length + crc32c, writes it,
+    // and enforces Sync (fdatasync barrier) or the configured Buffered policy.
+    // Distinguishes appended from durable in AppendResult.
+    AppendResult append_with(JournalEvent& ev, Durability durability);
+    AppendResult append_durable(JournalEvent& ev) { return append_with(ev, Durability::Sync); }
+
+    // Buffered convenience wrapper returning seq (0 on append failure).
     std::uint64_t append(JournalEvent& ev);
-    void maybe_sync();   // the interval rule, for an idle tick
-    void sync();
+    bool maybe_sync(std::string* err = nullptr);  // the interval rule, for an idle tick
+    bool sync(std::string* err = nullptr);
 
     std::uint64_t last_seq() const;
     std::uint64_t active_segment() const;
@@ -188,6 +218,7 @@ private:
     std::filesystem::path dir_;
     JournalOptions opt_;
     JournalCounters c_;
+    std::unique_ptr<core::FileLock> lock_;  // W13: kernel flock single-writer ownership
     int fd_ = -1;
     std::uint64_t active_ = 0;
     std::atomic<std::uint64_t> next_seq_{1};
