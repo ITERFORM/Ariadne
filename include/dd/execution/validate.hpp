@@ -51,26 +51,46 @@ struct Acceptance {
 ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::string>& errors);
 
 // Accept a parsed graph. Checks, in order: task identity and acceptance
-// criteria; node count, unique bounded ids, dependency edges (no self-edges,
-// no unknown dependencies, no cycles, bounded depth); every operation resolves
-// to a registered tool whose contract is classified (an unclassified contract
-// fails closed — a graph is supervised execution); arguments within bounds and
-// schema-valid; the resolved effect's capabilities covered by the task's
-// grants; node budgets within the task's; every referenced input produced by
-// a node or declared as a task input; terminal nodes carry acceptance
-// conditions; and nodes that are not ordered by a dependency may not have
-// conflicting resource scopes (the author must order them with depends_on).
+// criteria; trusted grant issuers and non-empty scopes; node count, unique
+// bounded ids, dependency edges (no self-edges, no unknown dependencies, no
+// cycles, bounded depth); every operation resolves to a registered tool whose
+// contract is classified (an unclassified contract fails closed — a graph is
+// supervised execution); arguments within bounds and schema-valid; the
+// resolved effect's capabilities covered by the task's grants (issuer,
+// capability, resource scope, expiry and cumulative budget); node budgets
+// within the task's; every referenced input produced by a node or declared as
+// a task input; terminal nodes carry acceptance conditions; and nodes that are
+// not ordered by a dependency may not have conflicting resource scopes (the
+// author must order them with depends_on).
 //
 // On any violation: ok=false, the violations list, and no graph — the
 // executor cannot receive it. On success: ok, the resolved nodes, and the
-// digest.
+// digest. When prior_grant_usage is non-null (parallel to g.task.grants),
+// already-consumed counts are accounted for when checking grant budgets.
 Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& registry,
-                        std::uint64_t now_ns = 0);
+                        std::uint64_t now_ns = 0,
+                        const std::vector<std::uint64_t>* prior_grant_usage = nullptr);
 
 // The capabilities an effect requires. Read is the only effect that needs no
 // grant; everything else names one. Kept here, next to the check that uses
 // it, so the mapping is visible in one place.
 std::vector<std::string> required_capabilities_for(tools::Effect effect);
+
+// W12: true only for the trusted policy authorities that may mint capability
+// grants ("operator", "local_policy", "parent_task"). Anything else — empty,
+// "coordinator", "model", etc. — is untrusted and rejected.
+bool is_trusted_issuer(const std::string& issuer);
+
+// W12: does this grant authorize this capability over this resolved scope at
+// this instant? One predicate shared by the validator (accept_graph) and the
+// scheduler's pre-dispatch recheck so the two never diverge: trusted issuer,
+// capability match (including profiled grants such as "process.spawn:sandboxed"
+// covering "process.spawn"), strict resource-scope containment (explicit "*"
+// for unrestricted; empty fails closed; symlinks resolved for path scopes),
+// and expiry.
+bool grant_authorizes(const CapabilityGrant& grant, const std::string& capability,
+                      const tools::ResourceScope& scope, std::uint64_t now_ns,
+                      const std::string& workspace = "");
 
 }  // namespace execution
 }  // namespace dd

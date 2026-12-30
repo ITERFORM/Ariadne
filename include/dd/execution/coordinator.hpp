@@ -9,6 +9,7 @@
 // children all go through it. No double-dispatch: a call is either run by the
 // fabric or by the legacy path, never both.
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,12 +34,32 @@ struct CoordinatorOptions {
     std::uint32_t max_parallel = 1;
     // The workspace the task runs in.
     std::string workspace;
+    // W12: the trusted capability grants this batch may exercise. The
+    // coordinator is NOT an issuer: it consumes these grants as given by the
+    // trusted policy authority (the agent's fabric_grants) and never mints
+    // its own. When a classified batch lacks a valid grant, the coordinator
+    // FAILS CLOSED (handled=true, refused=true) and never falls back to the
+    // unsupervised legacy path. Empty means only capability-free (read-only)
+    // batches can run.
+    std::vector<CapabilityGrant> grants;
+    // W12: optional persistent per-grant usage counters (parallel to grants),
+    // owned by the driving thread. Enforces grant budgets across batches.
+    std::vector<std::uint64_t>* grant_usage = nullptr;
+    // W12: pre-computed ToolGate decisions (parallel to `calls`), decided once
+    // up front by Agent::execute_tool_calls() before either fabric or legacy
+    // runs. When sized to calls.size(), the coordinator consumes these verbatim
+    // and never calls veto_fn again (so once-only tripwires never fire twice).
+    std::vector<std::optional<std::string>> pre_vetoed;
+    // W12: pre-execution gate fallback for standalone callers that do not pass
+    // pre_vetoed. Consulted before dispatch; vetoed calls are never executed.
+    std::function<std::optional<std::string>(const core::ToolCall&)> veto_fn;
     // W10: the durable trace. When journal_dir is set, every fabric task gets
     // its own journal directory under it (<journal_dir>/<task id>/) — the
-    // journal is single-writer, and two tasks never share a writer. When
-    // artifact_dir is set, results above artifact_threshold_bytes are stored
-    // content-addressed and the journal carries the hash reference. Both
-    // empty: the fabric runs without persisting (the pre-W10 behaviour).
+    // journal is single-writer, and two tasks never share a writer. If opening
+    // the journal fails, the coordinator FAILS CLOSED (never runs unpersisted,
+    // never falls back to legacy). When artifact_dir is set, results above
+    // artifact_threshold_bytes are stored content-addressed and the journal
+    // carries the hash reference. Both empty: unpersisted mode.
     std::string journal_dir;
     std::string artifact_dir;
     std::uint64_t artifact_threshold_bytes = 256u << 10;
@@ -48,10 +69,14 @@ struct CoordinatorOptions {
 };
 
 struct CoordinationResult {
-    // True when the fabric handled the batch. False when it declined and the
-    // legacy path should run.
+    // True when the fabric handled the batch (including fail-closed refusals
+    // and full-batch gate vetoes). False ONLY when the fabric declined (fabric
+    // disabled or an unclassified tool needs the legacy path).
     bool handled = false;
-    // The reason the fabric declined (empty when handled).
+    // True when the fabric failed closed (missing/expired/untrusted grant,
+    // malformed arguments, or journal persistence failure). Zero tools ran.
+    bool refused = false;
+    // The reason the fabric declined (when !handled) or refused (when refused).
     std::string decline_reason;
     // One result per tool call, in call order. Only meaningful when handled.
     std::vector<std::string> results;

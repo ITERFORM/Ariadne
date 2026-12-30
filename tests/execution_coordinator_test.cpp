@@ -25,7 +25,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include <unistd.h>
 
@@ -172,6 +174,9 @@ static void test_run_journals_and_artifacts() {
     opt.journal_dir = jroot;
     opt.artifact_dir = aroot;
     opt.artifact_threshold_bytes = 16;  // the 4 KB result must be stored
+    // W12: the coordinator is not an issuer — the batch's capability must be
+    // covered by a trusted grant handed to it.
+    opt.grants = {CapabilityGrant{"files.write", "*", "operator", 0, 0}};
     ExecutionCoordinator coord(&reg, opt);
 
     const std::string target = ws + "/x.txt";
@@ -225,7 +230,7 @@ static void test_run_journals_and_artifacts() {
     CHECK(op.result_bytes == static_cast<std::uint64_t>(bytes.size()));
 }
 
-static void test_journal_failure_declines() {
+static void test_journal_failure_fails_closed() {
     const std::string ws = fresh_dir("ws3");
     // A regular file where the journal root should be: Journal::open fails.
     const std::string blocker = fresh_dir("blk") + "/blocker";
@@ -233,16 +238,33 @@ static void test_journal_failure_declines() {
         std::ofstream f(blocker);
         f << "not a directory";
     }
+    int called = 0;
     ToolRegistry reg;
-    register_fx_write(reg, false);
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&called](const core::Json&) {
+        ++called;
+        return std::string("{\"ok\":true}");
+    };
+    reg.register_tool(entry);
+
     CoordinatorOptions opt;
     opt.enabled = true;
     opt.workspace = ws;
     opt.journal_dir = blocker + "/journals";
+    opt.grants = {CapabilityGrant{"files.write", "*", "operator", 0, 0}};
     ExecutionCoordinator coord(&reg, opt);
     const auto r = coord.run({write_call(ws + "/y.txt")});
-    CHECK(!r.handled);
+    // W12: journal persistence failure FAILS CLOSED (handled=true, refused=true),
+    // never runs the tool unpersisted and never downgrades to legacy.
+    CHECK(r.handled);
+    CHECK(r.refused);
+    CHECK(called == 0);
     CHECK(r.decline_reason.find("journal") != std::string::npos);
+    CHECK(r.results.size() == 1);
+    CHECK(r.results[0].find("journal") != std::string::npos);
 }
 
 static void test_unpersisted_run() {
@@ -252,6 +274,7 @@ static void test_unpersisted_run() {
     CoordinatorOptions opt;
     opt.enabled = true;
     opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", "*", "operator", 0, 0}};
     // No journal_dir, no artifact_dir: the pre-W10 behaviour.
     ExecutionCoordinator coord(&reg, opt);
     const auto r = coord.run({write_call(ws + "/z.txt")});
@@ -260,12 +283,192 @@ static void test_unpersisted_run() {
     CHECK(r.results[0].find("\"ok\"") != std::string::npos);
 }
 
+// ---- W12: fail closed on missing/untrusted/out-of-scope grants ----
+
+static void test_missing_grant_fails_closed() {
+    const std::string ws = fresh_dir("ws_nogrant");
+    int called = 0;
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&called](const core::Json&) {
+        ++called;
+        return std::string("{\"ok\":true}");
+    };
+    reg.register_tool(entry);
+
+    // 1. No grants at all -> fail closed, never fall back to legacy.
+    {
+        CoordinatorOptions opt;
+        opt.enabled = true;
+        opt.workspace = ws;
+        ExecutionCoordinator coord(&reg, opt);
+        const auto r = coord.run({write_call(ws + "/a.txt")});
+        CHECK(r.handled);
+        CHECK(r.refused);
+        CHECK(called == 0);
+        CHECK(r.results.size() == 1);
+        CHECK(r.results[0].find("missing_capability") != std::string::npos);
+    }
+
+    // 2. Untrusted issuer ("coordinator") -> fail closed.
+    {
+        CoordinatorOptions opt;
+        opt.enabled = true;
+        opt.workspace = ws;
+        opt.grants = {CapabilityGrant{"files.write", "*", "coordinator", 0, 0}};
+        ExecutionCoordinator coord(&reg, opt);
+        const auto r = coord.run({write_call(ws + "/a.txt")});
+        CHECK(r.handled);
+        CHECK(r.refused);
+        CHECK(called == 0);
+        CHECK(r.results[0].find("grant_issuer_untrusted") != std::string::npos);
+    }
+
+    // 3. Unclassified sibling cannot smuggle an unauthorized classified write
+    //    into the legacy path.
+    {
+        register_fx_unknown(reg);
+        CoordinatorOptions opt;
+        opt.enabled = true;
+        opt.workspace = ws;
+        ExecutionCoordinator coord(&reg, opt);
+        core::ToolCall unk;
+        unk.id = "c2";
+        unk.name = "fx_unknown";
+        unk.arguments = "{}";
+        const auto r = coord.run({write_call(ws + "/a.txt"), unk});
+        CHECK(r.handled);
+        CHECK(r.refused);
+        CHECK(called == 0);
+        CHECK(r.results.size() == 2);
+    }
+}
+
+// ---- W12: conflicting writes in one batch serialize cleanly ----
+
+static void test_conflicting_writes_serialized() {
+    const std::string ws = fresh_dir("ws_serial");
+    std::vector<std::string> order;
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&order](const core::Json& args) {
+        order.push_back(core::json_get(args, "path")->str);
+        return std::string("{\"ok\":true}");
+    };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.max_parallel = 4;
+    opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+    const std::string same = ws + "/same.txt";
+    const auto r = coord.run({write_call(same), write_call(same)});
+    CHECK(r.handled);
+    CHECK(!r.refused);
+    CHECK(order.size() == 2);
+}
+
+// ---- W12: the gate is consulted before dispatch; a vetoed call is not run ----
+
+static void test_veto_fn_blocks_dispatch() {
+    const std::string ws = fresh_dir("ws_veto");
+    ToolRegistry reg;
+    // A write tool that records every path it is asked to write, so the test
+    // can prove a vetoed call never reached the registry.
+    std::vector<std::string> written;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&written](const core::Json& args) {
+        if (args.type == core::Json::Obj) {
+            if (const auto* p = core::json_get(args, "path");
+                p && p->type == core::Json::Str)
+                written.push_back(p->str);
+        }
+        core::Json o = core::json_obj();
+        core::obj_set(o, "ok", core::json_bool(true));
+        return core::json_dump(o);
+    };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", "*", "operator", 0, 0}};
+    // The gate vetoes any call whose arguments name a blocked path.
+    opt.veto_fn = [](const core::ToolCall& c) -> std::optional<std::string> {
+        if (c.arguments.find("/blocked") != std::string::npos)
+            return std::string("{\"error\":\"tripwire: blocked\"}");
+        return std::nullopt;
+    };
+    ExecutionCoordinator coord(&reg, opt);
+
+    const auto r = coord.run({write_call(ws + "/blocked/a.txt"),
+                              write_call(ws + "/allowed/b.txt")});
+    CHECK(r.handled);
+    CHECK(r.results.size() == 2);
+    // The vetoed call's result is the veto text ...
+    CHECK(r.results[0].find("tripwire: blocked") != std::string::npos);
+    // ... and the allowed call ran and returned the tool's result.
+    CHECK(r.results[1].find("\"ok\"") != std::string::npos);
+    // Only the allowed path reached the registry: the vetoed call was never
+    // dispatched, so its side effect never happened.
+    CHECK(written.size() == 1);
+    CHECK(written[0] == ws + "/allowed/b.txt");
+}
+
+static void test_pre_vetoed_skips_veto_fn() {
+    const std::string ws = fresh_dir("ws_preveto");
+    ToolRegistry reg;
+    int ran = 0;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&ran](const core::Json&) {
+        ++ran;
+        return std::string("{\"ok\":true}");
+    };
+    reg.register_tool(entry);
+
+    int veto_calls = 0;
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", "*", "operator", 0, 0}};
+    opt.pre_vetoed = {std::string("{\"error\":\"pre-veto\"}"), std::nullopt};
+    opt.veto_fn = [&veto_calls](const core::ToolCall&) -> std::optional<std::string> {
+        ++veto_calls;
+        return std::nullopt;
+    };
+    ExecutionCoordinator coord(&reg, opt);
+    const auto r = coord.run({write_call(ws + "/a.txt"), write_call(ws + "/b.txt")});
+    CHECK(r.handled);
+    CHECK(veto_calls == 0);
+    CHECK(ran == 1);
+    CHECK(r.results[0].find("pre-veto") != std::string::npos);
+    CHECK(r.results[1].find("\"ok\"") != std::string::npos);
+}
+
 int main() {
     test_disabled_declines();
     test_unclassified_declines();
     test_run_journals_and_artifacts();
-    test_journal_failure_declines();
+    test_journal_failure_fails_closed();
     test_unpersisted_run();
+    test_missing_grant_fails_closed();
+    test_conflicting_writes_serialized();
+    test_veto_fn_blocks_dispatch();
+    test_pre_vetoed_skips_veto_fn();
 
     if (failures == 0) {
         std::cout << "execution_coordinator_test: all checks passed\n";

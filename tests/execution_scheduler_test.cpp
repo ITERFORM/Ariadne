@@ -125,7 +125,7 @@ static ExecutionGraph base_graph() {
     // Grants covering every effect the fake registry can declare, so the
     // scheduler's authorize_node recheck passes unless a test expires one.
     g.task.grants = {
-        CapabilityGrant{"files.write", "/home/alca/proj", "operator", 0, 0},
+        CapabilityGrant{"files.write", "*", "operator", 0, 0},
         CapabilityGrant{"process.spawn", "*", "operator", 0, 0},
         CapabilityGrant{"network.read", "*", "operator", 0, 0},
     };
@@ -477,6 +477,67 @@ static void test_capability_refused_blocks_node() {
     CHECK(sched.node_states()[0] == NodeState::BlockedForOperator);
 }
 
+// ---- W12: a bounded grant authorizes at most `budget` operations ----
+
+static void test_grant_budget_enforced() {
+    ToolRegistry reg = make_registry();
+    // 1. Pre-consumed budget enforced immediately before node dispatch:
+    // the graph is validated against budget=2 (2 nodes), but external usage
+    // already spent 1 unit before the scheduler runs, so node a commits and
+    // node b is refused before its side effect.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].budget = 2;
+        g.nodes.push_back(write_node("a", "/home/alca/proj/a"));
+        g.nodes.push_back(write_node("b", "/home/alca/proj/b", {"a"}));
+
+        ValidatedGraph vg = accept_or_die(g, reg);
+        std::vector<std::uint64_t> usage(g.task.grants.size(), 0);
+        usage[0] = 1;
+
+        CallLog log;
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        opt.grant_usage = &usage;
+        Scheduler sched(vg, nullptr, ok_executor(&log), opt);
+        TaskState ts = sched.run();
+
+        CHECK(log.tools.size() == 1);
+        CHECK(ts != TaskState::Succeeded);
+        CHECK(sched.node_states()[0] == NodeState::Committed);
+        CHECK(sched.node_states()[1] == NodeState::BlockedForOperator);
+        CHECK(usage[0] == 2);
+        // The refused node carries an explicit authorization error, not empty.
+        const std::string r1 = core::json_dump(sched.results()[1]);
+        CHECK(r1.find("authorization refused") != std::string::npos);
+        CHECK(r1.find("budget") != std::string::npos);
+    }
+
+    // 2. Shared grant usage persists across sequential Scheduler runs.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].budget = 1;
+        g.nodes.push_back(write_node("a", "/home/alca/proj/a"));
+        ValidatedGraph vg = accept_or_die(g, reg);
+        std::vector<std::uint64_t> usage(g.task.grants.size(), 0);
+
+        CallLog log1;
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        opt.grant_usage = &usage;
+        Scheduler s1(vg, nullptr, ok_executor(&log1), opt);
+        CHECK(s1.run() == TaskState::Succeeded);
+        CHECK(log1.tools.size() == 1);
+        CHECK(usage[0] == 1);
+
+        CallLog log2;
+        Scheduler s2(vg, nullptr, ok_executor(&log2), opt);
+        CHECK(s2.run() != TaskState::Succeeded);
+        CHECK(log2.tools.empty());
+        CHECK(s2.node_states()[0] == NodeState::BlockedForOperator);
+    }
+}
+
 
 // ---- W10: telemetry payloads, verification ids, the resource gate ----
 
@@ -685,6 +746,7 @@ int main() {
     test_exactly_one_result();
     test_journal_records_transitions();
     test_capability_refused_blocks_node();
+    test_grant_budget_enforced();
     test_w10_telemetry_payloads();
     test_resource_gate_clamps();
 

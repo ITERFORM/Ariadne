@@ -105,7 +105,7 @@ not worked around:
 
 **Still in scope, and it is a real fold:** `tools::interrupt` vs the inline cancel
 path — `src/dd_tui.cpp:207-216` (`g_sig`, `on_term`, `install_term_handlers`) and the
-skipped call's own result, synthesised at `src/agent/agent.cpp:148-149`. Constraint
+skipped call's own result, synthesised at `src/agent/agent.cpp:124-126`. Constraint
 found by reading, not assumed: the module holds the flag that is *current*
 (`bind`/`current`/`signal`/`clear`/`is_interrupted`, `include/dd/tools/interrupt.hpp:19-27`),
 while the live path hands the running command a **per-call** `std::atomic<bool>*`. The

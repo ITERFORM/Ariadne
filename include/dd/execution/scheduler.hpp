@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,12 @@ struct ScheduleOptions {
     // W10: bounded resource-aware scheduling. Disabled by default; when on,
     // may only clamp max_parallel down (see ResourceGate).
     ResourceGate gate;
+    // W12: optional persistent grant usage counts (parallel to
+    // graph.task.grants), owned by the driving thread (e.g. Agent). When
+    // supplied and sized to grants.size(), authorize_node reads and updates
+    // these counts so bounded grants are enforced across batches, not reset
+    // per Scheduler instance.
+    std::vector<std::uint64_t>* grant_usage = nullptr;
 };
 
 // The outcome of one operation, as the executor reports it. The scheduler
@@ -155,6 +162,11 @@ private:
     std::vector<ScheduledNode> schedule_;
     std::vector<core::Json> results_;    // per dispatched node, graph order
     std::vector<OperationOutcome> outcomes_;  // pre-sized, one slot per node
+    // W12: per-grant authorization count, keyed by index into
+    // graph_.graph.task.grants. Drives the grant resource-budget recheck in
+    // authorize_node. Driving-thread only (authorize_node runs on the thread
+    // that calls execute_batch), so no synchronisation is needed.
+    std::map<std::size_t, std::uint64_t> grant_usage_;
     // W10 telemetry: wall duration per operation, graph order. Written only
     // by the thread that claimed the slot (same contract as outcomes_).
     std::vector<std::uint64_t> durations_;

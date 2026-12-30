@@ -32,6 +32,12 @@ std::uint64_t now_ns() {
             .count());
 }
 
+std::string error_json(const std::string& msg) {
+    core::Json o = core::json_obj();
+    core::obj_set(o, "error", core::json_str(msg));
+    return core::json_dump(o);
+}
+
 std::atomic<std::uint64_t> g_task_counter{0};
 
 }  // anon
@@ -57,38 +63,56 @@ std::optional<ExecutionGraph> ExecutionCoordinator::build_graph(
     g.task.budget.max_parallel = opt_.max_parallel;
     g.task.budget.max_retries = 0;
 
-    // Determine the required capabilities and add grants.
-    std::set<std::string> caps;
+    // Every tool must carry a classified contract before it may enter
+    // supervised execution.
     for (const auto& call : calls) {
         const auto contract = registry_->contract_of(call.name);
         if (!contract.supervised_ok()) {
             decline_reason = "tool '" + call.name + "' has no classified contract";
             return std::nullopt;
         }
-        const auto required = required_capabilities_for(contract.effect);
-        for (const auto& cap : required) caps.insert(cap);
     }
 
-    // Add grants for each unique capability. The coordinator is the issuer:
-    // it grants the capabilities the batch needs, scoped to the workspace.
-    for (const auto& cap : caps) {
-        CapabilityGrant grant;
-        grant.capability = cap;
-        grant.resource_scope = opt_.workspace;
-        grant.issuer = "coordinator";
-        g.task.grants.push_back(grant);
-    }
+    // W12: the coordinator is NOT an issuer. It consumes the trusted grants
+    // the agent handed over (fabric_grants) verbatim and never mints its own.
+    g.task.grants = opt_.grants;
 
-    // Create nodes. Each node is independent: the validator will reject the
-    // graph if there are scope conflicts, and the coordinator will decline.
-    for (size_t i = 0; i < calls.size(); ++i) {
+    // Create nodes in call order. Two calls whose scopes conflict (including
+    // exclusive tools or writes to overlapping paths) are chained with a
+    // dependency edge in call order so valid sequential batches serialize
+    // deterministically while disjoint calls stay parallel.
+    std::vector<tools::ToolContract> contracts;
+    std::vector<tools::ResourceScope> scopes;
+    contracts.reserve(calls.size());
+    scopes.reserve(calls.size());
+
+    for (std::size_t i = 0; i < calls.size(); ++i) {
         NodeSpec node;
         node.id = "n" + std::to_string(i);
         node.operation.tool = calls[i].name;
         bool repaired = false;
         node.operation.arguments = core::json_parse_args(calls[i].arguments, repaired);
+        if (repaired || node.operation.arguments.type != core::Json::Obj) {
+            decline_reason = repaired
+                                 ? "tool '" + calls[i].name + "' arguments were truncated"
+                                 : "tool '" + calls[i].name + "' arguments are not a JSON object";
+            return std::nullopt;
+        }
         node.acceptance_checks = {"result observed"};
-        g.nodes.push_back(node);
+
+        const tools::ToolContract c = registry_->contract_of(calls[i].name);
+        const tools::ResourceScope sc = tools::resolve_scope(
+            c, calls[i].name, registry_->get_toolset_for_tool(calls[i].name),
+            node.operation.arguments);
+        for (std::size_t j = 0; j < i; ++j) {
+            if ((c.mutates() || contracts[j].mutates()) &&
+                tools::scopes_conflict(sc, scopes[j])) {
+                node.depends_on.push_back("n" + std::to_string(j));
+            }
+        }
+        contracts.push_back(c);
+        scopes.push_back(sc);
+        g.nodes.push_back(std::move(node));
     }
 
     return g;
@@ -112,30 +136,149 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
         return result;
     }
 
-    // Build the graph.
-    std::string decline_reason;
-    auto graph = build_graph(calls, decline_reason);
-    if (!graph) {
-        result.decline_reason = decline_reason;
+    // W12: resolve ToolGate decisions up front so no supervised operation can
+    // bypass tripwires or policy. When Agent::execute_tool_calls() already ran
+    // the gate once into pre_vetoed, consume those decisions verbatim so
+    // once-only tripwires never fire twice even if an unclassified tool
+    // declines into the legacy path.
+    std::vector<core::ToolCall> fabric_calls;
+    std::vector<std::size_t> allowed_idx;  // fabric_calls[i] == calls[allowed_idx[i]]
+    std::vector<std::string> veto_text(calls.size());
+    bool any_vetoed = false;
+
+    const bool has_pre_vetoed = opt_.pre_vetoed.size() == calls.size();
+    if (has_pre_vetoed) {
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            if (opt_.pre_vetoed[i]) {
+                any_vetoed = true;
+                veto_text[i] = *opt_.pre_vetoed[i];
+            } else {
+                fabric_calls.push_back(calls[i]);
+                allowed_idx.push_back(i);
+            }
+        }
+    } else if (opt_.veto_fn) {
+        // Standalone caller: only consult veto_fn if the batch is not a pure
+        // unclassified-tool decline.
+        bool all_unclassified = true;
+        for (const auto& call : calls) {
+            if (registry_->contract_of(call.name).supervised_ok()) {
+                all_unclassified = false;
+                break;
+            }
+        }
+        if (all_unclassified) {
+            result.decline_reason =
+                "tool '" + calls[0].name + "' has no classified contract";
+            return result;
+        }
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            if (auto v = opt_.veto_fn(calls[i])) {
+                any_vetoed = true;
+                veto_text[i] = *v;
+            } else {
+                fabric_calls.push_back(calls[i]);
+                allowed_idx.push_back(i);
+            }
+        }
+    } else {
+        fabric_calls = calls;
+        allowed_idx.resize(calls.size());
+        for (std::size_t i = 0; i < calls.size(); ++i) allowed_idx[i] = i;
+    }
+
+    result.results.resize(calls.size());
+    for (std::size_t i = 0; i < calls.size(); ++i)
+        if (any_vetoed && !veto_text[i].empty()) result.results[i] = veto_text[i];
+
+    if (any_vetoed && fabric_calls.empty()) {
+        // Every call vetoed: the gate decided the whole batch, so it is
+        // handled and the legacy path must not re-run it.
+        result.handled = true;
         return result;
     }
 
-    // Validate the graph.
-    Acceptance acc = accept_graph(*graph, *registry_, now_ns());
-    if (!acc.ok) {
-        result.decline_reason = "validation failed: " + acc.violations[0].message;
+    // Separate classified vs unclassified remaining calls. Unclassified tools
+    // (e.g. MCP) are the ONLY reason an enabled fabric declines to the legacy
+    // path — and even then, we MUST first verify that any classified sibling
+    // calls in the same batch are authorized so an unclassified tool cannot
+    // smuggle an unauthorized write into legacy execution.
+    std::vector<core::ToolCall> classified_calls;
+    std::string first_unclassified;
+    for (const auto& call : fabric_calls) {
+        if (registry_->contract_of(call.name).supervised_ok()) {
+            classified_calls.push_back(call);
+        } else if (first_unclassified.empty()) {
+            first_unclassified = call.name;
+        }
+    }
+
+    auto fail_closed = [&](const std::string& reason,
+                           const std::vector<Violation>* violations = nullptr) {
+        core::logbook::emit(core::logbook::Level::Warn, "execution", "fabric.refused",
+                            {{"reason", core::logbook::S(reason)}});
+        result.handled = true;
+        result.refused = true;
+        result.decline_reason = reason;
+        for (std::size_t i = 0; i < allowed_idx.size(); ++i) {
+            std::string node_msg = reason;
+            if (violations && !violations->empty() && !(*violations)[0].node_id.empty()) {
+                const std::string nid = "n" + std::to_string(i);
+                for (const auto& v : *violations) {
+                    if (v.node_id == nid) {
+                        node_msg = v.code + ": " + v.message;
+                        break;
+                    }
+                }
+            }
+            result.results[allowed_idx[i]] = error_json("execution refused: " + node_msg);
+        }
+        return result;
+    };
+
+    if (!first_unclassified.empty()) {
+        if (!classified_calls.empty()) {
+            std::string sub_err;
+            auto sub_graph = build_graph(classified_calls, sub_err);
+            if (!sub_graph) return fail_closed(sub_err);
+            Acceptance sub_acc =
+                accept_graph(*sub_graph, *registry_, now_ns(), opt_.grant_usage);
+            if (!sub_acc.ok) {
+                return fail_closed("validation failed: " + sub_acc.violations[0].code + ": " +
+                                       sub_acc.violations[0].message,
+                                   &sub_acc.violations);
+            }
+        }
+        result.results.clear();
+        result.decline_reason =
+            "tool '" + first_unclassified + "' has no classified contract";
         return result;
     }
+
+    // Build the graph for the classified, non-vetoed calls.
+    std::string build_err;
+    auto graph = build_graph(fabric_calls, build_err);
+    if (!graph) {
+        return fail_closed(build_err);
+    }
+
+    // Validate the graph against trusted grants, scopes, expiry, and budgets.
+    // Failure FAILS CLOSED: never downgrade an unauthorized batch to legacy.
+    Acceptance acc = accept_graph(*graph, *registry_, now_ns(), opt_.grant_usage);
+    if (!acc.ok) {
+        return fail_closed("validation failed: " + acc.violations[0].code + ": " +
+                               acc.violations[0].message,
+                           &acc.violations);
+    }
+
+    ValidatedGraph vg = *acc.graph;
 
     // W10: the accepted graph carries the revision the journal records; when
     // the graph arrived without one, the acceptance digest is the revision.
-    ValidatedGraph vg = *acc.graph;
     if (vg.graph.revision.empty()) vg.graph.revision = vg.digest;
 
-    // W10: open the durable trace. The journal is single-writer, so every
-    // fabric task gets its own directory under journal_dir. A journal that
-    // cannot be opened declines the batch: the legacy path still runs the
-    // calls, and the decline reason says why nothing was journaled.
+    // W10/W12: open the durable trace. Persistence failure FAILS CLOSED:
+    // never execute unpersisted and never fall back to the legacy path.
     std::unique_ptr<Journal> journal;
     Journal* journal_ptr = nullptr;
     if (!opt_.journal_dir.empty()) {
@@ -144,8 +287,7 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
         std::string err;
         journal = Journal::open(jdir, {}, &err);
         if (!journal) {
-            result.decline_reason = "execution journal could not be opened: " + err;
-            return result;
+            return fail_closed("execution journal could not be opened: " + err);
         }
         journal_ptr = journal.get();
     }
@@ -168,6 +310,7 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     // W10: stamp the registry generation onto every operation intent (§10).
     opt.registry_generation = registry_->generation();
     opt.gate = opt_.gate;
+    opt.grant_usage = opt_.grant_usage;
 
     OperationExecutor exec = [this, &store, &vg](const OperationSpec& op) -> OperationOutcome {
         OperationOutcome out;
@@ -202,20 +345,22 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     Scheduler sched(vg, journal_ptr, exec, opt);
     sched.run();
 
-    // Map the results back to the call order.
+    // W12: map the fabric results back to the call order. The scheduler
+    // produced one result per dispatched node, in graph order; node i of the
+    // fabric graph is calls[allowed_idx[i]]. Vetoed calls keep their veto text.
     const auto& sched_results = sched.results();
-    result.results.resize(calls.size());
-    for (size_t i = 0; i < calls.size(); ++i) {
+    for (std::size_t i = 0; i < fabric_calls.size(); ++i) {
+        const std::size_t call_idx = allowed_idx[i];
         if (i < sched_results.size() && sched_results[i].type == core::Json::Obj) {
             // Check if there's a __raw__ field.
             if (const auto* raw = core::json_get(sched_results[i], "__raw__"); raw && raw->type == core::Json::Str) {
-                result.results[i] = raw->str;
+                result.results[call_idx] = raw->str;
             } else {
-                result.results[i] = core::json_dump(sched_results[i]);
+                result.results[call_idx] = core::json_dump(sched_results[i]);
             }
         } else {
             // The node was cancelled or failed. Produce an error result.
-            result.results[i] = "{\"error\":\"node did not complete\"}";
+            result.results[call_idx] = "{\"error\":\"node did not complete\"}";
         }
     }
 

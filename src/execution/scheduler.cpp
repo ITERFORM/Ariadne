@@ -100,31 +100,63 @@ bool Scheduler::authorize_node(std::size_t idx) {
         if (node_transition_ok(states_[idx], NodeState::BlockedForOperator)) {
             states_[idx] = NodeState::BlockedForOperator;
         }
+        core::Json err = core::json_obj();
+        core::obj_set(err, "error", core::json_str("authorization refused: deadline passed"));
+        results_[idx] = err;
         return false;
     }
 
-    // Capability recheck: every required capability must still be covered by
-    // a non-expired grant. accept_graph() checked this at validation time; this
-    // is the "immediately before each operation" re-check (§6.4).
+    // W12: capability + issuer + scope + expiry + budget recheck immediately
+    // before the operation. accept_graph() checked the whole graph at
+    // validation time; this is the "immediately before each operation" re-check
+    // (§6.4). When opt_.grant_usage is supplied, counts persist across batches.
+    const auto& grants = graph_.graph.task.grants;
+    const auto& scope = graph_.nodes[idx].scope;
+    const bool ext_usage = opt_.grant_usage && opt_.grant_usage->size() == grants.size();
+    auto current_used = [&](std::size_t gi) -> std::uint64_t {
+        if (ext_usage) return (*opt_.grant_usage)[gi];
+        auto it = grant_usage_.find(gi);
+        return it != grant_usage_.end() ? it->second : 0;
+    };
+
+    std::map<std::size_t, std::uint64_t> pending;
     for (const auto& cap : graph_.nodes[idx].required_capabilities) {
-        bool covered = false;
-        for (const auto& grant : graph_.graph.task.grants) {
-            if (grant.capability == cap &&
-                (grant.expires_at_ns == 0 || now < grant.expires_at_ns)) {
-                covered = true;
-                break;
+        bool any_authorized = false;
+        std::size_t chosen = static_cast<std::size_t>(-1);
+        for (std::size_t gi = 0; gi < grants.size(); ++gi) {
+            if (!grant_authorizes(grants[gi], cap, scope, now, graph_.graph.task.workspace))
+                continue;
+            any_authorized = true;
+            if (grants[gi].budget > 0) {
+                const std::uint64_t used = current_used(gi) + pending[gi];
+                if (used >= grants[gi].budget) continue;  // exhausted: try the next
             }
+            chosen = gi;
+            break;
         }
-        if (!covered) {
+        if (chosen == static_cast<std::size_t>(-1)) {
+            const std::string reason =
+                any_authorized ? "grant budget exhausted" : "capability not granted";
             core::Json why = core::json_obj();
-            core::obj_set(why, "reason", core::json_str("capability not granted"));
+            core::obj_set(why, "reason", core::json_str(reason));
             core::obj_set(why, "capability", core::json_str(cap));
             journal_event(nid, EventType::AuthorizationRefused, why);
             if (node_transition_ok(states_[idx], NodeState::BlockedForOperator)) {
                 states_[idx] = NodeState::BlockedForOperator;
             }
+            core::Json err = core::json_obj();
+            core::obj_set(err, "error",
+                          core::json_str("authorization refused: " + reason + " (" + cap + ")"));
+            results_[idx] = err;
             return false;
         }
+        if (grants[chosen].budget > 0) pending[chosen]++;
+    }
+
+    // Commit the budget usage of the bounded grants this operation consumed.
+    for (const auto& [gi, count] : pending) {
+        if (ext_usage) (*opt_.grant_usage)[gi] += count;
+        else grant_usage_[gi] += count;
     }
 
     core::Json ok = core::json_obj();

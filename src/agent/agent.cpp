@@ -125,13 +125,59 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         return "[Tool execution cancelled — " + tc.name + " was skipped due to user interrupt]";
     };
 
-    // W7: try the execution coordinator first. When the fabric is enabled and
-    // the coordinator handles the batch, use its results. Otherwise, run the
-    // legacy path.
+    // If an interrupt is already pending, cancel every call up front without
+    // firing tripwires or entering either the fabric or the legacy dispatcher.
+    if (interrupt_requested.load(std::memory_order_acquire)) {
+        for (size_t i = 0; i < n; ++i) {
+            core::Message tm;
+            tm.role = "tool";
+            tm.content = cancelled(calls[i]);
+            tm.tool_call_id = calls[i].id;
+            core::extract_tool_images(tm);
+            window.push(tm);
+            if (step_hook) step_hook(tm);
+        }
+        (void)api_call_count;
+        return;
+    }
+
+    // W12: a gate (tripwires, policy) decides ONCE up front, in call order,
+    // before either supervised execution or the legacy path runs. Both paths
+    // consume the exact same decisions, so tripwires cannot be bypassed and
+    // once-only rules never fire twice.
+    std::vector<std::optional<std::string>> vetoed(n);
+    if (gate)
+        for (size_t i = 0; i < n; ++i) vetoed[i] = gate->veto(calls[i]);
+
+    // A gate itself may request an interrupt; honour it before dispatching
+    // into either the fabric or the legacy path.
+    if (interrupt_requested.load(std::memory_order_acquire)) {
+        for (size_t i = 0; i < n; ++i) {
+            core::Message tm;
+            tm.role = "tool";
+            tm.content = cancelled(calls[i]);
+            tm.tool_call_id = calls[i].id;
+            core::extract_tool_images(tm);
+            window.push(tm);
+            if (step_hook) step_hook(tm);
+        }
+        (void)api_call_count;
+        return;
+    }
+
+    // W7/W12: try the execution coordinator first. When the fabric is enabled,
+    // classified batches are authorized against fabric_grants (failing closed
+    // on missing/expired/untrusted/over-budget grants or journal errors). Only
+    // unclassified tools decline to the legacy path.
     if (fabric_enabled && registry && n > 0) {
+        if (fabric_grant_usage_.size() != fabric_grants.size())
+            fabric_grant_usage_.assign(fabric_grants.size(), 0);
         execution::CoordinatorOptions opt;
         opt.enabled = true;
         opt.max_parallel = static_cast<uint32_t>(fabric_max_parallel);
+        opt.grants = fabric_grants;
+        opt.grant_usage = &fabric_grant_usage_;
+        opt.pre_vetoed = vetoed;
         // W10: the durable trace and bounded resource-aware scheduling.
         opt.journal_dir = fabric_journal_dir;
         opt.artifact_dir = fabric_artifact_dir;
@@ -141,7 +187,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         execution::ExecutionCoordinator coordinator(registry, opt);
         auto coord_result = coordinator.run(calls);
         if (coord_result.handled) {
-            // The coordinator handled the batch. Push the results to the tape.
+            // The coordinator handled (or failed closed on) the batch.
             for (size_t i = 0; i < n; ++i) {
                 core::Message tm;
                 tm.role = "tool";
@@ -153,13 +199,11 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
             }
             return;
         }
-        // The coordinator declined. Fall through to the legacy path.
+        // Only unclassified tools decline here; expose the reason in the logbook.
+        core::logbook::emit(core::logbook::Level::Info, "execution", "fabric.declined",
+                            {{"reason", core::logbook::S(coord_result.decline_reason)},
+                             {"calls", core::logbook::N(static_cast<double>(n))}});
     }
-
-    // a gate may refuse a call: decided up front, in order, before anything runs
-    std::vector<std::optional<std::string>> vetoed(n);
-    if (gate && !interrupt_requested.load(std::memory_order_acquire))
-        for (size_t i = 0; i < n; ++i) vetoed[i] = gate->veto(calls[i]);
 
     const auto run_one = [&](size_t i) {
         bool repaired = false;

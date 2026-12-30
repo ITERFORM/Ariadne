@@ -2,6 +2,8 @@
 #include "dd/execution/validate.hpp"
 
 #include <algorithm>
+#include <deque>
+#include <filesystem>
 #include <map>
 #include <set>
 
@@ -158,7 +160,7 @@ bool reaches(const std::vector<std::vector<std::size_t>>& adj, std::size_t from,
 
 bool grant_covers(const CapabilityGrant& grant, const std::string& capability,
                   std::uint64_t now_ns) {
-    if (grant.expires_at_ns != 0 && now_ns != 0 && grant.expires_at_ns < now_ns) return false;
+    if (grant.expires_at_ns != 0 && now_ns != 0 && now_ns >= grant.expires_at_ns) return false;
     if (grant.capability == capability) return true;
     // A profiled grant covers the bare capability: "process.spawn:sandboxed"
     // covers "process.spawn".
@@ -167,7 +169,145 @@ bool grant_covers(const CapabilityGrant& grant, const std::string& capability,
            grant.capability.compare(0, prefix.size(), prefix) == 0;
 }
 
+// Symlink-aware containment path resolver. Unlike lexically_normal() or
+// weakly_canonical(), this resolves every symlink component — including
+// dangling symlinks — so `/ws/link/newfile` where `/ws/link -> /etc/missing`
+// resolves to `/etc/missing/newfile` instead of appearing inside `/ws`.
+// Returns empty string on symlink loop or error (caller fails closed).
+std::string canonical_containment_path(const std::string& raw) {
+    const std::string norm = tools::normalise_path(raw);
+    if (norm.empty() || norm[0] != '/') return {};
+
+    namespace fs = std::filesystem;
+    std::deque<std::string> pending;
+    for (const auto& part : fs::path(norm)) {
+        const std::string s = part.string();
+        if (s.empty() || s == "/" || s == ".") continue;
+        pending.push_back(s);
+    }
+
+    fs::path resolved("/");
+    int hops = 0;
+    constexpr int kMaxSymlinkHops = 40;
+    while (!pending.empty()) {
+        std::string comp = std::move(pending.front());
+        pending.pop_front();
+        if (comp.empty() || comp == ".") continue;
+        if (comp == "..") {
+            if (resolved != "/") resolved = resolved.parent_path();
+            if (resolved.empty()) resolved = "/";
+            continue;
+        }
+        const fs::path cand = resolved / comp;
+        std::error_code ec;
+        const fs::file_status st = fs::symlink_status(cand, ec);
+        if (!ec && fs::is_symlink(st)) {
+            if (++hops > kMaxSymlinkHops) return {};
+            const fs::path target = fs::read_symlink(cand, ec);
+            if (ec) return {};
+            std::vector<std::string> target_parts;
+            for (const auto& tp : target) {
+                const std::string ts = tp.string();
+                if (ts.empty() || ts == "/" || ts == ".") continue;
+                target_parts.push_back(ts);
+            }
+            if (target.is_absolute()) resolved = "/";
+            for (auto it = target_parts.rbegin(); it != target_parts.rend(); ++it)
+                pending.push_front(std::move(*it));
+            continue;
+        }
+        resolved = cand;
+    }
+
+    std::string out = resolved.lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+}
+
+// Is `p` the same as, or inside, directory `d`? Both are canonicalised
+// absolute paths; the caller has already excluded the "*" wildcard.
+bool path_under(const std::string& p, const std::string& d) {
+    if (p.empty() || d.empty()) return false;
+    if (d == "/") return p[0] == '/';
+    if (p == d) return true;
+    return p.size() > d.size() && p.compare(0, d.size(), d) == 0 && p[d.size()] == '/';
+}
+
+bool endpoint_matches(const std::string& endpoint, const std::string& scope_pattern) {
+    if (endpoint.empty() || scope_pattern.empty()) return false;
+    if (endpoint == scope_pattern) return true;
+    if (scope_pattern.size() > 2 && scope_pattern[0] == '*' && scope_pattern[1] == '.') {
+        const std::string suffix = scope_pattern.substr(1);  // ".example.com"
+        return endpoint.size() > suffix.size() &&
+               endpoint.compare(endpoint.size() - suffix.size(), suffix.size(), suffix) == 0;
+    }
+    return false;
+}
+
+bool capability_is(const std::string& cap, const char* base) {
+    const std::size_t n = std::char_traits<char>::length(base);
+    if (cap == base) return true;
+    return cap.size() > n && cap.compare(0, n, base) == 0 && cap[n] == ':';
+}
+
+// W12: strict resource-scope containment. Empty fails closed; explicit "*"
+// authorizes any resource. Path-scoped grants resolve symlinks and fail closed
+// when a path-requiring operation resolves no paths. Endpoint and process
+// scopes enforce matching endpoints or workspace/program containment.
+bool scope_covers(const CapabilityGrant& grant, const std::string& capability,
+                  const tools::ResourceScope& scope, const std::string& workspace) {
+    if (grant.resource_scope.empty()) return false;
+    if (grant.resource_scope == "*") return true;
+
+    if (capability_is(capability, "files.write") || capability_is(capability, "files.read")) {
+        if (!scope.resolved || scope.paths.empty()) return false;
+        const std::string root = canonical_containment_path(grant.resource_scope);
+        if (root.empty()) return false;
+        for (const auto& p : scope.paths) {
+            const std::string cp = canonical_containment_path(p);
+            if (!path_under(cp, root)) return false;
+        }
+        return true;
+    }
+
+    if (capability_is(capability, "network.read") || capability_is(capability, "ext.write")) {
+        return endpoint_matches(scope.endpoint, grant.resource_scope);
+    }
+
+    if (capability_is(capability, "process.spawn")) {
+        const bool scope_is_path =
+            grant.resource_scope[0] == '/' || grant.resource_scope[0] == '~';
+        if (scope_is_path) {
+            const std::string root = canonical_containment_path(grant.resource_scope);
+            if (root.empty()) return false;
+            if (workspace.empty() && scope.paths.empty()) return false;
+            if (!workspace.empty() &&
+                !path_under(canonical_containment_path(workspace), root))
+                return false;
+            for (const auto& p : scope.paths) {
+                if (!path_under(canonical_containment_path(p), root)) return false;
+            }
+            return true;
+        }
+        return !scope.program.empty() && scope.program == grant.resource_scope;
+    }
+
+    // Unknown capability family with a non-wildcard scope: fail closed.
+    return false;
+}
+
 }  // anon
+
+bool is_trusted_issuer(const std::string& issuer) {
+    return issuer == "operator" || issuer == "local_policy" || issuer == "parent_task";
+}
+
+bool grant_authorizes(const CapabilityGrant& grant, const std::string& capability,
+                      const tools::ResourceScope& scope, std::uint64_t now_ns,
+                      const std::string& workspace) {
+    return is_trusted_issuer(grant.issuer) && grant_covers(grant, capability, now_ns) &&
+           scope_covers(grant, capability, scope, workspace);
+}
 
 ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::string>& errors) {
     ExecutionGraph g;
@@ -235,41 +375,9 @@ ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::strin
         }
     }
 
-    if (const core::Json* gv = obj_get(*task_v, "grants")) {
-        if (gv->type != core::Json::Arr) {
-            errors.push_back("task.grants: not an array");
-            return g;
-        }
-        if (gv->arr.size() > kParseMaxArray) {
-            errors.push_back("task.grants: too many elements");
-            return g;
-        }
-        for (const auto& e : gv->arr) {
-            if (!e || e->type != core::Json::Obj) {
-                errors.push_back("task.grants[]: not an object");
-                return g;
-            }
-            CapabilityGrant gr;
-            if (!as_str_field(obj_get(*e, "capability"), gr.capability, "task.grants[].capability",
-                              errors))
-                return g;
-            if (const core::Json* v = obj_get(*e, "resource_scope")) {
-                if (!as_str_field(v, gr.resource_scope, "task.grants[].resource_scope", errors))
-                    return g;
-            }
-            if (const core::Json* v = obj_get(*e, "issuer")) {
-                if (!as_str_field(v, gr.issuer, "task.grants[].issuer", errors)) return g;
-            }
-            if (const core::Json* v = obj_get(*e, "expires_at_ns")) {
-                if (!as_u64_field(v, gr.expires_at_ns, "task.grants[].expires_at_ns", errors))
-                    return g;
-            }
-            if (const core::Json* v = obj_get(*e, "budget")) {
-                if (!as_u64_field(v, gr.budget, "task.grants[].budget", errors)) return g;
-            }
-            g.task.grants.push_back(gr);
-        }
-    }
+    // W12: a model proposal can NEVER author capability grants (masterplan
+    // §0.2, §6.1). Even if the JSON carries a `task.grants` array, ignore it:
+    // trusted grants must be attached by the policy authority after parsing.
 
     const core::Json* nodes_v = obj_get(proposal, "nodes");
     if (!nodes_v || nodes_v->type != core::Json::Arr) {
@@ -341,7 +449,8 @@ ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::strin
 }
 
 Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& registry,
-                        std::uint64_t now_ns) {
+                        std::uint64_t now_ns,
+                        const std::vector<std::uint64_t>* prior_grant_usage) {
     Acceptance acc;
     std::vector<Violation>& V = acc.violations;
     auto bad = [&](const std::string& node, const std::string& code, const std::string& msg) {
@@ -374,12 +483,24 @@ Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& regi
     for (const auto& gr : g.task.grants) {
         if (gr.capability.empty() || gr.capability.size() > kMaxTextLen)
             bad("", "grant_capability_bad", "grant capability is empty or oversized");
-        if (gr.resource_scope.size() > kMaxTextLen)
+        if (gr.resource_scope.empty())
+            bad("", "grant_scope_missing",
+                "grant has no resource_scope; use explicit '*' for unrestricted scope");
+        else if (gr.resource_scope.size() > kMaxTextLen)
             bad("", "grant_scope_oversize",
                 "grant resource_scope exceeds " + std::to_string(kMaxTextLen) + " bytes");
         if (gr.issuer.size() > kMaxIdLen)
             bad("", "grant_issuer_oversize",
                 "grant issuer exceeds " + std::to_string(kMaxIdLen) + " bytes");
+        // W12: every grant must come from a trusted authority (operator,
+        // local_policy, parent_task). Empty or self-asserted issuers are
+        // rejected before any operation can be accepted.
+        if (gr.issuer.empty())
+            bad("", "grant_issuer_missing",
+                "grant has no issuer; an unissued grant is not trusted");
+        else if (!is_trusted_issuer(gr.issuer))
+            bad("", "grant_issuer_untrusted",
+                "grant issuer '" + gr.issuer + "' is not a trusted policy authority");
     }
     if (g.task.budget.wall_ms > kMaxWallMs)
         bad("", "task_budget_exceeds_global",
@@ -467,6 +588,10 @@ Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& regi
         for (const auto& d : n.depends_on) has_dependents.insert(d);
 
     std::vector<ResolvedNode> resolved(g.nodes.size());
+    std::vector<std::uint64_t> sim_grant_usage(g.task.grants.size(), 0);
+    if (prior_grant_usage && prior_grant_usage->size() == g.task.grants.size()) {
+        sim_grant_usage = *prior_grant_usage;
+    }
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const NodeSpec& n = g.nodes[i];
         resolved[i].node_id = n.id;
@@ -535,16 +660,32 @@ Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& regi
                     n.operation.arguments);
                 resolved[i].required_capabilities = required_capabilities_for(c.effect);
                 for (const auto& cap : resolved[i].required_capabilities) {
-                    bool covered = false;
-                    for (const auto& gr : g.task.grants)
-                        if (grant_covers(gr, cap, now_ns)) {
-                            covered = true;
-                            break;
-                        }
-                    if (!covered)
+                    bool any_authorized = false;
+                    std::size_t chosen = static_cast<std::size_t>(-1);
+                    for (std::size_t gi = 0; gi < g.task.grants.size(); ++gi) {
+                        const auto& gr = g.task.grants[gi];
+                        // W12: coverage is trusted issuer + capability + strict
+                        // resource scope + expiry + cumulative grant budget.
+                        if (!grant_authorizes(gr, cap, resolved[i].scope, now_ns,
+                                              g.task.workspace))
+                            continue;
+                        any_authorized = true;
+                        if (gr.budget > 0 && sim_grant_usage[gi] >= gr.budget) continue;
+                        chosen = gi;
+                        break;
+                    }
+                    if (chosen != static_cast<std::size_t>(-1)) {
+                        if (g.task.grants[chosen].budget > 0) ++sim_grant_usage[chosen];
+                    } else if (any_authorized) {
+                        bad(n.id, "grant_budget_exceeded",
+                            "effect requires capability '" + cap +
+                                "' and all matching task grants have exhausted their budget");
+                    } else {
                         bad(n.id, "missing_capability",
                             "effect requires capability '" + cap +
-                                "' and no task grant covers it");
+                                "' and no trusted task grant authorizes it (issuer, capability, "
+                                "scope and expiry)");
+                    }
                 }
             }
         }

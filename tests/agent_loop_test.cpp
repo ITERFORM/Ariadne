@@ -605,6 +605,140 @@ static int test_steering() {
     return 0;
 }
 
+// ---- W12: fabric authority, ToolGate parity, and cross-batch budgets ----
+
+static int test_fabric_authority_and_gate() {
+    // 1. Fabric enabled + ToolGate: gate vetoes once, never bypassed, never
+    //    double-fired, even when an unclassified tool declines to legacy.
+    {
+        tools::ToolRegistry reg;
+        std::atomic<int> writes{0}, unknowns{0};
+        {
+            tools::ToolEntry e;
+            e.name = "write_file";
+            e.handler = [&](const Json&) { ++writes; return std::string("{\"ok\":true}"); };
+            reg.register_tool(e);
+        }
+        {
+            tools::ToolEntry e;
+            e.name = "mcp_custom";  // unclassified -> declines to legacy
+            e.handler = [&](const Json&) { ++unknowns; return std::string("{\"ok\":true}"); };
+            reg.register_tool(e);
+        }
+        TwoCalls llm;
+        llm.a = "write_file";
+        llm.args_a = "{\"path\":\"/ws/a.txt\"}";
+        llm.b = "mcp_custom";
+        llm.args_b = "{}";
+        OneRefusal gate;
+        gate.name = "write_file";
+        agent::Agent ag;
+        ag.registry = &reg;
+        ag.llm = &llm;
+        ag.gate = &gate;
+        ag.fabric_enabled = true;
+        ag.fabric_grants = {execution::CapabilityGrant{"files.write", "/ws", "operator", 0, 0}};
+        std::vector<std::string> results;
+        ag.step_hook = [&](const core::Message& m) {
+            if (m.role == "tool") results.push_back(m.content);
+        };
+        CHECK(ag.run("go") == "done");
+        CHECK(gate.seen == 2);     // each call gated exactly once (not re-gated after decline)
+        CHECK(writes == 0);        // vetoed write never ran
+        CHECK(unknowns == 1);      // unclassified sibling ran via legacy
+        CHECK(results.size() == 2);
+        CHECK(results[0].find("[rule held]") != std::string::npos);
+        CHECK(results[1].find("ok") != std::string::npos);
+    }
+
+    // 2. Fabric enabled + missing grant: fails closed, never downgrades to legacy.
+    {
+        tools::ToolRegistry reg;
+        std::atomic<int> writes{0};
+        tools::ToolEntry e;
+        e.name = "write_file";
+        e.handler = [&](const Json&) { ++writes; return std::string("{\"ok\":true}"); };
+        reg.register_tool(e);
+
+        struct OneWrite : agent::LLMClient {
+            int round = 0;
+            core::Message chat(const std::vector<core::Message>&, const core::Json&) override {
+                core::Message m;
+                m.role = "assistant";
+                if (round++ == 0) {
+                    m.tool_calls = {{"c1", "write_file", "{\"path\":\"/ws/a.txt\"}"}};
+                    return m;
+                }
+                m.content = "done";
+                m.finish_reason = "stop";
+                return m;
+            }
+        } llm;
+
+        agent::Agent ag;
+        ag.registry = &reg;
+        ag.llm = &llm;
+        ag.fabric_enabled = true;
+        // No grants at all!
+        std::vector<std::string> results;
+        ag.step_hook = [&](const core::Message& m) {
+            if (m.role == "tool") results.push_back(m.content);
+        };
+        CHECK(ag.run("go") == "done");
+        CHECK(writes == 0);
+        CHECK(results.size() == 1);
+        CHECK(results[0].find("execution refused") != std::string::npos);
+    }
+
+    // 3. Cross-batch grant budget: budget=1 allows round 1 write and refuses round 2.
+    {
+        tools::ToolRegistry reg;
+        std::atomic<int> writes{0};
+        tools::ToolEntry e;
+        e.name = "write_file";
+        e.handler = [&](const Json&) { ++writes; return std::string("{\"ok\":true}"); };
+        reg.register_tool(e);
+
+        struct TwoWriteRounds : agent::LLMClient {
+            int round = 0;
+            core::Message chat(const std::vector<core::Message>&, const core::Json&) override {
+                core::Message m;
+                m.role = "assistant";
+                if (round == 0) {
+                    ++round;
+                    m.tool_calls = {{"c1", "write_file", "{\"path\":\"/ws/a.txt\"}"}};
+                    return m;
+                }
+                if (round == 1) {
+                    ++round;
+                    m.tool_calls = {{"c2", "write_file", "{\"path\":\"/ws/b.txt\"}"}};
+                    return m;
+                }
+                m.content = "done";
+                m.finish_reason = "stop";
+                return m;
+            }
+        } llm;
+
+        agent::Agent ag;
+        ag.registry = &reg;
+        ag.llm = &llm;
+        ag.fabric_enabled = true;
+        ag.fabric_grants = {execution::CapabilityGrant{"files.write", "/ws", "operator", 0, 1}};
+        std::vector<std::string> results;
+        ag.step_hook = [&](const core::Message& m) {
+            if (m.role == "tool") results.push_back(m.content);
+        };
+        CHECK(ag.run("go") == "done");
+        CHECK(writes == 1);
+        CHECK(results.size() == 2);
+        CHECK(results[0].find("\"ok\"") != std::string::npos);
+        CHECK(results[1].find("grant_budget_exceeded") != std::string::npos);
+    }
+
+    return 0;
+}
+
 int main() {
     if (test_helpers()) return 1;
     if (test_run_loop()) return 1;
@@ -613,6 +747,7 @@ int main() {
     if (test_delegate_window()) return 1;
     if (test_gate()) return 1;
     if (test_steering()) return 1;
+    if (test_fabric_authority_and_gate()) return 1;
     std::cout << "all agent-loop tests passed\n";
     return 0;
 }

@@ -154,6 +154,9 @@ public:
 
 private:
     std::string run_loop(const std::string& user_message, bool& interrupted);
+    // W12: per-grant usage across tool batches (parallel to fabric_grants).
+    // Agent-thread only; enforces grant budgets across the whole session.
+    std::vector<std::uint64_t> fabric_grant_usage_;
 };
 
 // ---- faithful helpers (namespace-level) ----

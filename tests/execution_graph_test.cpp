@@ -7,9 +7,12 @@
 #include "dd/tools/registry.hpp"
 
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace dd::execution;
 using dd::tools::ToolRegistry;
@@ -82,7 +85,9 @@ static ExecutionGraph base_graph() {
     g.task.budget.max_output_bytes = 1024 * 1024;
     g.task.budget.max_parallel = 2;
     g.task.budget.max_retries = 1;
-    g.task.grants = {CapabilityGrant{"files.write", "/home/alca/proj", "operator", 0, 0}};
+    // W12: scope "*" — these tests pin capability coverage, cycle detection
+    // and budget limits, not scope coverage (which has its own tests below).
+    g.task.grants = {CapabilityGrant{"files.write", "*", "operator", 0, 0}};
     return g;
 }
 
@@ -403,7 +408,7 @@ static void test_scope_conflicts() {
     // An exclusive process beside an unordered write: rejected.
     {
         ExecutionGraph g = base_graph();
-        g.task.grants.push_back(CapabilityGrant{"process.spawn", "", "operator", 0, 0});
+        g.task.grants.push_back(CapabilityGrant{"process.spawn", "*", "operator", 0, 0});
         g.nodes.push_back(write_node("a", "/tmp/a"));
         NodeSpec sh;
         sh.id = "sh";
@@ -418,7 +423,7 @@ static void test_scope_conflicts() {
     // Ordered: accepted.
     {
         ExecutionGraph g = base_graph();
-        g.task.grants.push_back(CapabilityGrant{"process.spawn", "", "operator", 0, 0});
+        g.task.grants.push_back(CapabilityGrant{"process.spawn", "*", "operator", 0, 0});
         g.nodes.push_back(write_node("a", "/tmp/a"));
         NodeSpec sh;
         sh.id = "sh";
@@ -483,9 +488,9 @@ static void test_digest_determinism() {
 
 static void test_proposal_cannot_override() {
     ToolRegistry reg = make_registry();
-    // The proposal carries effect/retry/parallel/capability fields. The parser
-    // has no place to put them, so acceptance resolves them from the registry:
-    // the write stays a write, and the files.write grant is still required.
+    // The proposal carries effect/retry/parallel/capability AND grants fields.
+    // The parser ignores all of them: a model cannot author contract metadata
+    // OR mint itself capability grants.
     const core::Json proposal = mk_obj(
         {{"task",
           mk_obj({{"id", core::json_str("t1")},
@@ -517,6 +522,15 @@ static void test_proposal_cannot_override() {
     ExecutionGraph g = parse_proposal(proposal, errors);
     CHECK(errors.empty());
     CHECK(g.nodes.size() == 1);
+    // W12: grants in the proposal JSON were stripped, so acceptance fails closed
+    // until a trusted policy authority attaches real grants.
+    CHECK(g.task.grants.empty());
+    Acceptance ungranted = accept_graph(g, reg);
+    CHECK(!ungranted.ok);
+    CHECK(has_code(ungranted, "missing_capability"));
+
+    // Once the trusted policy attaches a grant, registry metadata still wins.
+    g.task.grants = {CapabilityGrant{"files.write", "/home/alca/proj", "operator", 0, 0}};
     Acceptance acc = accept_graph(g, reg);
     CHECK(acc.ok);
     CHECK(acc.graph->nodes[0].contract.effect == Effect::WriteFs);
@@ -616,6 +630,200 @@ static void test_transitions() {
     CHECK(std::string(task_state_name(TS::NeedsRecovery)) == "needs_recovery");
 }
 
+// ---- W12: scope-aware coverage, issuer trust, and validation budgets ----
+
+static void test_scope_coverage() {
+    ToolRegistry reg = make_registry();
+    register_fake(reg, "fx_net", Effect::Network, Retry::Safe, Parallel::Safe,
+                  R"({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})");
+    // Empty resource_scope fails closed (never treated as "*").
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].resource_scope.clear();
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "grant_scope_missing"));
+    }
+    // A grant scoped to one directory does not authorize a write outside it.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].resource_scope = "/tmp/in";
+        g.nodes.push_back(write_node("n1", "/tmp/out"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "missing_capability"));
+    }
+    // A grant scoped to a parent directory does authorize a write inside it.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].resource_scope = "/tmp";
+        g.nodes.push_back(write_node("n1", "/tmp/in"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(acc.ok);
+    }
+    // Root "/" scope covers any absolute path.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].resource_scope = "/";
+        g.nodes.push_back(write_node("n1", "/tmp/in"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(acc.ok);
+    }
+    // An exact-scope grant authorizes that exact path.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].resource_scope = "/tmp/a";
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(acc.ok);
+    }
+    // Symlink escape (live absolute, live relative, and dangling) is rejected.
+    {
+        namespace fs = std::filesystem;
+        const char* env_tmp = std::getenv("DD_TEST_TMP");
+        std::error_code ec;
+        const fs::path base =
+            fs::absolute(fs::path(env_tmp && *env_tmp ? env_tmp : "build/tmp") /
+                         ("graph-sym-" + std::to_string(::getpid())),
+                         ec);
+        const fs::path ws = base / "ws";
+        const fs::path outside = base / "outside";
+        fs::remove_all(base, ec);
+        fs::create_directories(ws, ec);
+        fs::create_directories(outside, ec);
+        fs::create_directory_symlink(outside, ws / "live_escape", ec);
+        fs::create_directory_symlink("../outside", ws / "rel_escape", ec);
+        fs::create_symlink(outside / "future_target", ws / "dangling_escape", ec);
+        CHECK(!ec);
+        {
+            ExecutionGraph g1 = base_graph();
+            g1.task.grants[0].resource_scope = ws.string();
+            g1.nodes.push_back(write_node("n1", (ws / "live_escape" / "pwn.txt").c_str()));
+            Acceptance acc1 = accept_graph(g1, reg);
+            CHECK(!acc1.ok);
+            CHECK(has_code(acc1, "missing_capability"));
+
+            ExecutionGraph g2 = base_graph();
+            g2.task.grants[0].resource_scope = ws.string();
+            g2.nodes.push_back(write_node("n1", (ws / "rel_escape" / "pwn.txt").c_str()));
+            Acceptance acc2 = accept_graph(g2, reg);
+            CHECK(!acc2.ok);
+            CHECK(has_code(acc2, "missing_capability"));
+
+            ExecutionGraph g3 = base_graph();
+            g3.task.grants[0].resource_scope = ws.string();
+            g3.nodes.push_back(write_node("n1", (ws / "dangling_escape" / "pwn.txt").c_str()));
+            Acceptance acc3 = accept_graph(g3, reg);
+            CHECK(!acc3.ok);
+            CHECK(has_code(acc3, "missing_capability"));
+        }
+        fs::remove_all(base, ec);
+    }
+    // Network endpoint scoping is enforced (not ignored when paths is empty).
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants = {CapabilityGrant{"network.read", "api.example.com", "operator", 0, 0}};
+        NodeSpec n;
+        n.id = "n1";
+        n.operation.tool = "fx_net";
+        n.operation.arguments = mk_obj({{"url", core::json_str("https://evil.other.com/x")}});
+        n.acceptance_checks = {"ok"};
+        g.nodes.push_back(n);
+        Acceptance bad_host = accept_graph(g, reg);
+        CHECK(!bad_host.ok);
+        CHECK(has_code(bad_host, "missing_capability"));
+
+        g.nodes[0].operation.arguments =
+            mk_obj({{"url", core::json_str("https://api.example.com/v1")}});
+        Acceptance good_host = accept_graph(g, reg);
+        CHECK(good_host.ok);
+    }
+    // Path-scoped process.spawn requires task.workspace to sit under the scope.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.workspace = "/home/alca/other";
+        g.task.grants = {CapabilityGrant{"process.spawn", "/home/alca/proj", "operator", 0, 0}};
+        NodeSpec n;
+        n.id = "n1";
+        n.operation.tool = "fx_shell";
+        n.operation.arguments = mk_obj({{"command", core::json_str("echo hi")}});
+        n.acceptance_checks = {"ok"};
+        g.nodes.push_back(n);
+        Acceptance wrong_ws = accept_graph(g, reg);
+        CHECK(!wrong_ws.ok);
+        CHECK(has_code(wrong_ws, "missing_capability"));
+
+        g.task.workspace = "/home/alca/proj/sub";
+        Acceptance ok_ws = accept_graph(g, reg);
+        CHECK(ok_ws.ok);
+    }
+}
+
+static void test_grant_issuer_trust() {
+    ToolRegistry reg = make_registry();
+    // Empty issuer is rejected.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].issuer.clear();
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "grant_issuer_missing"));
+    }
+    // Untrusted/self-minted issuers ("coordinator", "model") are rejected.
+    for (const char* bad_issuer : {"coordinator", "model", "self", "untrusted"}) {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].issuer = bad_issuer;
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "grant_issuer_untrusted"));
+    }
+    // Trusted issuers ("operator", "local_policy", "parent_task") are accepted.
+    for (const char* ok_issuer : {"operator", "local_policy", "parent_task"}) {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].issuer = ok_issuer;
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(acc.ok);
+    }
+}
+
+static void test_grant_budget_validation() {
+    ToolRegistry reg = make_registry();
+    // Two write nodes against a grant budgeted for 1 operation: rejected at
+    // validation time before any side effect can start.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].budget = 1;
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        g.nodes.push_back(write_node("n2", "/tmp/b", {"n1"}));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "grant_budget_exceeded"));
+    }
+    // Two write nodes against a grant budgeted for 2: accepted.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].budget = 2;
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        g.nodes.push_back(write_node("n2", "/tmp/b", {"n1"}));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(acc.ok);
+    }
+    // Prior consumed budget is respected at validation time too.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.grants[0].budget = 1;
+        g.nodes.push_back(write_node("n1", "/tmp/a"));
+        const std::vector<std::uint64_t> prior{1};
+        Acceptance acc = accept_graph(g, reg, 0, &prior);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "grant_budget_exceeded"));
+    }
+}
+
 int main() {
     test_valid_graph();
     test_cycle();
@@ -636,6 +844,9 @@ int main() {
     test_proposal_cannot_override();
     test_parse_proposal_malformed();
     test_transitions();
+    test_scope_coverage();
+    test_grant_issuer_trust();
+    test_grant_budget_validation();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;
