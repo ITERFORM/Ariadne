@@ -1815,10 +1815,12 @@ int main(int argc, char** argv) {
             h.skills = skill_cat != nullptr;
             h.delegate = reg.get_schema("delegate_task") != nullptr;
             h.background = reg.get_schema("job") != nullptr;
+            h.desktop = reg.get_schema("desktop_snapshot") != nullptr;
             h.tools = reg.get_all_tool_names().size();
             h.slots = engine_slots_of(ep.info());
             h.fan = dd::tools::kDelegateMaxChildren;
             composer.section(dd::know::PromptComposer::harness_contract(h));
+            if (h.desktop) composer.section(dd::know::PromptComposer::desktop_contract());
         }
         const bool contract_on = !cfg.has("agent.contract") || cfg.get_bool("agent.contract");
         if (contract_on)

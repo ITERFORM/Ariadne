@@ -46,12 +46,16 @@ public:
         bool skills = true;         // a catalogue is there
         bool delegate = true;       // delegate_task is registered in this turn
         bool background = true;     // the job tool is registered
+        bool desktop = false;       // desktop_* tools are registered in this turn
         int depth = 0;              // 0: a top-level turn; >0: a delegate child
         size_t tools = 0;           // how many tools this turn's model can see
         int slots = 0;              // conversations the engine decodes at once: 0 unknown (remote), 1 one at a time, N side by side
         int fan = 0;                // the widest delegate batch
     };
     static std::string harness_contract(const Harness& h);
+    // Operating discipline when driving Ariadne's isolated X11 desktop: calibrate once,
+    // track state by deltas, act decisively instead of re-reading the whole screen.
+    static std::string desktop_contract();
 
     enum class Instructions { Harness, Verbatim, Off };
     static Instructions instructions_mode(const std::string& configured, bool is_maze);

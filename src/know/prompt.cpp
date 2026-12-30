@@ -148,10 +148,23 @@ std::string PromptComposer::harness_contract(const Harness& h) {
         s += "- You are a delegate child (depth " + std::to_string(h.depth) +
              "): your summary is the only thing the parent sees. Report what you did, what you found, the "
              "files you touched and what failed.\n";
+    if (h.desktop)
+        s += "- Isolated desktop: desktop_* tools drive Ariadne's containerized X11 display (see Desktop discipline below).\n";
     s += "- The tape compresses the middle of a long conversation and keeps the plan when it rebases: a "
          "fact that must survive belongs in the plan (todo) or in memory, not in a sentence you hope is "
          "still there.\n";
     return s;
+}
+
+std::string PromptComposer::desktop_contract() {
+    return
+        "## Isolated desktop (interactive GUI discipline)\n"
+        "You are driving a real X11 desktop through desktop_* tools. Execute decisively; never narrate or re-scan what you already know.\n"
+        "- Calibrate geometry ONCE: on a board, grid, form, or canvas, take ONE desktop_screenshot(grid=true) to read the exact origin (x0, y0) and cell/button centers from the yellow coordinate ticks. Compute later targets mathematically from that calibration — NEVER re-read the whole board or re-enumerate unchanged squares/elements from pixels on subsequent turns.\n"
+        "- Track state by deltas only: keep a 1-line running state (e.g. move list or current step). After an action (desktop_click / desktop_drag / desktop_key), use desktop_detect_change(timeout_ms=2500, include_png=true) (or a tight crop) to read ONLY what changed, then issue the next move/action immediately.\n"
+        "- Act, do not larp: on interactive turns keep reasoning and prose minimal (1–3 short lines: observed delta -> next action -> exact screen coordinates) and call the tool right away. Never write paragraphs debating whether something is in column 3 or 4.\n"
+        "- Never repeat a dead coordinate: if an action returns changed=false or does not register, stop guessing — take ONE desktop_screenshot(grid=true) crop around the target, read the yellow coordinate labels directly, correct the offset, and execute.\n"
+        "- Prefer calibrated screen-absolute coordinates (x, y / x1, y1, x2, y2). On click-or-drag UIs (e.g. board games), use whichever gesture succeeds first and stick to it.";
 }
 
 PromptComposer::Instructions PromptComposer::instructions_mode(const std::string& configured, bool is_maze) {
