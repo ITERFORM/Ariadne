@@ -157,11 +157,11 @@ When `execution.fabric.enabled` is true, classified operations pass through `Exe
 ```mermaid
 stateDiagram-v2
     [*] --> Pending
-    Pending --> BlockedForOperator : Untrusted / expired / out-of-scope / over-budget grant\nor pre-effect WAL sync failure
-    Pending --> IntentDurable : Authorized & OperationIntent persisted\n(fdatasync required for WriteFs / Process / ExternalWrite)
+    Pending --> BlockedForOperator : Untrusted, expired, out-of-scope, or over-budget grant / pre-effect WAL failure
+    Pending --> IntentDurable : Authorized & OperationIntent durable (fdatasync for WriteFs/Process/ExternalWrite)
     IntentDurable --> Running : Dispatch (ToolRegistry or native Linux sandbox)
-    Running --> NeedsRecovery : Process crash (SIGKILL) or\npost-effect WAL write/sync failure
-    Running --> NodeFailed : Dispatch error, tool error envelope,\nor sandbox refusal / timeout
+    Running --> NeedsRecovery : Process crash (SIGKILL) or post-effect WAL write/sync failure
+    Running --> NodeFailed : Dispatch error, tool error envelope, or sandbox refusal/timeout
     Running --> Verifying : Dispatch + tool succeeded
     Verifying --> Verified : commit_gate() checks all pass
     Verifying --> NodeFailed : CheckFailed (invariant / runtime / result mismatch)
@@ -201,7 +201,7 @@ flowchart LR
     REBASE --> RENDER
 
     MAZE["MazeMaker recall"] --> REBASE
-    PLAN["Plan ledger anchor\nariadne:plan:<session>:<rev>"] --> REBASE
+    PLAN["Plan ledger anchor\nariadne:plan:session:rev"] --> REBASE
     TAIL["Protected live tail"] --> REBASE
 ```
 
@@ -249,10 +249,10 @@ Ariadne's terminal UI (`src/ui.cpp`, `src/ui_simd.cpp`, `src/ui_grammar.cpp`, `s
 
 ```mermaid
 flowchart LR
-    AGENT["Agent Thread"] -->|fixed-slot publish| RING["SlotRing<256>\nlifecycle events"]
+    AGENT["Agent Thread"] -->|fixed-slot publish| RING["SlotRing 256\nlifecycle events"]
     AGENT -->|monotonic bytes + len| BUF["LiveBuf\nproducer-owned stream"]
     WORKERS["Delegate / Cmd Workers"] --> RING
-    LOGFILE["harness.jsonl (+ .1)"] -->|async background parse| SNAP["SnapCell<HistoryIndex>\nlock-free snapshot"]
+    LOGFILE["harness.jsonl (+ .1)"] -->|async background parse| SNAP["SnapCell HistoryIndex\nlock-free snapshot"]
 
     RING --> SCENE["Render-thread Scene\nChat · C++ · Agents · HISTORY · Options"]
     BUF --> SCENE
@@ -379,9 +379,9 @@ Ariadne speaks standard OpenAI-compatible `/v1` streaming (`src/agent/http_llm.c
 
 ```mermaid
 flowchart LR
-    PROP["lab propose\nfalsifiable hypothesis + metric"] --> START["lab start <id> --ref\ndetached candidate worktree"]
-    START --> RUN["lab run <id> --corpus\nsupervised shell + artifact hashes"]
-    RUN --> GATE["lab gate <id> --corpus\npure journal fold → scorecard"]
+    PROP["lab propose\nfalsifiable hypothesis + metric"] --> START["lab start id --ref\ndetached candidate worktree"]
+    START --> RUN["lab run id --corpus\nsupervised shell + artifact hashes"]
+    RUN --> GATE["lab gate id --corpus\npure journal fold → scorecard"]
     GATE --> DEC{"Within baseline\n& checks pass?"}
     DEC -- "Yes" --> PROM["Promote + journal decision"]
     DEC -- "No" --> ROLL["lab rollback\nremove worktree; evidence survives"]
