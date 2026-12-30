@@ -64,3 +64,19 @@ $(BUILD)/dd_execution_coordinator_tests: $(CORE) $(TOOLS) $(EXECUTION) include/d
 	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(EXECUTION) tests/execution_coordinator_test.cpp -pthread -o $(BUILD)/dd_execution_coordinator_tests
 
 TEST_BINS += $(BUILD)/dd_execution_coordinator_tests
+
+# W17 — adversarial acceptance suite: hostile grants, tripwire bypass, journal
+# write/sync faults, tool error envelopes, cancellation races, PID reuse/flock
+# contention, unavailable isolation refusal, and real SIGKILL crash probes.
+$(BUILD)/dd_execution_adversarial_tests: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp -pthread -o $(BUILD)/dd_execution_adversarial_tests
+
+TEST_BINS += $(BUILD)/dd_execution_adversarial_tests
+
+$(BUILD)/dd_execution_adversarial_tsan: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp
+	$(CXX) $(CXXFLAGS) -g -fsanitize=thread $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp -pthread -o $(BUILD)/dd_execution_adversarial_tsan
+
+TSAN_BINS += $(BUILD)/dd_execution_adversarial_tsan
+
+$(BUILD)/dd_execution_adversarial_asan: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp
+	$(CXX) $(CXXFLAGS) -O1 -g -Wno-maybe-uninitialized -fsanitize=address,undefined $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp -pthread -o $(BUILD)/dd_execution_adversarial_asan
