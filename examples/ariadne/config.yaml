@@ -301,3 +301,23 @@ highlight:
   - ./skills
 approvals:
   cron_mode: 'off'
+
+# Ariadne's isolated Podman desktop (ariadne-desktop / desktopd over Unix socket).
+# Dormant unless enabled: true AND the daemon socket is live; never mounts host X11/Wayland.
+desktop:
+  enabled: false
+  transport:
+    socket: ~/.local/share/ariadne-desktop/run/desktop.sock
+    timeout_ms: 10000
+  capture:
+    max_bytes: 8388608
+  security:
+    allow_host_display: false
+    require_fresh_observation: true
+  limits:
+    max_actions_per_task: 120
+  viewer:
+    cmd: vncviewer
+    host: 127.0.0.1
+    port: 5900
+    readonly: true         # -ViewOnly: watch Ariadne's desktop behind glass without interfering

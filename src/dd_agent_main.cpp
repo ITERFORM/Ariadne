@@ -20,6 +20,7 @@
 #include "dd/execution/coordinator.hpp"
 #include "dd/tools/todo_tool.hpp"
 #include "dd/tools/delegate_tool.hpp"
+#include "dd/tools/desktop_tools.hpp"
 #include "dd/tools/vision_tool.hpp"
 #include "dd/context/endpoint.hpp"   // the slot gate: what the engine decodes at once
 #include "dd/tools/fs_tools.hpp"
@@ -257,6 +258,19 @@ int main(int argc, char** argv) {
         e.schema = dd::tools::vision_tool_schema();
         e.handler = dd::tools::make_vision_tool();
         reg.register_tool(e);
+    }
+
+    // Isolated Podman desktop (ariadne-desktop / desktopd): dormant unless
+    // desktop.enabled is true AND desktopd answers on the Unix socket.
+    auto desktop_boot = dd::tools::init_desktop_tools(cfg, 1500);
+    if (!desktop_boot.config_ok) {
+        std::cerr << "desktop config: " << desktop_boot.error << "\n";
+        return 2;
+    }
+    if (desktop_boot.ready) {
+        for (auto& dt : desktop_boot.tools) reg.register_tool(dt);
+    } else if (desktop_boot.cfg.enabled) {
+        std::cerr << "desktop: enabled but unavailable (" << desktop_boot.summary << "); desktop tools omitted\n";
     }
 
     std::string user_message;

@@ -78,6 +78,12 @@ inline std::string get_tool_kind(const std::string& tool_name) {
         {"browser_get_images", "read"}, {"delegate_task", "execute"},
         {"vision_analyze", "read"}, {"image_generate", "execute"},
         {"text_to_speech", "execute"}, {"_thinking", "think"},
+        {"desktop_status", "read"}, {"desktop_snapshot", "read"},
+        {"desktop_wait", "read"}, {"desktop_launch", "execute"},
+        {"desktop_focus", "execute"}, {"desktop_click", "execute"},
+        {"desktop_type", "execute"}, {"desktop_key", "execute"},
+        {"desktop_scroll", "execute"}, {"desktop_close", "execute"},
+        {"desktop_clipboard_set", "execute"},
     };
     auto it = kind_map.find(tool_name);
     return it == kind_map.end() ? std::string("other") : it->second;
@@ -120,6 +126,27 @@ inline std::string build_tool_title(const std::string& tool_name, const Json& ar
         if (q.size() > 50) q = q.substr(0, 50);
         return "analyze image: " + q;
     }
+    if (tool_name == "desktop_status") return "desktop: status";
+    if (tool_name == "desktop_snapshot") return "desktop: snapshot";
+    if (tool_name == "desktop_launch") return "desktop launch: " + jget_str(args, "app_id", "?");
+    if (tool_name == "desktop_focus") {
+        const std::string t = jget_str(args, "title", "");
+        return "desktop focus: " + (t.empty() ? "#" + jget_str(args, "window_id", "?") : t);
+    }
+    if (tool_name == "desktop_click") {
+        return "desktop click (" + jget_str(args, "dx", "?") + "," + jget_str(args, "dy", "?") + ")";
+    }
+    if (tool_name == "desktop_type") {
+        return jget_truthy(args, "secret") ? std::string("desktop type: [redacted]") : std::string("desktop type");
+    }
+    if (tool_name == "desktop_key") return "desktop key";
+    if (tool_name == "desktop_scroll") return "desktop scroll (" + jget_str(args, "clicks", "?") + ")";
+    if (tool_name == "desktop_wait") return "desktop wait: " + jget_str(args, "title", "?");
+    if (tool_name == "desktop_close") {
+        const std::string t = jget_str(args, "title", "");
+        return "desktop close: " + (t.empty() ? "#" + jget_str(args, "window_id", "?") : t);
+    }
+    if (tool_name == "desktop_clipboard_set") return "desktop clipboard set";
     return tool_name;
 }
 

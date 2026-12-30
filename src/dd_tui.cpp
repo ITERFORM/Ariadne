@@ -89,7 +89,7 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
-
+#include "dd/tools/desktop_tools.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -436,7 +436,7 @@ void size(int& cols, int& rows) {
 }  // namespace term
 
 static const char* const kCommands[] = {"/help", "/tab", "/tools", "/turns", "/effort", "/reasoning", "/skin", "/verbose", "/log", "/plan", "/context", "/rebase",
-                                        "/resume", "/retry", "/clear", "/new", "/learn", "/interrupt", "/quit",
+                                        "/resume", "/retry", "/clear", "/new", "/learn", "/desktop", "/interrupt", "/quit",
                                         "/mcp"};   // every live MCP server adds its own "/<server>" at boot
 
 static std::string trim_ws(const std::string& s) {
@@ -1203,7 +1203,7 @@ int main(int argc, char** argv) {
                     const std::string why = intent_of(a);
                     if (!why.empty()) obj_set(rec, "why", json_str(logbook::head(why, 200)));
                     if (logbook::on(logbook::Level::Full)) {
-                        obj_set(rec, "args", json_str(logbook::head(json_dump(a), 600)));
+                        obj_set(rec, "args", json_str(logbook::head(dd::tools::safe_tool_log_args(name, a), 600)));
                         obj_set(rec, "out", json_str(logbook::head(r, 400)));
                     }
                 });
@@ -1642,7 +1642,7 @@ int main(int argc, char** argv) {
         e.handler = dd::tools::make_vision_tool();
         add_tool(e);
     }
-
+    auto desktop_boot = dd::tools::boot_and_register_desktop(cfg, add_tool, sources, boot_errors, boot_progress);
     std::set<std::string> core_set{"read_file", "write_file", "edit_file", "list_dir", "run_terminal", "job", "find", "skill_load", "skills_list", "todo"};
     for (const auto& n : disabled_tools) core_set.erase(n);
     deck.arrange(core_set);
@@ -2488,7 +2488,7 @@ int main(int argc, char** argv) {
             } else if (cmd == "/help") {
                 scene.note("enter send · esc / ctrl-c interrupt · ↑↓ history · ctrl-←→ words · pgup/pgdn or wheel scroll (over the tools box: that list) · "
                            "alt-1…4 / F1…F4 / click the border: tabs (ariadne, c++, agents, options) · ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /skin <name> (palette, live)  /verbose quiet|normal|full  /context  /rebase  "
-                           "/resume  /retry (ask the last question again)  /tools [name] (what each tool is for)  /turns N  /plan  /clear (new session)  /learn  /mcp  /<server> [tool] [--help]  /interrupt  /quit\\n"
+                           "/resume  /retry (ask the last question again)  /tools [name] (what each tool is for)  /turns N  /plan  /clear (new session)  /learn  /desktop [status|watch|snapshot]  /mcp  /<server> [tool] [--help]  /interrupt  /quit\\n"
                            "/verbose quiet|normal|full (the deck AND the log)  /log off|error|warn|info|debug|full (the file alone; bare: level, path, counts)");
             } else if (cmd == "/learn") {
                 if (learn_pin) run_cmd("learn", [&] {
@@ -2796,6 +2796,48 @@ int main(int argc, char** argv) {
                     if (!found) { scene.note(serv->cmd + " has no default verb · " + serv->cmd + " lists its tools"); return; }
                     invoke(*serv, def, rest);
                 } else invoke(*serv, "", "");
+            } else if (cmd == "/desktop") {
+                const std::string sub = trim_ws(p.substr(cmd.size()));
+                if (!desktop_boot.config_ok) {
+                    scene.error("desktop config invalid: " + desktop_boot.error);
+                } else if (sub == "watch" || sub == "view" || sub == "viewer") {
+                    std::string verr;
+                    const long pid = desktop_boot.client->launch_viewer(&verr);
+                    if (pid < 0) {
+                        scene.error("desktop viewer: " + verr);
+                    } else {
+                        scene.note("desktop viewer opened (pid " + std::to_string(pid) + ", " +
+                                   (desktop_boot.cfg.viewer_readonly ? "read-only -ViewOnly" : "interactive") +
+                                   " · " + desktop_boot.cfg.vnc_host + ":" + std::to_string(desktop_boot.cfg.vnc_port) + ")");
+                    }
+                } else if (sub == "snapshot") {
+                    run_cmd("desktop snapshot", [&] {
+                        const auto r = desktop_boot.client->call("desktop_snapshot", json_obj(), 5000);
+                        if (!r.ok) {
+                            scene.error("desktop snapshot (" + std::string(dd::desktop::error_code_name(r.code)) +
+                                        "): " + r.error);
+                            return;
+                        }
+                        std::string msg = "desktop snapshot · rev " + std::to_string(r.revision);
+                        if (const Json* cid = json_get(r.data, "capture_id"); cid && cid->type == Json::Num)
+                            msg += " · capture #" + std::to_string(static_cast<long long>(cid->num));
+                        msg += " · " + std::to_string(r.binary.size()) + " PNG bytes";
+                        scene.note(msg);
+                    });
+                } else {
+                    run_cmd("desktop status", [&] {
+                        std::string summary;
+                        const bool ok = desktop_boot.client->health_check(&summary, 2000);
+                        scene.note("desktop: " + (ok ? summary : "offline (" + summary + ")") +
+                                   "\n  socket: " + desktop_boot.cfg.socket_path +
+                                   "\n  tools: " + (desktop_boot.ready ? "11 registered (toolset: desktop)" :
+                                                    desktop_boot.cfg.enabled ? "omitted (daemon offline at boot)" : "disabled (set desktop.enabled: true)") +
+                                   "\n  viewer: " + desktop_boot.cfg.viewer_cmd +
+                                   (desktop_boot.cfg.viewer_readonly ? " -ViewOnly " : " ") +
+                                   desktop_boot.cfg.vnc_host + ":" + std::to_string(desktop_boot.cfg.vnc_port) +
+                                   "  (/desktop watch opens the read-only window)");
+                    });
+                }
             } else if (cmd == "/mcp") {   // what is registered: every server that answered at boot
                 std::string l = "live MCP servers — each drives itself with /<name> [tool] [json]:";
                 if (cmd_servs.empty()) l += " none";
