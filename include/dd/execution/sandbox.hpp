@@ -1,59 +1,124 @@
 #pragma once
-// W9 — OS isolation and capability enforcement. The sandbox module provides
-// restricted execution profiles that control what commands can be run, sets
-// resource limits, and tracks sandbox state in the journal.
+// W9/W15 — real OS process isolation and unified supervised process launcher.
+// Used by both ExecutionCoordinator and the W8/W14 verifier adapters so there
+// is one audited process launch boundary. Reports the exact restrictions
+// enforced by the kernel; when a profile requires isolation that the host
+// cannot establish, execution fails closed (refused=true, spawned=false).
 #include "dd/execution/journal.hpp"
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace dd {
 namespace execution {
 
-// The execution profile: what level of isolation a command runs under.
-enum class ExecutionProfile {
-    Full,        // No restrictions (the default for trusted commands).
-    Restricted,  // Resource limits, no network, no child processes.
-    Sandboxed,   // Full isolation: namespaces, seccomp, resource limits.
+// What level of OS isolation a command must run under.
+enum class ExecutionProfile : std::uint8_t {
+    Full,        // Unsandboxed supervised process (sandboxed is ALWAYS false)
+    Restricted,  // Checked rlimits + no_new_privs + user/net namespaces + Landlock + seccomp-bpf
+    Sandboxed,   // Full isolation: Restricted + mount namespace + sanitized credential-free env
 };
 
-// The result of running a command under a profile.
+const char* execution_profile_name(ExecutionProfile profile);
+
+// Exact kernel restrictions verified in the child BEFORE exec.
+struct SandboxEnforcement {
+    bool rlimits_applied = false;
+    bool no_new_privs = false;
+    bool user_ns = false;
+    bool net_ns = false;
+    bool mount_ns = false;
+    bool landlock = false;
+    bool seccomp = false;
+    bool env_sanitized = false;
+    std::string failure_stage;  // non-empty when enforcement failed before exec
+    int failure_errno = 0;
+};
+
+struct SandboxOptions {
+    long timeout_ms = 60000;                // <= 0 disables wall timeout
+    std::size_t max_output_bytes = 64u << 10;
+    const std::atomic<bool>* cancel = nullptr;
+    std::vector<std::string> extra_rw_paths;  // extra writable dirs under Landlock
+    std::vector<std::string> extra_ro_paths;  // extra readable dirs under Landlock
+    // When true (default), inability to enforce ANY restriction required by
+    // Restricted or Sandboxed refuses execution before exec (fail closed).
+    bool fail_closed = true;
+    // Fault-injection hook for tests: names a primitive to treat as
+    // unavailable ("rlimits", "no_new_privs", "user_ns", "net_ns", "mount_ns",
+    // "landlock", "seccomp"). Empty in production.
+    std::string inject_unavailable;
+    // Optional correlation fields for ProcessStarted journal record.
+    std::string task_id;
+    std::string node_id;
+    std::string graph_revision;
+};
+
+// The result of running a command through the supervised launcher.
 struct SandboxResult {
     bool ok = false;
+    bool spawned = false;           // true only if exec succeeded
+    bool refused = false;           // true when required isolation could not be enforced
+    bool timed_out = false;
+    bool cancelled = false;
     int exit_code = -1;
-    std::string output;
+    std::string output;             // bounded captured stdout+stderr
+    bool output_truncated = false;
     std::string error;
     ExecutionProfile profile = ExecutionProfile::Full;
-    bool sandboxed = false;  // True when the command ran in a sandbox.
+    // True ONLY when every restriction required by `profile` was actually
+    // enforced by the kernel before exec. Always false for Full or on refusal.
+    bool sandboxed = false;
+    SandboxEnforcement enforced;
 };
 
-// Runs a command under the given profile. The profile controls what resource
-// limits are set, whether network access is allowed, and whether child
-// processes are allowed.
-//
-// The workspace is the working directory for the command. The journal (if
-// non-null) is used to record the sandbox state.
+// Probes which isolation primitives the running host kernel permits right now
+// (inside a disposable forked child so the caller process is untouched).
+struct HostIsolationCaps {
+    bool rlimits = false;
+    bool no_new_privs = false;
+    bool user_net_ns = false;
+    bool mount_ns = false;
+    bool landlock = false;
+    bool seccomp = false;
+    int landlock_abi = 0;
+    bool supports(ExecutionProfile p) const {
+        if (p == ExecutionProfile::Full) return true;
+        if (p == ExecutionProfile::Restricted)
+            return rlimits && no_new_privs && user_net_ns && landlock && seccomp;
+        return rlimits && no_new_privs && user_net_ns && mount_ns && landlock && seccomp;
+    }
+};
+
+HostIsolationCaps probe_host_isolation();
+
+// Supervised process launcher with full options.
+SandboxResult run_sandboxed(const std::string& workspace,
+                            const std::string& cmd,
+                            ExecutionProfile profile,
+                            const SandboxOptions& opt,
+                            Journal* journal = nullptr);
+
+// Convenience overload with default SandboxOptions.
 SandboxResult run_sandboxed(const std::string& workspace,
                             const std::string& cmd,
                             ExecutionProfile profile,
                             Journal* journal = nullptr);
 
-// Checks whether the current process is running in a sandbox. Returns true
-// when the process is running under a restricted profile (e.g., when it was
-// started by run_sandboxed with a Restricted or Sandboxed profile).
+// Checks /proc/self/status for active NoNewPrivs + Seccomp filter mode.
 bool is_sandboxed();
 
-// Sets the resource limits for the current process. This is called by
-// run_sandboxed before executing the command. The limits are:
-// - RLIMIT_AS: maximum address space (memory)
-// - RLIMIT_CPU: maximum CPU time
-// - RLIMIT_NPROC: maximum number of processes
-// - RLIMIT_NOFILE: maximum number of open files
-void set_resource_limits(ExecutionProfile profile);
+// Checked resource-limit enforcement (clamped to current hard limits so
+// lowering limits never fails with EPERM). Returns true only if every limit
+// succeeded; sets err_out on failure.
+bool set_resource_limits(ExecutionProfile profile, int* err_out = nullptr);
 
-// Blocks network access for the current process. This is called by
-// run_sandboxed when the profile is Restricted or Sandboxed.
-void block_network();
+// Attempts to isolate the current process's network via user+network namespace.
+// Returns true only when unshare actually succeeded; sets err_out on failure.
+bool block_network(int* err_out = nullptr);
 
 }  // namespace execution
 }  // namespace dd

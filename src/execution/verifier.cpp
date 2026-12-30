@@ -1,234 +1,27 @@
-// W8/W14 — independent verification adapters and commit gate.
+// W8/W14/W15 — independent verification adapters and commit gate. Command
+// checks execute through the single unified supervised process launcher in
+// dd/execution/sandbox.hpp (never raw std::system()).
 #include "dd/execution/verifier.hpp"
+#include "dd/execution/sandbox.hpp"
 
 #include <cerrno>
-#include <chrono>
 #include <cmath>
-#include <csignal>
 #include <cstdlib>
-#include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
-#include <poll.h>
 #include <sstream>
-#include <sys/wait.h>
-#include <unistd.h>
 
 namespace dd {
 namespace execution {
 
 namespace {
 
-constexpr std::size_t kMaxCaptureBytes = 64u << 10;
-constexpr long kDefaultTimeoutMs = 60000;
-
-struct CmdOutcome {
-    bool spawned = false;
-    bool timed_out = false;
-    int exit_code = -1;
-    std::string output;
-    std::string spawn_error;
-};
-
-// Bounded POSIX subprocess runner (no std::system()): forks into its own
-// process group, chdirs into `workspace` (failing explicitly if chdir fails),
-// captures combined stdout+stderr up to kMaxCaptureBytes, and enforces a
-// wall-clock timeout with SIGTERM -> SIGKILL to the process group.
-CmdOutcome run_supervised_cmd(const std::string& workspace, const std::string& cmd,
-                              long timeout_ms = kDefaultTimeoutMs) {
-    CmdOutcome out;
-    if (cmd.empty()) {
-        out.spawn_error = "empty command";
-        return out;
-    }
-    if (!workspace.empty()) {
-        std::error_code ec;
-        if (!std::filesystem::is_directory(workspace, ec)) {
-            out.spawn_error = "workspace does not exist or is not a directory: " + workspace;
-            return out;
-        }
-    }
-
-    int pipefd[2];
-    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
-        out.spawn_error = std::string("pipe2 failed: ") + std::strerror(errno);
-        return out;
-    }
-    int errpipe[2];
-    if (::pipe2(errpipe, O_CLOEXEC) != 0) {
-        ::close(pipefd[0]);
-        ::close(pipefd[1]);
-        out.spawn_error = std::string("pipe2 failed: ") + std::strerror(errno);
-        return out;
-    }
-
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        const int e = errno;
-        ::close(pipefd[0]);
-        ::close(pipefd[1]);
-        ::close(errpipe[0]);
-        ::close(errpipe[1]);
-        out.spawn_error = std::string("fork failed: ") + std::strerror(e);
-        return out;
-    }
-
-    if (pid == 0) {
-        // Child process.
-        ::close(pipefd[0]);
-        ::close(errpipe[0]);
-        (void)::setpgid(0, 0);
-        if (::dup2(pipefd[1], STDOUT_FILENO) < 0 || ::dup2(pipefd[1], STDERR_FILENO) < 0) {
-            const int e = errno;
-            (void)::write(errpipe[1], &e, sizeof(e));
-            ::_exit(127);
-        }
-        ::close(pipefd[1]);
-
-        if (!workspace.empty() && ::chdir(workspace.c_str()) != 0) {
-            const int e = errno;
-            (void)::write(errpipe[1], &e, sizeof(e));
-            ::_exit(127);
-        }
-
-        // Redirect stdin from /dev/null so checks never block on TTY input.
-        const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (devnull >= 0) {
-            (void)::dup2(devnull, STDIN_FILENO);
-            if (devnull > STDERR_FILENO) ::close(devnull);
-        }
-
-        ::execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char*>(nullptr));
-        const int e = errno;
-        (void)::write(errpipe[1], &e, sizeof(e));
-        ::_exit(127);
-    }
-
-    // Parent process.
-    ::close(pipefd[1]);
-    ::close(errpipe[1]);
-
-    // Check whether child failed before exec (chdir/dup2/execl).
-    int child_errno = 0;
-    const ssize_t er = ::read(errpipe[0], &child_errno, sizeof(child_errno));
-    ::close(errpipe[0]);
-
-    // Drain stdout+stderr with non-blocking poll up to timeout_ms.
-    const int flags = ::fcntl(pipefd[0], F_GETFL, 0);
-    if (flags >= 0) (void)::fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    char buf[4096];
-    bool eof = false;
-    bool truncated = false;
-    while (!eof) {
-        const auto now = std::chrono::steady_clock::now();
-        int wait_ms = 50;
-        if (timeout_ms > 0) {
-            if (now >= deadline) {
-                out.timed_out = true;
-                ::kill(-pid, SIGTERM);
-                break;
-            }
-            const auto rem =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            wait_ms = static_cast<int>(rem < 50 ? rem : 50);
-        }
-        struct pollfd pfd { pipefd[0], POLLIN | POLLHUP | POLLERR, 0 };
-        const int pr = ::poll(&pfd, 1, wait_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pr == 0) {
-            int st = 0;
-            if (::waitpid(pid, &st, WNOHANG) == pid) {
-                // Drain any buffered pipe bytes then finish.
-                for (;;) {
-                    const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
-                    if (n <= 0) break;
-                    if (out.output.size() < kMaxCaptureBytes) {
-                        const std::size_t take =
-                            std::min<std::size_t>(static_cast<std::size_t>(n),
-                                                  kMaxCaptureBytes - out.output.size());
-                        out.output.append(buf, take);
-                        if (take < static_cast<std::size_t>(n)) truncated = true;
-                    } else {
-                        truncated = true;
-                    }
-                }
-                ::close(pipefd[0]);
-                if (er == static_cast<ssize_t>(sizeof(child_errno)) && child_errno != 0) {
-                    out.spawn_error =
-                        std::string("exec/chdir failed: ") + std::strerror(child_errno);
-                    return out;
-                }
-                out.spawned = true;
-                if (WIFEXITED(st)) out.exit_code = WEXITSTATUS(st);
-                else if (WIFSIGNALED(st)) out.exit_code = 128 + WTERMSIG(st);
-                if (truncated) out.output += "\n[output truncated]";
-                return out;
-            }
-            continue;
-        }
-        for (;;) {
-            const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
-            if (n > 0) {
-                if (out.output.size() < kMaxCaptureBytes) {
-                    const std::size_t take =
-                        std::min<std::size_t>(static_cast<std::size_t>(n),
-                                              kMaxCaptureBytes - out.output.size());
-                    out.output.append(buf, take);
-                    if (take < static_cast<std::size_t>(n)) truncated = true;
-                } else {
-                    truncated = true;
-                }
-            } else if (n == 0) {
-                eof = true;
-                break;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            } else if (errno == EINTR) {
-                continue;
-            } else {
-                eof = true;
-                break;
-            }
-        }
-    }
-    ::close(pipefd[0]);
-
-    int status = 0;
-    if (out.timed_out) {
-        // Brief grace period after SIGTERM, then SIGKILL the process group.
-        bool reaped = false;
-        for (int i = 0; i < 10; ++i) {
-            if (::waitpid(pid, &status, WNOHANG) == pid) {
-                reaped = true;
-                break;
-            }
-            ::usleep(20000);
-        }
-        if (!reaped) {
-            ::kill(-pid, SIGKILL);
-            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        }
-    } else {
-        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    }
-
-    if (er == static_cast<ssize_t>(sizeof(child_errno)) && child_errno != 0) {
-        out.spawn_error = std::string("exec/chdir failed: ") + std::strerror(child_errno);
-        return out;
-    }
-
-    out.spawned = true;
-    if (WIFEXITED(status)) out.exit_code = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status)) out.exit_code = 128 + WTERMSIG(status);
-    if (truncated) out.output += "\n[output truncated]";
-    return out;
+SandboxResult run_verifier_cmd(const std::string& workspace, const std::string& cmd,
+                               ExecutionProfile profile = ExecutionProfile::Full) {
+    SandboxOptions opt;
+    opt.timeout_ms = 60000;
+    opt.max_output_bytes = 64u << 10;
+    return run_sandboxed(workspace, cmd, profile, opt, nullptr);
 }
 
 std::string excerpt(const std::string& s, std::size_t max_chars = 240) {
@@ -299,9 +92,9 @@ bool tool_result_has_error(const core::Json& payload, std::string* why) {
 VerifyResult build_verifier(const std::string& workspace,
                             const std::string& build_command) {
     VerifyResult r;
-    const CmdOutcome c = run_supervised_cmd(workspace, build_command);
+    const SandboxResult c = run_verifier_cmd(workspace, build_command);
     if (!c.spawned) {
-        r.reason = "build could not run: " + c.spawn_error;
+        r.reason = "build could not run: " + c.error;
         r.evidence = r.reason;
         return r;
     }
@@ -325,9 +118,9 @@ VerifyResult build_verifier(const std::string& workspace,
 VerifyResult test_verifier(const std::string& workspace,
                            const std::string& test_command) {
     VerifyResult r;
-    const CmdOutcome c = run_supervised_cmd(workspace, test_command);
+    const SandboxResult c = run_verifier_cmd(workspace, test_command);
     if (!c.spawned) {
-        r.reason = "test could not run: " + c.spawn_error;
+        r.reason = "test could not run: " + c.error;
         r.evidence = r.reason;
         return r;
     }
@@ -352,9 +145,9 @@ VerifyResult runtime_verifier(const std::string& workspace,
                               const std::string& runtime_command,
                               const std::string& expected_pattern) {
     VerifyResult r;
-    const CmdOutcome c = run_supervised_cmd(workspace, runtime_command);
+    const SandboxResult c = run_verifier_cmd(workspace, runtime_command);
     if (!c.spawned) {
-        r.reason = "runtime command could not run: " + c.spawn_error;
+        r.reason = "runtime command could not run: " + c.error;
         r.evidence = r.reason;
         return r;
     }
@@ -440,9 +233,9 @@ VerifyResult invariant_verifier(const std::string& invariant, const std::string&
         r.evidence = r.ok ? ("value in range: " + arg) : ("value out of range: " + arg);
         if (!r.ok) r.reason = r.evidence;
     } else if (kind == "command_succeeds") {
-        const CmdOutcome c = run_supervised_cmd(workspace, arg);
+        const SandboxResult c = run_verifier_cmd(workspace, arg);
         if (!c.spawned) {
-            r.reason = "command could not run: " + c.spawn_error;
+            r.reason = "command could not run: " + c.error;
             r.evidence = r.reason;
             return r;
         }

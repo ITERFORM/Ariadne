@@ -276,7 +276,8 @@ bool scope_covers(const CapabilityGrant& grant, const std::string& capability,
 
     if (capability_is(capability, "process.spawn")) {
         const bool scope_is_path =
-            grant.resource_scope[0] == '/' || grant.resource_scope[0] == '~';
+            grant.resource_scope[0] == '/' || grant.resource_scope[0] == '~' ||
+            grant.resource_scope.find('/') != std::string::npos;
         if (scope_is_path) {
             const std::string root = canonical_containment_path(grant.resource_scope);
             if (root.empty()) return false;

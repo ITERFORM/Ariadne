@@ -8,6 +8,7 @@
 #include "dd/core/logbook.hpp"
 #include "dd/execution/artifact.hpp"
 #include "dd/execution/journal.hpp"
+#include "dd/execution/sandbox.hpp"
 #include "dd/execution/scheduler.hpp"
 #include "dd/execution/validate.hpp"
 #include "dd/execution/verifier.hpp"
@@ -36,6 +37,62 @@ std::uint64_t now_ns() {
 std::string error_json(const std::string& msg) {
     core::Json o = core::json_obj();
     core::obj_set(o, "error", core::json_str(msg));
+    return core::json_dump(o);
+}
+
+// W15: determine the effective OS isolation profile for a process operation.
+// Returns the strictest profile required by either CoordinatorOptions or the
+// authorizing grant ("process.spawn:sandboxed" > "process.spawn:restricted" >
+// bare "process.spawn"). If ANY grant requires Sandboxed/Restricted and no
+// bare/unrestricted grant covers it, that stricter profile is enforced.
+ExecutionProfile required_process_profile(const std::vector<CapabilityGrant>& grants,
+                                          ExecutionProfile configured_floor) {
+    ExecutionProfile eff = configured_floor;
+    bool saw_full = false;
+    bool saw_restricted = false;
+    bool saw_sandboxed = false;
+    for (const auto& gr : grants) {
+        if (gr.capability == "process.spawn" || gr.capability == "process.spawn:full")
+            saw_full = true;
+        else if (gr.capability == "process.spawn:restricted")
+            saw_restricted = true;
+        else if (gr.capability == "process.spawn:sandboxed")
+            saw_sandboxed = true;
+    }
+    if (!saw_full) {
+        if (saw_sandboxed && eff != ExecutionProfile::Sandboxed)
+            eff = ExecutionProfile::Sandboxed;
+        else if (saw_restricted && eff == ExecutionProfile::Full)
+            eff = ExecutionProfile::Restricted;
+    }
+    return eff;
+}
+
+std::string sandbox_result_json(const std::string& cmd, const SandboxResult& sr) {
+    core::Json o = core::json_obj();
+    core::obj_set(o, "cmd", core::json_str(cmd));
+    core::obj_set(o, "profile", core::json_str(execution_profile_name(sr.profile)));
+    core::obj_set(o, "sandboxed", core::json_bool(sr.sandboxed));
+    core::Json enf = core::json_obj();
+    core::obj_set(enf, "rlimits", core::json_bool(sr.enforced.rlimits_applied));
+    core::obj_set(enf, "no_new_privs", core::json_bool(sr.enforced.no_new_privs));
+    core::obj_set(enf, "user_ns", core::json_bool(sr.enforced.user_ns));
+    core::obj_set(enf, "net_ns", core::json_bool(sr.enforced.net_ns));
+    core::obj_set(enf, "mount_ns", core::json_bool(sr.enforced.mount_ns));
+    core::obj_set(enf, "landlock", core::json_bool(sr.enforced.landlock));
+    core::obj_set(enf, "seccomp", core::json_bool(sr.enforced.seccomp));
+    core::obj_set(enf, "env_sanitized", core::json_bool(sr.enforced.env_sanitized));
+    core::obj_set(o, "enforced", enf);
+    if (sr.refused || !sr.spawned || sr.timed_out || sr.cancelled) {
+        core::obj_set(o, "error",
+                      core::json_str(sr.error.empty() ? "sandbox execution failed" : sr.error));
+        if (!sr.output.empty()) core::obj_set(o, "stdout", core::json_str(sr.output));
+        return core::json_dump(o);
+    }
+    core::obj_set(o, "exit", core::json_num(static_cast<double>(sr.exit_code)));
+    core::obj_set(o, "stdout", core::json_str(sr.output));
+    if (sr.output_truncated) core::obj_set(o, "truncated", core::json_bool(true));
+    if (!sr.error.empty()) core::obj_set(o, "error", core::json_str(sr.error));
     return core::json_dump(o);
 }
 
@@ -318,9 +375,40 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     opt.gate = opt_.gate;
     opt.grant_usage = opt_.grant_usage;
 
-    OperationExecutor exec = [this, &store, &vg](const OperationSpec& op) -> OperationOutcome {
+    const ExecutionProfile proc_profile =
+        required_process_profile(vg.graph.task.grants, opt_.process_profile);
+
+    OperationExecutor exec = [this, &store, &vg, journal_ptr,
+                              proc_profile](const OperationSpec& op) -> OperationOutcome {
         OperationOutcome out;
-        std::string raw = registry_->dispatch(op.tool, op.arguments);
+        std::string raw;
+
+        // W15: when a run_terminal call requires Restricted/Sandboxed OS
+        // isolation (via CoordinatorOptions or a profiled process.spawn:*
+        // grant), execute it through the unified run_sandboxed() launcher so
+        // real kernel policies are enforced and unavailable isolation fails
+        // closed.
+        const bool isolate_terminal =
+            (op.tool == "run_terminal" && proc_profile != ExecutionProfile::Full);
+        if (isolate_terminal) {
+            std::string cmd;
+            if (op.arguments.type == core::Json::Obj) {
+                if (const core::Json* c = core::json_get(op.arguments, "command");
+                    c && c->type == core::Json::Str)
+                    cmd = c->str;
+                else if (const core::Json* c2 = core::json_get(op.arguments, "cmd");
+                         c2 && c2->type == core::Json::Str)
+                    cmd = c2->str;
+            }
+            SandboxOptions sopt = opt_.sandbox_options;
+            sopt.task_id = vg.graph.task.id;
+            sopt.graph_revision = vg.graph.revision;
+            const SandboxResult sr =
+                run_sandboxed(vg.graph.task.workspace, cmd, proc_profile, sopt, journal_ptr);
+            raw = sandbox_result_json(cmd, sr);
+        } else {
+            raw = registry_->dispatch(op.tool, op.arguments);
+        }
         // W14: distinguish transport/dispatch success from tool-level success.
         // ToolRegistry::dispatch() returns valid JSON for handler errors too
         // (e.g. {"error":"permission denied"}, ok:false, non-zero exit), so

@@ -18,6 +18,7 @@
 #include "dd/core/json.hpp"
 #include "dd/core/message.hpp"
 #include "dd/execution/graph.hpp"
+#include "dd/execution/sandbox.hpp"
 #include "dd/execution/scheduler.hpp"
 #include "dd/execution/validate.hpp"
 #include "dd/tools/contract.hpp"
@@ -66,6 +67,13 @@ struct CoordinatorOptions {
     // W10: bounded resource-aware scheduling passed through to the Scheduler.
     // May only clamp max_parallel down; see ResourceGate.
     ResourceGate gate;
+    // W15: minimum OS isolation profile for run_terminal process execution.
+    // A profiled grant ("process.spawn:restricted" or "process.spawn:sandboxed")
+    // also elevates to that profile automatically; when isolation is required
+    // and cannot be enforced by the host, execution fails closed.
+    ExecutionProfile process_profile = ExecutionProfile::Full;
+    // Optional sandbox options override (timeout, max output, fault injection).
+    SandboxOptions sandbox_options;
 };
 
 struct CoordinationResult {

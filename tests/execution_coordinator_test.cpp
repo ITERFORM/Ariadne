@@ -491,11 +491,13 @@ static void test_w14_handler_error_not_committed() {
     for (const auto& e : std::filesystem::directory_iterator(jroot))
         if (e.is_directory()) task_dirs.push_back(e.path().filename());
     CHECK(task_dirs.size() == 1);
-    const TraceReport tr = correlate(jroot + "/" + task_dirs[0], task_dirs[0]);
-    CHECK(tr.found && tr.operations.size() == 1);
-    CHECK(!tr.operations[0].ok);
-    CHECK(!tr.operations[0].verified);
-    CHECK(tr.operations[0].terminal == "failed");
+    if (task_dirs.size() == 1) {
+        const TraceReport tr = correlate(jroot + "/" + task_dirs[0], task_dirs[0]);
+        CHECK(tr.found && tr.operations.size() == 1);
+        CHECK(!tr.operations[0].ok);
+        CHECK(!tr.operations[0].verified);
+        CHECK(tr.operations[0].terminal == "failed");
+    }
 }
 
 static void test_w14_write_file_verified_on_disk() {
@@ -533,6 +535,74 @@ static void test_w14_write_file_verified_on_disk() {
     CHECK(tr.operations[0].terminal == "failed");
 }
 
+// ---- W15: coordinator routes profiled run_terminal through run_sandboxed ----
+
+static void test_w15_sandboxed_grant_enforced_and_fails_closed() {
+    const std::string ws = fresh_dir("ws_w15");
+    const std::string jroot = fresh_dir("jr_w15");
+    const std::string marker = ws + "/must_not_run.txt";
+
+    ToolRegistry reg;
+    int legacy_handler_called = 0;
+    ToolEntry entry;
+    entry.name = "run_terminal";
+    core::Json params = core::json_obj();
+    core::Json props = core::json_obj();
+    core::Json cmd_s = core::json_obj();
+    core::obj_set(cmd_s, "type", core::json_str("string"));
+    core::obj_set(props, "command", cmd_s);
+    core::obj_set(params, "type", core::json_str("object"));
+    core::obj_set(params, "properties", props);
+    core::Json req = core::json_arr();
+    core::arr_push(req, core::json_str("command"));
+    core::obj_set(params, "required", req);
+    core::Json schema = core::json_obj();
+    core::obj_set(schema, "description", core::json_str("run shell"));
+    core::obj_set(schema, "parameters", params);
+    entry.schema = schema;
+    entry.handler = [&legacy_handler_called](const core::Json&) {
+        ++legacy_handler_called;
+        return std::string(R"({"exit":0,"stdout":"bypassed"})");
+    };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    // Profiled grant requires Sandboxed OS isolation; simulate seccomp unavailable.
+    opt.grants = {CapabilityGrant{"process.spawn:sandboxed", ws, "operator", 0, 0}};
+    opt.sandbox_options.inject_unavailable = "seccomp";
+    ExecutionCoordinator coord(&reg, opt);
+
+    core::ToolCall tc;
+    tc.id = "c_sh";
+    tc.name = "run_terminal";
+    core::Json args = core::json_obj();
+    core::obj_set(args, "command", core::json_str("echo bad > \"" + marker + "\""));
+    tc.arguments = core::json_dump(args);
+
+    const auto r = coord.run({tc});
+    CHECK(r.handled);
+    CHECK(legacy_handler_called == 0);  // routed through run_sandboxed, never unsandboxed handler
+    CHECK(!std::filesystem::exists(marker));  // refused before exec
+    CHECK(r.results.size() == 1);
+    CHECK(r.results[0].find("isolation refused") != std::string::npos);
+    CHECK(r.results[0].find("\"sandboxed\":false") != std::string::npos);
+
+    std::vector<std::string> task_dirs;
+    for (const auto& e : std::filesystem::directory_iterator(jroot))
+        if (e.is_directory()) task_dirs.push_back(e.path().filename());
+    CHECK(task_dirs.size() == 1);
+    if (task_dirs.size() == 1) {
+        const TraceReport tr = correlate(jroot + "/" + task_dirs[0], task_dirs[0]);
+        CHECK(tr.found && tr.operations.size() == 1);
+        CHECK(!tr.operations[0].ok);
+        CHECK(!tr.operations[0].verified);
+        CHECK(tr.operations[0].terminal == "failed");
+    }
+}
+
 int main() {
     test_disabled_declines();
     test_unclassified_declines();
@@ -545,6 +615,7 @@ int main() {
     test_pre_vetoed_skips_veto_fn();
     test_w14_handler_error_not_committed();
     test_w14_write_file_verified_on_disk();
+    test_w15_sandboxed_grant_enforced_and_fails_closed();
 
     if (failures == 0) {
         std::cout << "execution_coordinator_test: all checks passed\n";

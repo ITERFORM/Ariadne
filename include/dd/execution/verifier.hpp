@@ -6,6 +6,7 @@
 // node may move from Verifying to Verified/Committed.
 #include "dd/core/json.hpp"
 #include "dd/execution/graph.hpp"
+#include "dd/execution/sandbox.hpp"
 
 #include <string>
 #include <vector>
