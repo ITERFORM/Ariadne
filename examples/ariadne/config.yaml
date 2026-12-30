@@ -147,6 +147,7 @@ context:
   payload_tape: true       # render once, append only; false renders every call from scratch
   reasoning_window: 3      # newest reasoning blocks kept at an epoch start
   tool_group_ttl: 8        # newest tool exchanges kept whole at an epoch start
+  image_window: 4          # newest image messages kept at an epoch start (< 0 keeps all; never dropped mid-epoch)
 
 # Rebase from retrieval at the fast-layer watermarks (server tokens, both slots).
 # The mark is clamped to the server's real window (/props n_ctx) minus a sixteenth.

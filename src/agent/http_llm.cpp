@@ -434,26 +434,26 @@ Json HttpLLM::body(const std::vector<core::Message>& messages, const Json& tools
     // so this costs one scan over an already-valid list.
     std::vector<core::Message> wire = messages;
 
-    // The wire's image window: only the last kImageWindow image-bearing
-    // messages ship their payloads. Older ones keep their text and the image
-    // NAMES (the digest sits in the tool result's text, written there by the
-    // handler) — so an old picture reads as "there was an image here" rather
-    // than silently vanishing, and a long transcript never ships one b64 blob
-    // after another. The file on disk plus its digest is the recovery path:
-    // the agent can re-view_image and get the same digest back.
-    {
-        constexpr int kImageWindow = 4;
-        int kept = 0;
-        for (auto it = wire.rbegin(); it != wire.rend(); ++it) {
-            if (it->images.empty()) continue;
-            if (kept >= kImageWindow) {
-                it->images.clear();
-                it->content += "\n(image payload dropped: outside the wire's last-4-image window)";
-            } else {
-                ++kept;
-            }
-        }
-    }
+    // Prefix-cache invariant: HttpLLM::body() MUST NOT retroactively strip or
+    // rewrite earlier messages' images on the wire. A sliding per-request image
+    // window mutates message (N - k) every time a new screenshot/image arrives,
+    // which shatters the append-only tape prefix and forces hybrid/recurrent KV
+    // servers (Limbo/llama-server) into a 0% cache reset and full re-prefill on
+    // every single screenshot even with zero memory pressure.
+    //
+    // Image windowing therefore runs ONCE per epoch at epoch start / rebase in
+    // dd::context::Renderer::epoch() (context.image_window), right beside
+    // reasoning_window and tool_group_ttl. Within an epoch every appended image
+    // stays untouched on the tape so every subsequent request hits 99.9% KV
+    // reuse ("via the slot's own tape, continued"); when real context pressure
+    // reaches the watermark, TapeEngine rebases and Renderer::epoch() trims
+    // older image payloads cleanly at the new epoch boundary.
+    //
+    // Do NOT re-introduce a sliding per-request image dropper here.
+    //
+    //
+    //
+    //
 
     core::collapse_system_messages(wire);
     Json msgs = core::json_arr();

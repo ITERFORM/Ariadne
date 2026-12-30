@@ -214,7 +214,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
     // 2. desktop_snapshot (read-only + multimodal PNG transport)
     add("desktop_snapshot",
         make_schema(
-            "Observe Ariadne's isolated desktop: refresh the i3 window tree and capture a real PNG screenshot delivered to vision as an image part. Returns revision, capture_id, screen_width, screen_height, windows, and focus for grounded clicks/drags/scrolls.",
+            "Observe Ariadne's isolated desktop: refresh the i3 window tree and capture a real PNG screenshot delivered to vision as an image part. Returns revision, capture_id, screen_width, screen_height, windows, and focus for grounded clicks/drags/scrolls. For pixel-accurate clicking or dragging (boards, buttons, canvases), call desktop_screenshot(grid=true) to see exact labeled screen coordinates instead of guessing.",
             {}),
         read_contract(),
         make_verb_handler(client, "desktop_snapshot", false, true));
@@ -240,7 +240,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
     // 5. desktop_click (freshness-grounded; dual screen-absolute or window-relative)
     add("desktop_click",
         make_schema(
-            "Click via native XTEST at EITHER screen-absolute coordinates (x, y from desktop_snapshot/desktop_screenshot) OR window-relative offsets (window_id|title + dx, dy). Requires fresh capture_id and revision. Reply includes exact root_x, root_y clicked.",
+            "Click via native XTEST at EITHER screen-absolute coordinates (x, y from desktop_screenshot(grid=true) or desktop_find) OR window-relative offsets (window_id|title + dx, dy). Requires fresh capture_id and revision. Reply includes exact root_x, root_y clicked; use desktop_detect_change to verify the UI responded.",
             {{"window_id", jsp(int_prop("window id from desktop_snapshot (window-relative mode)"))},
              {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
              {"dx", jsp(int_prop("window-relative x offset in pixels"))},
@@ -258,7 +258,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
     // 6. desktop_drag (freshness-grounded smooth drag-and-drop)
     add("desktop_drag",
         make_schema(
-            "Drag-and-drop via smooth interpolated XTEST pointer motion (e.g. chess pieces, sliders, files). Provide EITHER screen coordinates (x1, y1, x2, y2) OR window-relative offsets (window_id|title + dx1, dy1, dx2, dy2). Requires fresh capture_id and revision.",
+            "Drag-and-drop via smooth interpolated XTEST pointer motion (e.g. chess pieces, sliders, files). Provide EITHER screen coordinates (x1, y1, x2, y2 from desktop_screenshot(grid=true)) OR window-relative offsets (window_id|title + dx1, dy1, dx2, dy2). Requires fresh capture_id and revision; verify the move landed with desktop_detect_change.",
             {{"window_id", jsp(int_prop("window id from desktop_snapshot (window-relative mode)"))},
              {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
              {"x1", jsp(int_prop("screen-absolute start x"))},

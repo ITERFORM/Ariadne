@@ -1679,6 +1679,69 @@ int main() {
         chk(!threw && cut.find(Renderer::kResultCut) != std::string::npos, "render: a 30-digit line prefix in a cut read does not throw");
     }
 
+    // ---- prefix-cache stability with >4 images: HttpLLM::body() never mutates earlier images mid-epoch;
+    //      Renderer::epoch() trims older images cleanly ONLY at epoch boundaries ----
+    {
+        auto make_img = [](int idx) {
+            core::ImageRef ir;
+            ir.digest = "deadbeef0000000" + std::to_string(idx);
+            ir.mime = "image/png";
+            ir.b64 = std::string(64, static_cast<char>('A' + (idx % 26)));
+            return ir;
+        };
+
+        agent::HttpLLM llm;
+        llm.model = "test-vlm";
+        std::vector<Message> msgs;
+        {
+            Message sys;
+            sys.role = "system";
+            sys.content = "sys";
+            msgs.push_back(std::move(sys));
+        }
+        auto push_shot = [&](int idx) {
+            msgs.push_back(assistant_calls(idx, "desktop_snapshot", "", ""));
+            Message t = tool_result(idx, R"({"capture_id":)" + std::to_string(idx) + "}");
+            t.images.push_back(make_img(idx));
+            msgs.push_back(std::move(t));
+        };
+
+        // 4 images first -> snapshot serialized messages[0..8]
+        for (int i = 1; i <= 4; ++i) push_shot(i);
+        const Json body4 = llm.body(msgs, core::json_arr());
+        const Json* m4 = core::json_get(body4, "messages");
+        chk(m4 && m4->type == Json::Arr && m4->arr.size() == 9, "image prefix: 4-shot body has 9 messages");
+
+        // Append 5th and 6th screenshots -> earlier messages[0..8] MUST remain byte-for-byte identical!
+        push_shot(5);
+        push_shot(6);
+        const Json body6 = llm.body(msgs, core::json_arr());
+        const Json* m6 = core::json_get(body6, "messages");
+        bool prefix_identical = m4 && m6 && m6->type == Json::Arr && m6->arr.size() == 13;
+        for (size_t i = 0; prefix_identical && i < m4->arr.size(); ++i)
+            prefix_identical = (core::json_dump(*m4->arr[i]) == core::json_dump(*m6->arr[i]));
+        chk(prefix_identical, "image prefix: appending 5th/6th screenshot keeps messages[0..8] byte-identical (no mid-epoch KV reset)");
+
+        // Epoch boundary (Renderer::epoch) enforces image_window cleanly once per epoch
+        RenderPolicy pol;
+        pol.image_window = 2;
+        Renderer rd(pol, [] { return true; }, nullptr, nullptr);
+        std::vector<ItemPtr> items;
+        for (size_t i = 1; i < msgs.size(); ++i) {
+            auto it = std::make_shared<Item>();
+            it->msg = msgs[i];
+            items.push_back(std::move(it));
+        }
+        auto ep = rd.epoch(items, 0, "");
+        int with_img = 0, dropped_note = 0;
+        for (const auto& m : ep.rendered) {
+            if (!m.images.empty()) ++with_img;
+            if (m.content.find("image payload dropped at epoch boundary") != std::string::npos) ++dropped_note;
+        }
+        chk(with_img == 2 && dropped_note == 4,
+            "image epoch: Renderer::epoch keeps newest image_window (2) and drops older 4 at epoch boundary");
+    }
+
     if (g_fail) std::printf("%d FAILED\n", g_fail);
     else std::printf("all context tests passed\n");
     return g_fail ? 1 : 0;

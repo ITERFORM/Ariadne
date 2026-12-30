@@ -393,6 +393,20 @@ Renderer::Epoch Renderer::epoch(const std::vector<ItemPtr>& items, long current,
         }
     }
 
+    // Images past their window: dropped ONLY at epoch start / rebase (never mid-epoch
+    // on the wire, or every new screenshot would mutate an earlier message and trigger
+    // a 0% KV-cache reset).
+    if (p_.image_window >= 0) {
+        int fresh = 0;
+        for (size_t i = work.size(); i-- > 0;) {
+            Message& m = work[i].m;
+            if (m.images.empty()) continue;
+            if (fresh < p_.image_window) { ++fresh; continue; }
+            m.images.clear();
+            m.content += "\n(image payload dropped at epoch boundary: outside image_window)";
+        }
+    }
+
     // this turn's thinking is new at an epoch start
     bool after = false;
     for (auto& w : work) {

@@ -241,6 +241,7 @@ static Json build_context(const Json& raw, const std::string& path, ProblemVec& 
     std::vector<Field> fs = {
         {"reasoning_window", K_INT, "int", json_num(2), nullptr},
         {"tool_group_ttl", K_INT, "int", json_num(3), nullptr},
+        {"image_window", K_INT, "int", json_num(4), nullptr},
         {"payload_tape", K_BOOL, "bool", json_bool(true), nullptr},
     };
     return build_generic(raw, fs, path, probs, nullptr);

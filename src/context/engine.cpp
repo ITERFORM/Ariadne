@@ -47,11 +47,11 @@ std::string thousands(long v) {
     return v < 0 ? "-" + o : o;
 }
 
-// chars/4 of what a message puts on the wire
+// chars/4 of what a message puts on the wire (images cost ~1024 vision tokens each)
 long est_tokens(const Item& it) {
     size_t c = it.msg.content.size() + it.msg.reasoning.size() + 16;
     for (const auto& tc : it.msg.tool_calls) c += tc.name.size() + tc.arguments.size() + 24;
-    return static_cast<long>(c / 4);
+    return static_cast<long>(c / 4) + static_cast<long>(it.msg.images.size()) * 1024L;
 }
 
 long index_of(const std::vector<ItemPtr>& v, const ItemPtr& p) {
@@ -831,7 +831,7 @@ void TapeEngine::on_call(const agent::CallStats& st) {
         // the server counts the tools array too: so must the estimate it is compared to
         size_t chars = system_.size() + core::json_dump(deck_.definitions()).size();
         for (const auto& m : tape_.payload()) {
-            chars += m.content.size() + m.reasoning.size() + 16;
+            chars += m.content.size() + m.reasoning.size() + 16 + m.images.size() * 4096;
             for (const auto& tc : m.tool_calls) chars += tc.name.size() + tc.arguments.size() + 24;
         }
         render_.note_ratio(st.prompt_tokens, static_cast<long>(chars / 4));
@@ -910,7 +910,7 @@ void TapeEngine::on_assistant(const Message& m) {
 
 void TapeEngine::on_tool_results(const std::vector<Message>& results) {
     for (const auto& r : results) {
-        tool_chars_ += r.content.size();
+        tool_chars_ += r.content.size() + r.images.size() * 4096;
         session_->append(r);
         if (router_)
             for (const auto& c : pending_calls_)
