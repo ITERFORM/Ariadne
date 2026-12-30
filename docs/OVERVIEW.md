@@ -69,8 +69,9 @@ measurements themselves live in `README.md` §8.
 
 | Page | What it holds |
 |---|---|
-| [README.md](../README.md) | the full tour: architecture, measurements, boundaries, configuration |
-| [ENGINEERING_README.md](../ENGINEERING_README.md) | the engineering thesis, execution model, invariants |
+| [README.md](../README.md) | the unified architecture & engineering reference: execution fabric, context tape, desktop, measurements, boundaries, configuration |
+| [docs/ADR-EXECUTION-FABRIC.md](ADR-EXECUTION-FABRIC.md) | execution fabric architecture decisions and invariants |
+| [docs/ACCEPTANCE-CORPUS.md](ACCEPTANCE-CORPUS.md) | acceptance cases and regression corpus |
 | [docs/KNOWLEDGE.md](KNOWLEDGE.md) | the retrieval path in detail |
 | [docs/LEARN.md](LEARN.md) | the learning journal and skill lifecycle |
 | [docs/LOGGING.md](LOGGING.md) | the one JSON log |

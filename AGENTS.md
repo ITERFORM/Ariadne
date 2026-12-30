@@ -43,7 +43,7 @@ make build/dd_context_tests && DD_TEST_TMP=build/tmp ./build/dd_context_tests
 
 `bench/doc_audit.py` treats the docs as checkable claims:
 1. **Wiring.** It derives which `src/*.cpp` / `include/dd/**` are reachable from the three product recipes and compares that against README's "Ported but not wired" list. Being in the tree does not mean being in a binary. Many ported units are deliberately unwired.
-2. **Citations.** Every backticked `path:line[-line]` in `README.md`, `ENGINEERING_README.md`, `docs/*.md`, `mk/README.md`, `plan.md`, `ARIADNE-GATEWAY-PLAN.md`, `BLOG.md` must resolve, and the cited lines must share a token with the citing line.
+2. **Citations.** Every backticked `path:line[-line]` in `README.md`, `docs/*.md`, `mk/README.md`, `plan.md`, `ARIADNE-GATEWAY-PLAN.md` must resolve, and the cited lines must share a token with the citing line.
 
 So when you insert or remove lines in heavily cited files (`src/dd_tui.cpp`, `src/agent/http_llm.cpp`, `src/tools/delegate_tool.cpp`, `src/ui.cpp`, …), re-run `make doc-audit` and re-point the anchors you shifted. Docs cite exact lines, and the repo treats a drifted anchor as a bug.
 
@@ -60,7 +60,7 @@ So when you insert or remove lines in heavily cited files (`src/dd_tui.cpp`, `sr
 
 ## Runtime / config
 
-- Config is `config.yaml` in the selected home (reference: `examples/ariadne/config.yaml`). Env overrides include `DD_BASE_URL` (must end in `/v1`), `DD_MODEL`, `DD_API_KEY`, `DD_MAX_TURNS`, `DD_WIRE_ATTEMPTS`, `DD_WIRE_BUDGET_MS`, `DD_TAPE_LOG`, `DD_FAST_LAYER`, `DD_NO_SOAK=1`, `DD_LOG` (see `ENGINEERING_README.md` § Configuration).
+- Config is `config.yaml` in the selected home (reference: `examples/ariadne/config.yaml`). Env overrides include `DD_BASE_URL` (must end in `/v1`), `DD_MODEL`, `DD_API_KEY`, `DD_MAX_TURNS`, `DD_WIRE_ATTEMPTS`, `DD_WIRE_BUDGET_MS`, `DD_TAPE_LOG`, `DD_FAST_LAYER`, `DD_NO_SOAK=1`, `DD_LOG`, `DESKTOPD_SOCKET` (see `README.md` §9 Configuration).
 - One log: `<home>/logs/harness.jsonl` (JSON lines, level via `logging.level` / `DD_LOG`). The TUI never reads it. See `docs/LOGGING.md`.
 
 ## Working conventions in this repo

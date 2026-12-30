@@ -205,10 +205,7 @@ def citations():
               # Tier A renamed examples/daedalus -> examples/ariadne; the citable list is
               # name-coupled to that rename and had to move with it, or the gate cannot resolve
               # the reference config the README points at.
-              # ENGINEERING_README.md is this tree's engineering surface, not a foreign
-              # file: the README points at it by path, so it has to resolve or the gate
-              # pushes the pointer toward wording that hides where the detail lives.
-              + ["README.md", "ENGINEERING_README.md", "examples/ariadne/config.yaml",
+              + ["README.md", "examples/ariadne/config.yaml",
                  "bench/replay_corpus.py", "bench/doc_audit.py", "src/core/default_config.cpp"]):
         if (ROOT / f).exists():
             tree[rel(f)] = (ROOT / f).read_text(errors="replace")
