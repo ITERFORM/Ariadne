@@ -101,7 +101,7 @@ public:
                         else if (code == 3) key(K::Delete);
                         else if (code == 5) key(K::PgUp);
                         else if (code == 6) key(K::PgDn);
-                        else if (code >= 11 && code <= 14) out.push_back(Key{K::TabGo, from_utf8(std::to_string(code - 10))});   // F1-F4
+                        else if (code >= 11 && code <= 15) out.push_back(Key{K::TabGo, from_utf8(std::to_string(code - 10))});   // F1-F5
                         else if (code == 200) in_paste_ = true;
                         break;
                     }

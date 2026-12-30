@@ -2983,6 +2983,7 @@ void Scene::paint_tabbar(Frame& f, int x, int y, int w) {
     const Label labels[] = {{Tab::Chat, "⟁ ARIADNE"},
                             {Tab::Cpp, "C++"},
                             {Tab::Agents, running ? "AGENTS ●" + std::to_string(running) : std::string("AGENTS")},
+                            {Tab::Sessions, "HISTORY"},
                             {Tab::Options, "OPTIONS"}};
     int cx = x + 2;
     for (const Label& l : labels) {
@@ -3057,12 +3058,30 @@ bool Scene::click(int col, int row) {
         options_change(+1);
         return true;
     }
+    if (tab_ == Tab::Sessions) {
+        for (const HistHit& h : hist_hits_) {
+            if (row == h.y) {
+                if (h.is_back) {
+                    history_back();
+                    return true;
+                }
+                if (!hist_open_) {
+                    if (hist_sess_sel_ == h.index) history_enter();
+                    else hist_sess_sel_ = h.index;
+                } else {
+                    hist_step_sel_ = h.index;
+                }
+                return true;
+            }
+        }
+    }
     return false;
 }
 
 bool Scene::wheel(int rows) {
     if (tab_ == Tab::Chat) return false;
     if (tab_ == Tab::Agents && !focus_serial_) agents_scroll_ = std::max(0, agents_scroll_ - (rows > 0 ? 1 : -1));
+    if (tab_ == Tab::Sessions) history_move(rows > 0 ? -1 : +1);
     return true;
 }
 
@@ -3107,7 +3126,7 @@ void Scene::options_change(int d) {
 
 void Scene::paint_options(Frame& f, int x, int y, int w, int h) const {
     const Style mut{th_.muted}, val{th_.text}, lab{th_.label};
-    f.text(x, y, clip("↑↓ choose · ←→ or enter changes · click a row · alt-1…4 or F1…F4 switch tabs", w), mut);
+    f.text(x, y, clip("↑↓ choose · ←→ or enter changes · click a row · alt-1…5 or F1…F5 switch tabs", w), mut);
     struct Opt { const char* name; std::vector<std::string> choices; int cur; const char* help; };
     std::vector<Opt> opts = {
         {"verbosity", {"off", "normal", "on"}, verb_ == Verbosity::Minimal ? 0 : verb_ == Verbosity::Normal ? 1 : 2,
@@ -3359,6 +3378,389 @@ void Scene::paint_agents(Frame& f, int x, int y, int w, int h) {
     if (n > cap) f.text(std::max(x, x + w - 30), y, clip("↕ wheel · " + std::to_string(n - std::min(n, first + cap)) + " below", 30), Style{th_.warn});
 }
 
+void Scene::set_history(std::shared_ptr<const core::HistoryIndex> idx) {
+    std::string keep_sid;
+    if (hist_ && hist_sess_sel_ >= 0 && static_cast<size_t>(hist_sess_sel_) < hist_->sessions.size())
+        keep_sid = hist_->sessions[static_cast<size_t>(hist_sess_sel_)].id;
+    hist_ = std::move(idx);
+    if (!hist_ || hist_->sessions.empty()) {
+        hist_sess_sel_ = 0;
+        hist_sess_scroll_ = 0;
+        hist_open_ = false;
+        hist_step_sel_ = 0;
+        hist_step_scroll_ = 0;
+        return;
+    }
+    int found = -1;
+    if (!keep_sid.empty()) {
+        for (size_t i = 0; i < hist_->sessions.size(); ++i)
+            if (hist_->sessions[i].id == keep_sid) { found = static_cast<int>(i); break; }
+    }
+    if (found >= 0) {
+        hist_sess_sel_ = found;
+    } else {
+        hist_sess_sel_ = std::clamp(hist_sess_sel_, 0, static_cast<int>(hist_->sessions.size()) - 1);
+        hist_open_ = false;
+    }
+    if (hist_open_) {
+        const auto filt = history_filtered_steps(hist_->sessions[static_cast<size_t>(hist_sess_sel_)]);
+        if (filt.empty()) { hist_step_sel_ = 0; hist_step_scroll_ = 0; }
+        else hist_step_sel_ = std::clamp(hist_step_sel_, 0, static_cast<int>(filt.size()) - 1);
+    }
+}
+
+std::vector<size_t> Scene::history_filtered_steps(const core::SessionHistory& sh) const {
+    std::vector<size_t> out;
+    out.reserve(sh.steps.size());
+    for (size_t i = 0; i < sh.steps.size(); ++i) {
+        const core::HistoryStep& st = sh.steps[i];
+        bool match = true;
+        switch (hist_filter_) {
+            case HistoryFilter::All: match = true; break;
+            case HistoryFilter::Turns: match = (st.cat == "agent" && (st.ev == "turn.start" || st.ev == "turn.end" || st.ev == "turn.throw")); break;
+            case HistoryFilter::Tools: match = (st.cat == "tool" || st.cat == "delegate" || st.cat == "execution"); break;
+            case HistoryFilter::Errors: match = st.is_error || st.is_warn; break;
+        }
+        if (match) out.push_back(i);
+    }
+    return out;
+}
+
+void Scene::history_move(int d) {
+    if (!hist_ || hist_->sessions.empty()) return;
+    if (!hist_open_) {
+        const int n = static_cast<int>(hist_->sessions.size());
+        hist_sess_sel_ = std::clamp(hist_sess_sel_ + d, 0, n - 1);
+    } else {
+        if (hist_sess_sel_ < 0 || static_cast<size_t>(hist_sess_sel_) >= hist_->sessions.size()) return;
+        const auto filt = history_filtered_steps(hist_->sessions[static_cast<size_t>(hist_sess_sel_)]);
+        if (filt.empty()) { hist_step_sel_ = 0; return; }
+        hist_step_sel_ = std::clamp(hist_step_sel_ + d, 0, static_cast<int>(filt.size()) - 1);
+    }
+}
+
+void Scene::history_enter() {
+    if (!hist_ || hist_->sessions.empty()) return;
+    if (!hist_open_) {
+        hist_open_ = true;
+        hist_step_sel_ = 0;
+        hist_step_scroll_ = 0;
+    } else {
+        hist_raw_ = !hist_raw_;
+    }
+}
+
+bool Scene::history_back() {
+    if (!hist_open_) return false;
+    hist_open_ = false;
+    hist_raw_ = false;
+    hist_step_sel_ = 0;
+    hist_step_scroll_ = 0;
+    return true;
+}
+
+void Scene::history_turn_step(int d) {
+    if (!hist_open_ || !hist_ || hist_sess_sel_ < 0 ||
+        static_cast<size_t>(hist_sess_sel_) >= hist_->sessions.size()) return;
+    const core::SessionHistory& sh = hist_->sessions[static_cast<size_t>(hist_sess_sel_)];
+    const auto filt = history_filtered_steps(sh);
+    if (filt.empty()) return;
+    const int cur_turn = sh.steps[filt[static_cast<size_t>(std::clamp(hist_step_sel_, 0, static_cast<int>(filt.size()) - 1))]].turn;
+    if (d > 0) {
+        for (int i = hist_step_sel_ + 1; i < static_cast<int>(filt.size()); ++i) {
+            if (sh.steps[filt[static_cast<size_t>(i)]].turn > cur_turn) {
+                hist_step_sel_ = i;
+                return;
+            }
+        }
+        hist_step_sel_ = static_cast<int>(filt.size()) - 1;
+    } else if (d < 0) {
+        // First jump to start of current turn if mid-turn; else start of previous turn.
+        int start_cur = hist_step_sel_;
+        while (start_cur > 0 && sh.steps[filt[static_cast<size_t>(start_cur - 1)]].turn == cur_turn) --start_cur;
+        if (start_cur < hist_step_sel_) {
+            hist_step_sel_ = start_cur;
+            return;
+        }
+        if (start_cur > 0) {
+            int prev_turn = sh.steps[filt[static_cast<size_t>(start_cur - 1)]].turn;
+            int idx = start_cur - 1;
+            while (idx > 0 && sh.steps[filt[static_cast<size_t>(idx - 1)]].turn == prev_turn) --idx;
+            hist_step_sel_ = idx;
+            return;
+        }
+        hist_step_sel_ = 0;
+    }
+}
+
+void Scene::history_cycle_filter() {
+    const int next = (static_cast<int>(hist_filter_) + 1) % 4;
+    hist_filter_ = static_cast<HistoryFilter>(next);
+    hist_step_sel_ = 0;
+    hist_step_scroll_ = 0;
+}
+
+bool Scene::history_open_session(const std::string& sid) {
+    if (!hist_) return false;
+    for (size_t i = 0; i < hist_->sessions.size(); ++i) {
+        if (hist_->sessions[i].id == sid || hist_->sessions[i].id.rfind(sid, 0) == 0) {
+            hist_sess_sel_ = static_cast<int>(i);
+            hist_open_ = true;
+            hist_step_sel_ = 0;
+            hist_step_scroll_ = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string Scene::history_selected_session_id() const {
+    if (!hist_ || hist_sess_sel_ < 0 || static_cast<size_t>(hist_sess_sel_) >= hist_->sessions.size()) return {};
+    return hist_->sessions[static_cast<size_t>(hist_sess_sel_)].id;
+}
+
+std::string Scene::history_copy_text() const {
+    if (!hist_ || hist_sess_sel_ < 0 || static_cast<size_t>(hist_sess_sel_) >= hist_->sessions.size()) return {};
+    const core::SessionHistory& sh = hist_->sessions[static_cast<size_t>(hist_sess_sel_)];
+    if (!hist_open_) return sh.id;
+    const auto filt = history_filtered_steps(sh);
+    if (filt.empty()) return sh.id;
+    const size_t idx = filt[static_cast<size_t>(std::clamp(hist_step_sel_, 0, static_cast<int>(filt.size()) - 1))];
+    return sh.steps[idx].raw_json;
+}
+
+void Scene::paint_sessions(Frame& f, int x, int y, int w, int h) {
+    hist_hits_.clear();
+    const Style mut{th_.muted}, dim{th_.dim}, val{th_.text}, lab{th_.label};
+    if (!hist_) {
+        f.text(x, y, clip("HISTORY · loading harness.jsonl …", w), Style{th_.accent, kNone, kBold});
+        return;
+    }
+    if (hist_->sessions.empty()) {
+        f.text(x, y, clip("HISTORY · 0 sessions in " + (hist_->source_path.empty() ? std::string("harness.jsonl") : hist_->source_path), w),
+               Style{th_.accent, kNone, kBold});
+        if (h > 2) f.text(x, y + 2, clip("no logged sessions yet — run a turn or raise /log debug|full, then press R to reload", w), mut);
+        return;
+    }
+
+    auto filter_word = [](HistoryFilter hf) -> const char* {
+        switch (hf) {
+            case HistoryFilter::All: return "ALL";
+            case HistoryFilter::Turns: return "TURNS";
+            case HistoryFilter::Tools: return "TOOLS";
+            case HistoryFilter::Errors: return "ERRORS";
+        }
+        return "ALL";
+    };
+
+    if (!hist_open_) {
+        // ---- Mode 0: Session list (scroll through EVERY recorded session) ----
+        const std::string hdr = "HISTORY · " + std::to_string(hist_->sessions.size()) + " session" +
+                                (hist_->sessions.size() == 1 ? "" : "s") + " (" +
+                                std::to_string(hist_->total_lines) + " events)";
+        f.text(x, y, clip(hdr, w), Style{th_.session_label, kNone, kBold});
+        if (w >= 72) {
+            const std::string help = "↑↓/wheel scroll · enter/→ step into · r resume · R reload";
+            const int hw = text_width(help);
+            if (x + w - hw > x + text_width(hdr) + 2) f.text(x + w - hw, y, help, mut);
+        }
+        if (h < 4) return;
+
+        // Column header row
+        const bool wide = w >= 92;
+        const int col_id = 15, col_when = wide ? 17 : 10, col_mod = wide ? 18 : 0;
+        const int col_stat = wide ? 24 : 18;
+        const int prev_x = x + 2 + col_id + col_when + col_mod + col_stat;
+        const int prev_w = std::max(8, x + w - prev_x);
+        const int hy = y + 2;
+        f.text(x + 2, hy, clip("SESSION", col_id - 1), lab);
+        f.text(x + 2 + col_id, hy, clip(wide ? "STARTED" : "TIME", col_when - 1), lab);
+        if (wide) f.text(x + 2 + col_id + col_when, hy, clip("MODEL", col_mod - 1), lab);
+        f.text(x + 2 + col_id + col_when + col_mod, hy, clip("STATS", col_stat - 1), lab);
+        if (prev_x < x + w - 2) f.text(prev_x, hy, clip("PREVIEW", prev_w), lab);
+
+        const int detail_h = h >= 12 ? 4 : 0;
+        const int list_y = hy + 1;
+        const int list_h = std::max(1, h - (list_y - y) - detail_h);
+        const int n = static_cast<int>(hist_->sessions.size());
+        hist_sess_sel_ = std::clamp(hist_sess_sel_, 0, n - 1);
+        if (hist_sess_sel_ < hist_sess_scroll_) hist_sess_scroll_ = hist_sess_sel_;
+        if (hist_sess_sel_ >= hist_sess_scroll_ + list_h) hist_sess_scroll_ = hist_sess_sel_ - list_h + 1;
+        hist_sess_scroll_ = std::clamp(hist_sess_scroll_, 0, std::max(0, n - list_h));
+
+        for (int row = 0; row < list_h && hist_sess_scroll_ + row < n; ++row) {
+            const int idx = hist_sess_scroll_ + row;
+            const core::SessionHistory& sh = hist_->sessions[static_cast<size_t>(idx)];
+            const int ry = list_y + row;
+            const bool sel = idx == hist_sess_sel_;
+            const uint32_t bg = sel ? th_.select_bg : kNone;
+            if (sel) f.fill(x, ry, w, 1, Style{th_.text, bg});
+            f.text(x, ry, sel ? "▸" : " ", Style{th_.hot, bg, kBold});
+            f.text(x + 2, ry, clip(sh.id, col_id - 1), Style{sel ? th_.title : th_.accent, bg, sel ? kBold : 0u});
+            const std::string when = wide ? (sh.started_at.size() >= 16 ? sh.started_at.substr(0, 16) : sh.started_at)
+                                          : (sh.started_at.size() >= 19 ? sh.started_at.substr(11, 8) : sh.started_at);
+            f.text(x + 2 + col_id, ry, clip(when, col_when - 1), Style{th_.muted, bg});
+            if (wide) f.text(x + 2 + col_id + col_when, ry, clip(sh.model.empty() ? "—" : sh.model, col_mod - 1), Style{th_.text, bg});
+            const int cpct = sh.cache_pct();
+            std::string stat = std::to_string(sh.turns) + "t " + std::to_string(sh.tool_calls) + "⚙";
+            if (cpct >= 0) stat += " " + std::to_string(cpct) + "%";
+            if (sh.errors > 0) stat += " !" + std::to_string(sh.errors);
+            const uint32_t st_col = sh.errors > 0 ? th_.error : (cpct >= 80 ? th_.ok : th_.text);
+            f.text(x + 2 + col_id + col_when + col_mod, ry, clip(stat, col_stat - 1), Style{st_col, bg});
+            if (prev_x < x + w - 2) f.text(prev_x, ry, clip(sh.preview, prev_w), Style{sel ? th_.text : th_.muted, bg});
+            hist_hits_.push_back({ry, idx, false});
+        }
+
+        // Bottom summary strip for highlighted session
+        if (detail_h > 0) {
+            const core::SessionHistory& sh = hist_->sessions[static_cast<size_t>(hist_sess_sel_)];
+            const int by = y + h - detail_h;
+            for (int cx = x; cx < x + w; ++cx) f.put(cx, by, U'─', Style{th_.dim});
+            std::string meta = sh.id + " · " + std::to_string(sh.steps.size()) + " steps · " +
+                               std::to_string(sh.turns) + " turns · " + std::to_string(sh.llm_calls) + " wire · " +
+                               std::to_string(sh.tool_calls) + " tools";
+            if (sh.delegates > 0) meta += " · " + std::to_string(sh.delegates) + " delegates";
+            if (sh.in_tokens > 0) {
+                meta += " · " + fmt_tok(sh.in_tokens) + " in";
+                if (sh.cache_pct() >= 0) meta += " (" + std::to_string(sh.cache_pct()) + "% cached)";
+                meta += " / " + fmt_tok(sh.out_tokens) + " out";
+            }
+            if (sh.duration_s() > 0.0) meta += " · " + fmt_ms(sh.duration_s() * 1000.0);
+            f.text(x, by + 1, clip(meta, w), Style{th_.gold});
+            const auto lines = wrap(sh.preview, std::max(10, w), 2);
+            for (size_t li = 0; li < lines.size() && by + 2 + static_cast<int>(li) < y + h; ++li)
+                f.text(x, by + 2 + static_cast<int>(li), clip(lines[li], w), val);
+        }
+        return;
+    }
+
+    // ---- Mode 1: Step-by-Step Session Replay View ----
+    const int n_sess = static_cast<int>(hist_->sessions.size());
+    hist_sess_sel_ = std::clamp(hist_sess_sel_, 0, n_sess - 1);
+    const core::SessionHistory& sh = hist_->sessions[static_cast<size_t>(hist_sess_sel_)];
+    const auto filt = history_filtered_steps(sh);
+
+    // Breadcrumb header (clickable "◂ SESSIONS" back link)
+    const std::string back_btn = "◂ SESSIONS";
+    f.text(x, y, back_btn, Style{th_.status_bg, th_.accent, kBold});
+    hist_hits_.push_back({y, -1, true});
+    std::string shdr = "  " + sh.id;
+    if (!sh.model.empty()) shdr += " · " + sh.model;
+    shdr += " · " + std::to_string(sh.turns) + "t · " + std::to_string(sh.tool_calls) + "⚙";
+    if (sh.cache_pct() >= 0) shdr += " · " + std::to_string(sh.cache_pct()) + "% KV";
+    if (sh.errors > 0) shdr += " · " + std::to_string(sh.errors) + " err";
+    const std::string fbadge = std::string(" [") + filter_word(hist_filter_) + "]";
+    const int bx = x + text_width(back_btn);
+    f.text(bx, y, clip(shdr, std::max(0, w - text_width(back_btn) - text_width(fbadge) - 1)), Style{th_.session_label, kNone, kBold});
+    if (w > text_width(back_btn) + text_width(fbadge) + 2)
+        f.text(x + w - text_width(fbadge), y, fbadge, Style{hist_filter_ == HistoryFilter::Errors ? th_.error : th_.gold, kNone, kBold});
+
+    if (h < 5) return;
+    const std::string nav_hint = "↑↓/jk step · ←→/[] turn · f filter · d/enter " +
+                                 std::string(hist_raw_ ? "parsed" : "raw JSON") +
+                                 " · c copy · r resume · esc/bksp back";
+    f.text(x, y + 1, clip(nav_hint, w), mut);
+
+    if (filt.empty()) {
+        f.text(x, y + 3, clip("no steps match filter [" + std::string(filter_word(hist_filter_)) + "] — press f to switch filter", w),
+               Style{th_.warn});
+        return;
+    }
+
+    const int n_steps = static_cast<int>(filt.size());
+    hist_step_sel_ = std::clamp(hist_step_sel_, 0, n_steps - 1);
+
+    // Split vertical space: upper timeline (~55%), lower step detail box (~45%)
+    const int avail = h - 3;
+    const int detail_h = avail >= 10 ? std::max(5, avail * 42 / 100) : (avail >= 6 ? 4 : 0);
+    const int list_y = y + 3;
+    const int list_h = std::max(1, avail - detail_h);
+
+    if (hist_step_sel_ < hist_step_scroll_) hist_step_scroll_ = hist_step_sel_;
+    if (hist_step_sel_ >= hist_step_scroll_ + list_h) hist_step_scroll_ = hist_step_sel_ - list_h + 1;
+    hist_step_scroll_ = std::clamp(hist_step_scroll_, 0, std::max(0, n_steps - list_h));
+
+    for (int row = 0; row < list_h && hist_step_scroll_ + row < n_steps; ++row) {
+        const int fidx = hist_step_scroll_ + row;
+        const core::HistoryStep& st = sh.steps[filt[static_cast<size_t>(fidx)]];
+        const int ry = list_y + row;
+        const bool sel = fidx == hist_step_sel_;
+        const uint32_t bg = sel ? th_.select_bg : kNone;
+        if (sel) f.fill(x, ry, w, 1, Style{th_.text, bg});
+
+        f.text(x, ry, sel ? "▸" : " ", Style{th_.hot, bg, kBold});
+        char seqbuf[16];
+        std::snprintf(seqbuf, sizeof(seqbuf), "#%03d", st.seq);
+        f.text(x + 2, ry, seqbuf, Style{th_.muted, bg});
+        const std::string tbadge = st.turn > 0 ? ("T" + std::to_string(st.turn)) : "--";
+        f.text(x + 7, ry, clip(tbadge, 4), Style{th_.dim, bg});
+        f.text(x + 11, ry, st.clock, Style{th_.muted, bg});
+
+        int cx = x + 20;
+        if (w >= 86) {
+            const std::string dlt = st.delta_ms > 0.5 ? ("+" + fmt_ms(st.delta_ms)) : "";
+            f.text(cx, ry, clip(dlt, 7), Style{th_.dim, bg});
+            cx += 8;
+        }
+        const uint32_t cat_col = st.is_error ? th_.error :
+                                 st.is_warn ? th_.warn :
+                                 st.cat == "agent" ? th_.title :
+                                 st.cat == "tool" ? th_.ok :
+                                 st.cat == "wire" ? th_.accent :
+                                 th_.gold;
+        const std::string tag = "[" + (st.cat.empty() ? std::string("ev") : st.cat) + "]";
+        f.text(cx, ry, clip(tag, 11), Style{cat_col, bg, st.is_error ? kBold : 0u});
+        cx += 12;
+        if (cx < x + w) {
+            const uint32_t hcol = st.is_error ? th_.error : (sel ? th_.text : (st.cat == "agent" ? th_.text : th_.muted));
+            f.text(cx, ry, clip(st.headline, x + w - cx), Style{hcol, bg, sel ? kBold : 0u});
+        }
+        hist_hits_.push_back({ry, fidx, false});
+    }
+
+    // Step Inspector Detail Box
+    if (detail_h >= 4) {
+        const core::HistoryStep& st = sh.steps[filt[static_cast<size_t>(hist_step_sel_)]];
+        const int dy = list_y + list_h;
+        const Style db{st.is_error ? th_.error : th_.session_border};
+        f.box(x, dy, w, detail_h, db, true);
+        std::string dtitle = "step " + std::to_string(hist_step_sel_ + 1) + "/" + std::to_string(n_steps) +
+                             " (#" + std::to_string(st.seq) + ") · " + st.cat + "." + st.ev + " · " + st.clock;
+        if (st.delta_ms > 0.5) dtitle += " (+" + fmt_ms(st.delta_ms) + ")";
+        if (hist_raw_) dtitle += " · RAW JSON";
+        f.title(x + 2, dy, clip(dtitle, std::max(8, w - 8)), Style{st.is_error ? th_.error : th_.session_label, kNone, kBold}, db);
+
+        const int ix = x + 2, iw = std::max(8, w - 4);
+        int ry = dy + 1;
+        const int rmax = dy + detail_h - 1;
+
+        if (hist_raw_) {
+            for (const std::string& line : wrap(st.raw_json, iw, rmax - ry)) {
+                if (ry >= rmax) break;
+                f.text(ix, ry++, clip(line, iw), val);
+            }
+        } else if (st.fields.empty()) {
+            f.text(ix, ry, clip(st.headline, iw), val);
+        } else {
+            for (const core::HistoryField& fld : st.fields) {
+                if (ry >= rmax) break;
+                const int kw = 14;
+                f.text(ix, ry, clip(fld.key, kw - 1), lab);
+                const int vw = std::max(8, iw - kw);
+                const auto vlines = wrap(fld.value, vw, std::max(1, rmax - ry));
+                const Style vst{st.is_error && (fld.key == "why" || fld.key == "error" || fld.key == "said")
+                                    ? th_.error : th_.text};
+                for (size_t li = 0; li < vlines.size() && ry < rmax; ++li) {
+                    f.text(ix + kw, ry++, clip(vlines[li], vw), li == 0 ? vst : Style{th_.muted});
+                }
+            }
+            if (ry < rmax && st.fields.size() > static_cast<size_t>(detail_h - 2)) {
+                f.text(ix, rmax - 1, clip("press d for raw JSON · c to copy", iw), dim);
+            }
+        }
+    }
+}
+
 void Scene::paint_transcript(Frame& f, int x, int y, int w, int h) {
     const Style b{th_.border};
     f.box(x, y, w, h, b, true);
@@ -3367,9 +3769,11 @@ void Scene::paint_transcript(Frame& f, int x, int y, int w, int h) {
     if (ih > 0 && iw > 4) {
         if (tab_ != Tab::Chat) copy_hits_.clear();   // no badge is on screen to be clicked
         if (tab_ != Tab::Agents) lane_hits_.clear();
+        if (tab_ != Tab::Sessions) hist_hits_.clear();
         switch (tab_) {
         case Tab::Cpp: paint_cpp(f, ix, iy, iw, ih); break;
         case Tab::Agents: paint_agents(f, ix, iy, iw, ih); break;
+        case Tab::Sessions: paint_sessions(f, ix, iy, iw, ih); break;
         case Tab::Options: paint_options(f, ix, iy, iw, ih); break;
         case Tab::Chat: paint_chat(f, x, y, w, h); break;
         }

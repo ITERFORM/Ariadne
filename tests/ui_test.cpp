@@ -330,7 +330,7 @@ int main() {
         info.max_turns = 10;
         s.set_info(info);
         s.present(120, 30, true);
-        chk(s.row_text(0).rfind("╭─┤ ⟁ ARIADNE ├─┤ C++ ├─┤ AGENTS ├─┤ OPTIONS ├", 0) == 0, "transcript title is the tab bar");
+        chk(s.row_text(0).rfind("╭─┤ ⟁ ARIADNE ├─┤ C++ ├─┤ AGENTS ├─┤ HISTORY ├─┤ OPTIONS ├", 0) == 0, "transcript title is the tab bar");
         chk(s.row_text(0).find("session") != std::string::npos, "sidebar at 120 cols");
         chk(s.row_text(26).rfind("╭─┤ you ├", 0) == 0 && s.row_text(28).rfind("╰", 0) == 0, "prompt box rows");
         chk(s.row_text(29).find("ready") != std::string::npos, "status row");
@@ -2330,6 +2330,132 @@ int main() {
         }
         const dd::ui::Grammar* py = set.find("py");
         chk(py && py->keywords.size() == 3, "block-list True/False/None all load");
+    }
+
+    // ---- Sessions History tab: list view, step-by-step replay, turn jumps, filters, raw JSON ----
+    {
+        Scene s{Theme{}};
+        auto idx = std::make_shared<dd::core::HistoryIndex>();
+        idx->source_path = "/tmp/harness.jsonl";
+        idx->total_lines = 5;
+
+        dd::core::SessionHistory s1;
+        s1.id = "dd-alpha";
+        s1.model = "qwen3-coder";
+        s1.started_at = "2026-12-30 03:10:00";
+        s1.turns = 2;
+        s1.tool_calls = 2;
+        s1.errors = 1;
+        s1.in_tokens = 10000;
+        s1.cached_tokens = 9600;
+        s1.out_tokens = 300;
+        s1.preview = "fix scheduler race";
+        {
+            dd::core::HistoryStep st;
+            st.seq = 1; st.turn = 1; st.clock = "03:10:00"; st.cat = "agent"; st.ev = "turn.start";
+            st.headline = "turn #1 start · \"fix scheduler race\"";
+            st.fields = {{"prompt", "fix scheduler race"}};
+            st.raw_json = R"({"cat":"agent","ev":"turn.start","prompt":"fix scheduler race"})";
+            s1.steps.push_back(st);
+        }
+        {
+            dd::core::HistoryStep st;
+            st.seq = 2; st.turn = 1; st.clock = "03:10:01"; st.delta_ms = 1000; st.cat = "tool"; st.ev = "call";
+            st.headline = "tool read_file · 12ms · ok — inspect scheduler";
+            st.fields = {{"name", "read_file"}, {"why", "inspect scheduler"}};
+            st.raw_json = R"({"cat":"tool","ev":"call","name":"read_file","ok":true})";
+            s1.steps.push_back(st);
+        }
+        {
+            dd::core::HistoryStep st;
+            st.seq = 3; st.turn = 2; st.clock = "03:10:05"; st.delta_ms = 4000; st.cat = "agent"; st.ev = "turn.start";
+            st.headline = "turn #2 start · \"verify fix\"";
+            st.fields = {{"prompt", "verify fix"}};
+            st.raw_json = R"({"cat":"agent","ev":"turn.start","prompt":"verify fix"})";
+            s1.steps.push_back(st);
+        }
+        {
+            dd::core::HistoryStep st;
+            st.seq = 4; st.turn = 2; st.clock = "03:10:06"; st.delta_ms = 1000; st.cat = "tool"; st.ev = "call";
+            st.ok = false; st.is_error = true;
+            st.headline = "tool run_terminal · 50ms · FAIL";
+            st.fields = {{"name", "run_terminal"}, {"why", "run test"}, {"ok", "false"}};
+            st.raw_json = R"({"cat":"tool","ev":"call","name":"run_terminal","ok":false})";
+            s1.steps.push_back(st);
+        }
+
+        dd::core::SessionHistory s2;
+        s2.id = "dd-beta";
+        s2.model = "deepseek";
+        s2.started_at = "2026-12-30 02:00:00";
+        s2.turns = 1;
+        s2.preview = "earlier work";
+        {
+            dd::core::HistoryStep st;
+            st.seq = 1; st.turn = 1; st.clock = "02:00:00"; st.cat = "agent"; st.ev = "turn.start";
+            st.headline = "turn #1 start · \"earlier work\"";
+            st.raw_json = R"({"cat":"agent","ev":"turn.start"})";
+            s2.steps.push_back(st);
+        }
+
+        idx->sessions = {s1, s2};
+        s.set_history(idx);
+        s.set_tab(Tab::Sessions);
+        s.present(140, 40, true);
+
+        bool saw_alpha = false, saw_beta = false, saw_tab = false;
+        for (int y = 0; y < 40; ++y) {
+            const std::string r = s.row_text(y);
+            if (y == 0 && r.find("HISTORY") != std::string::npos) saw_tab = true;
+            if (r.find("dd-alpha") != std::string::npos) saw_alpha = true;
+            if (r.find("dd-beta") != std::string::npos) saw_beta = true;
+        }
+        chk(saw_tab, "history: HISTORY tab appears in border");
+        chk(saw_alpha && saw_beta, "history: session list renders both sessions");
+        chk(s.history_selected_session_id() == "dd-alpha", "history: first session selected by default");
+
+        // Scroll down to second session, back up, then enter dd-alpha
+        s.history_move(+1);
+        chk(s.history_selected_session_id() == "dd-beta", "history: down moves to second session");
+        s.history_move(-1);
+        s.history_enter();
+        chk(s.history_in_session(), "history: enter opens selected session");
+        s.present(140, 40, true);
+        bool saw_step_box = false, saw_back = false;
+        for (int y = 0; y < 40; ++y) {
+            const std::string r = s.row_text(y);
+            if (r.find("SESSIONS") != std::string::npos) saw_back = true;
+            if (r.find("step 1/4") != std::string::npos) saw_step_box = true;
+        }
+        chk(saw_back && saw_step_box, "history: step replay view renders breadcrumb and step inspector");
+
+        // Step forward one step, jump to next turn, copy raw JSON, toggle raw JSON
+        s.history_move(+1);
+        chk(s.history_copy_text().find("read_file") != std::string::npos, "history: step 2 is read_file");
+        s.history_turn_step(+1);
+        chk(s.history_copy_text().find("verify fix") != std::string::npos, "history: turn jump lands on turn #2");
+        s.history_toggle_raw();
+        chk(s.history_raw(), "history: raw JSON toggle enables raw view");
+        s.present(140, 40, true);
+        bool saw_raw = false;
+        for (int y = 0; y < 40; ++y)
+            if (s.row_text(y).find("RAW JSON") != std::string::npos) saw_raw = true;
+        chk(saw_raw, "history: raw JSON mode reflected in inspector title");
+
+        // Cycle filters: All -> Turns -> Tools -> Errors
+        s.history_cycle_filter();
+        chk(s.history_filter() == Scene::HistoryFilter::Turns, "history: filter -> Turns");
+        s.history_cycle_filter();
+        chk(s.history_filter() == Scene::HistoryFilter::Tools, "history: filter -> Tools");
+        s.history_cycle_filter();
+        chk(s.history_filter() == Scene::HistoryFilter::Errors, "history: filter -> Errors");
+        s.present(140, 40, true);
+        chk(s.history_copy_text().find("run_terminal") != std::string::npos, "history: Errors filter isolates failed step");
+
+        // Back returns to session list; direct open by prefix works
+        chk(s.history_back() && !s.history_in_session(), "history: back returns to session list");
+        chk(s.history_open_session("dd-be") && s.history_in_session() && s.history_selected_session_id() == "dd-beta",
+            "history: direct prefix jump opens dd-beta");
     }
 
     if (g_fail) std::printf("%d FAILED\n", g_fail);

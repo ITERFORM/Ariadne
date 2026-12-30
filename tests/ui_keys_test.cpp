@@ -94,8 +94,10 @@ int main() {
     all_splits("\x1bOS", "TabGo:4 ");
     all_splits("\x1b[12~", "TabGo:2 ");
     all_splits("\x1b[13~", "TabGo:3 ");
+    all_splits("\x1b[15~", "TabGo:5 ");
     all_splits("\x1b" "1", "TabGo:1 ");
     all_splits("\x1b" "4", "TabGo:4 ");
+    all_splits("\x1b" "5", "TabGo:5 ");
     all_splits("\x1b[B", "Down ");
     all_splits("\x1b[1;5C", "WordRight ");
     all_splits("\x1b[1;5D", "WordLeft ");

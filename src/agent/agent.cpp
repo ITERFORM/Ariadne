@@ -370,11 +370,11 @@ std::string Agent::run(const std::string& user_message) {
     using namespace dd::core;
     const auto t0 = std::chrono::steady_clock::now();
     logbook::emit(logbook::Level::Info, "agent", "turn.start",
-                  {{"model", logbook::S(model)},
-                   {"in_bytes", logbook::N(static_cast<double>(user_message.size()))},
+                  {{"model", logbook::S(model)}, {"in_bytes", logbook::N(static_cast<double>(user_message.size()))},
                    {"prompt_bytes", logbook::N(static_cast<double>(system_prompt.size()))},
                    {"max_iterations", logbook::N(static_cast<double>(max_iterations))},
-                   {"depth", logbook::N(static_cast<double>(delegate_depth))}});
+                   {"depth", logbook::N(static_cast<double>(delegate_depth))},
+                   {"prompt", logbook::S(logbook::head(user_message, 300))}});
     if (context) context->begin_turn(user_message);
     bool interrupted = false;
     std::string final_response;
@@ -397,8 +397,8 @@ std::string Agent::run(const std::string& user_message) {
                   {{"ms", logbook::N(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count())},
                    {"iterations", logbook::N(static_cast<double>(api_call_count))},
                    {"out_bytes", logbook::N(static_cast<double>(final_response.size()))},
-                   {"cut", logbook::B(interrupted || is_cancelled())},
-                   {"depth", logbook::N(static_cast<double>(delegate_depth))}});
+                   {"cut", logbook::B(interrupted || is_cancelled())}, {"depth", logbook::N(static_cast<double>(delegate_depth))},
+                   {"reply", logbook::S(logbook::head(final_response, 400))}});
     if (context) context->end_turn(final_response, interrupted || is_cancelled());
     return final_response;
 }

@@ -435,7 +435,7 @@ void size(int& cols, int& rows) {
 
 }  // namespace term
 
-static const char* const kCommands[] = {"/help", "/tab", "/tools", "/turns", "/effort", "/reasoning", "/skin", "/verbose", "/log", "/plan", "/context", "/rebase",
+static const char* const kCommands[] = {"/help", "/tab", "/history", "/sessions", "/tools", "/turns", "/effort", "/reasoning", "/skin", "/verbose", "/log", "/plan", "/context", "/rebase",
                                         "/resume", "/retry", "/clear", "/new", "/learn", "/desktop", "/interrupt", "/quit",
                                         "/mcp"};   // every live MCP server adds its own "/<server>" at boot
 
@@ -649,10 +649,10 @@ int tab_from_word(const std::string& w) {
     if (w == "1" || w == "ariadne" || w == "chat") return 0;
     if (w == "2" || w == "c++" || w == "cpp" || w == "engine") return 1;
     if (w == "3" || w == "agents" || w == "agent") return 2;
-    if (w == "4" || w == "options" || w == "menu" || w == "opt") return 3;
+    if (w == "4" || w == "history" || w == "sessions" || w == "session" || w == "replay") return 3;
+    if (w == "5" || w == "options" || w == "menu" || w == "opt") return 4;
     return -1;
 }
-
 }  // namespace
 
 // ---- --serve ----
@@ -2463,6 +2463,38 @@ int main(int argc, char** argv) {
         run_cmd(sv.cmd, [&, sv, tool, args] { mcp_invoke(sv, tool, args); });
     };
 
+    // Lock-free async loader for the Sessions History tab: reads harness.jsonl
+    // off the render thread and publishes an immutable snapshot via SnapCell.
+    using HistPtr = std::shared_ptr<const dd::core::HistoryIndex>;
+    dd::core::SnapCell<HistPtr> history_cell;
+    HistPtr last_hist_snap;
+    std::thread history_thread;
+    std::atomic<bool> history_busy{false};
+    bool history_loaded = false;
+    std::string history_pending_open;
+    auto reload_history = [&](const std::string& jump_sid = {}) {
+        if (!jump_sid.empty()) history_pending_open = jump_sid;
+        if (history_busy.load(std::memory_order_acquire)) return;
+        if (history_thread.joinable()) history_thread.join();
+        history_busy.store(true, std::memory_order_release);
+        const std::string lpath = dd::core::logbook::path().empty()
+                                      ? (home.logs() / "harness.jsonl").string()
+                                      : dd::core::logbook::path();
+        history_thread = std::thread([&history_cell, &history_busy, lpath] {
+            try {
+                HistPtr sp = std::make_shared<const dd::core::HistoryIndex>(
+                    dd::core::load_session_history(lpath));
+                history_cell.publish(std::make_unique<const HistPtr>(std::move(sp)));
+            } catch (...) {
+                auto empty = std::make_shared<dd::core::HistoryIndex>();
+                empty->source_path = lpath;
+                HistPtr sp = std::move(empty);
+                history_cell.publish(std::make_unique<const HistPtr>(std::move(sp)));
+            }
+            history_busy.store(false, std::memory_order_release);
+        });
+    };
+
     auto submit = [&](std::string p) {
         p = trim_ws(p);
         if (p.empty()) return;
@@ -2483,12 +2515,19 @@ int main(int argc, char** argv) {
             } else if (cmd == "/tab") {
                 const std::string arg = trim_ws(p.substr(cmd.size()));
                 const int t = arg.empty() ? (static_cast<int>(scene.tab()) + 1) % dd::ui::kTabCount : tab_from_word(arg);
-                if (t < 0) scene.note("unknown tab '" + arg + "' · ariadne c++ agents options (or 1-4, alt-1…4, F1…F4)");
-                else scene.set_tab(static_cast<dd::ui::Tab>(t));
+                if (t < 0) scene.note("unknown tab '" + arg + "' · ariadne c++ agents history options (or 1-5, alt-1…5, F1…F5)");
+                else {
+                    scene.set_tab(static_cast<dd::ui::Tab>(t));
+                    if (scene.tab() == dd::ui::Tab::Sessions) reload_history();
+                }
+            } else if (cmd == "/history" || cmd == "/sessions") {
+                const std::string arg = trim_ws(p.substr(cmd.size()));
+                scene.set_tab(dd::ui::Tab::Sessions);
+                reload_history(arg);
             } else if (cmd == "/help") {
                 scene.note("enter send · esc / ctrl-c interrupt · ↑↓ history · ctrl-←→ words · pgup/pgdn or wheel scroll (over the tools box: that list) · "
-                           "alt-1…4 / F1…F4 / click the border: tabs (ariadne, c++, agents, options) · ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /skin <name> (palette, live)  /verbose quiet|normal|full  /context  /rebase  "
-                           "/resume  /retry (ask the last question again)  /tools [name] (what each tool is for)  /turns N  /plan  /clear (new session)  /learn  /desktop [status|watch|snapshot]  /mcp  /<server> [tool] [--help]  /interrupt  /quit\\n"
+                           "alt-1…5 / F1…F5 / click the border: tabs (ariadne, c++, agents, history, options) · ctrl-l redraw · tab completes · click ⧉ on a box's corner copies its text · ctrl-v or middle-click pastes (DD_TUI_MOUSE=0 gives the terminal its own mouse back)\n/effort off|low|…  /reasoning <effort>|show|full|hide  /skin <name> (palette, live)  /verbose quiet|normal|full  /context  /rebase  "
+                           "/history [session] (step-by-step session browser)  /resume  /retry (ask the last question again)  /tools [name] (what each tool is for)  /turns N  /plan  /clear (new session)  /learn  /desktop [status|watch|snapshot]  /mcp  /<server> [tool] [--help]  /interrupt  /quit\\n"
                            "/verbose quiet|normal|full (the deck AND the log)  /log off|error|warn|info|debug|full (the file alone; bare: level, path, counts)");
             } else if (cmd == "/learn") {
                 if (learn_pin) run_cmd("learn", [&] {
@@ -2876,36 +2915,99 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point copy_hint_until{};
     auto handle = [&](const Key& k) {
         switch (k.k) {
-        case K::Char: case K::Paste: ed.insert(k.text); break;
+        case K::Char:
+            if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty() && k.text.size() == 1) {
+                const char32_t ch = k.text[0];
+                if (ch == U'j') { scene.history_move(+1); break; }
+                if (ch == U'k') { scene.history_move(-1); break; }
+                if (ch == U'[') { scene.history_turn_step(-1); break; }
+                if (ch == U']') { scene.history_turn_step(+1); break; }
+                if (ch == U'f') { scene.history_cycle_filter(); break; }
+                if (ch == U'd') { scene.history_toggle_raw(); break; }
+                if (ch == U'R') { reload_history(); break; }
+                if (ch == U'c') {
+                    const std::string text = scene.history_copy_text();
+                    if (!text.empty()) {
+                        const auto r = dd::clip::copy(text, [](const std::string& s) { term::put(s); });
+                        copy_hint = r.bytes == 0 ? "copy is off (DD_CLIP=off)"
+                                                 : "copied " + std::to_string(r.bytes) + " bytes from history";
+                        copy_hint_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                    }
+                    break;
+                }
+                if (ch == U'r') {
+                    const std::string sid = scene.history_selected_session_id();
+                    if (!sid.empty()) {
+                        scene.set_tab(dd::ui::Tab::Chat);
+                        submit("/resume " + sid);
+                    }
+                    break;
+                }
+            }
+            ed.insert(k.text);
+            break;
+        case K::Paste: ed.insert(k.text); break;
         case K::Enter:
             if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(+1);
+            else if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty()) scene.history_enter();
             else submit(dd::ui::to_utf8(ed.take()));
             break;
         case K::TabGo:
-            if (!k.text.empty() && k.text[0] >= U'1' && k.text[0] <= U'4') scene.set_tab(static_cast<dd::ui::Tab>(k.text[0] - U'1'));
+            if (!k.text.empty() && k.text[0] >= U'1' && k.text[0] <= U'5') {
+                scene.set_tab(static_cast<dd::ui::Tab>(k.text[0] - U'1'));
+                if (scene.tab() == dd::ui::Tab::Sessions) reload_history();
+            }
             break;
-        case K::Backspace: ed.backspace(); break;
+        case K::Backspace:
+            if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty() && scene.history_back()) break;
+            ed.backspace();
+            break;
         case K::Delete: ed.del(); break;
         case K::Left:
             if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(-1);
+            else if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty()) {
+                if (scene.history_in_session()) scene.history_turn_step(-1);
+            }
             else if (ed.cur) --ed.cur;
             break;
         case K::Right:
             if (scene.tab() == dd::ui::Tab::Options && ed.buf.empty()) scene.options_change(+1);
+            else if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty()) {
+                if (scene.history_in_session()) scene.history_turn_step(+1);
+                else scene.history_enter();
+            }
             else if (ed.cur < ed.buf.size()) ++ed.cur;
             break;
         case K::WordLeft: ed.word_left(); break;
         case K::WordRight: ed.word_right(); break;
-        case K::Up: if (scene.tab() == dd::ui::Tab::Options) scene.options_move(-1); else ed.recall(-1); break;
-        case K::Down: if (scene.tab() == dd::ui::Tab::Options) scene.options_move(+1); else ed.recall(+1); break;
+        case K::Up:
+            if (scene.tab() == dd::ui::Tab::Options) scene.options_move(-1);
+            else if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty()) scene.history_move(-1);
+            else ed.recall(-1);
+            break;
+        case K::Down:
+            if (scene.tab() == dd::ui::Tab::Options) scene.options_move(+1);
+            else if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty()) scene.history_move(+1);
+            else ed.recall(+1);
+            break;
         case K::Home: ed.cur = 0; break;
         case K::End: ed.cur = ed.buf.size(); break;
-        case K::PgUp: scene.scroll(std::max(1, rows - 8)); break;
-        case K::PgDn: scene.scroll(-std::max(1, rows - 8)); break;
+        case K::PgUp:
+            if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty()) scene.history_move(-std::max(1, rows / 3));
+            else scene.scroll(std::max(1, rows - 8));
+            break;
+        case K::PgDn:
+            if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty()) scene.history_move(std::max(1, rows / 3));
+            else scene.scroll(-std::max(1, rows - 8));
+            break;
         case K::WheelUp: if (scene.wheel(3)) break; if (scene.over_tools(k.x, k.y)) scene.scroll_tools(-1); else scene.scroll(3); break;
         case K::WheelDown: if (scene.wheel(-3)) break; if (scene.over_tools(k.x, k.y)) scene.scroll_tools(1); else scene.scroll(-3); break;
-        case K::Click:
-            if (scene.click(k.x, k.y)) break;
+        case K::Click: {
+            const auto prev_tab = scene.tab();
+            if (scene.click(k.x, k.y)) {
+                if (scene.tab() == dd::ui::Tab::Sessions && prev_tab != dd::ui::Tab::Sessions) reload_history();
+                break;
+            }
             if (const auto text = scene.copy_at(k.x, k.y)) {
                 const auto r = dd::clip::copy(*text, [](const std::string& s) { term::put(s); });
                 copy_hint = r.bytes == 0 ? "copy is off (DD_CLIP=off)"
@@ -2914,6 +3016,7 @@ int main(int argc, char** argv) {
                 copy_hint_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
             }
             break;
+        }
         case K::MiddleClick:   // X11's paste: PRIMARY, then CLIPBOARD
         case K::CtrlV:
             if (const std::string t = dd::clip::paste(k.k == K::MiddleClick); !t.empty()) ed.insert(dd::ui::from_utf8(t));
@@ -2934,6 +3037,7 @@ int main(int argc, char** argv) {
             break;
         }
         case K::Esc:
+            if (scene.tab() == dd::ui::Tab::Sessions && ed.buf.empty() && scene.history_back()) break;
             if (running.load()) interrupt();
             else if (cmd_busy.load()) scene.note("a command is running (" + cmd_label + "): it cannot be interrupted");
             else ed.clear();
@@ -2991,6 +3095,19 @@ int main(int argc, char** argv) {
         }
         if (!running.load() && worker.joinable()) worker.join();
         if (!cmd_busy.load() && cmd_thread.joinable()) cmd_thread.join();
+        if (!history_busy.load(std::memory_order_acquire) && history_thread.joinable()) history_thread.join();
+        if (scene.tab() == dd::ui::Tab::Sessions && !history_loaded && !history_busy.load(std::memory_order_acquire)) {
+            history_loaded = true;
+            reload_history();
+        }
+        if (const auto hsnap = history_cell.read(); hsnap && *hsnap && *hsnap != last_hist_snap) {
+            last_hist_snap = *hsnap;
+            scene.set_history(last_hist_snap);
+            if (!history_pending_open.empty()) {
+                scene.history_open_session(history_pending_open);
+                history_pending_open.clear();
+            }
+        }
         std::string q;
         if (!running.load() && !cmd_busy.load() && !quit) {
             // The ring first: whatever it holds was typed before anything held back does.
@@ -3080,5 +3197,6 @@ int main(int argc, char** argv) {
     if (busy()) std::_Exit(exit_sig ? 128 + exit_sig : 1);   // a call that would not stop still holds a thread
     if (worker.joinable()) worker.join();
     if (cmd_thread.joinable()) cmd_thread.join();
+    if (history_thread.joinable()) history_thread.join();
     return exit_sig ? dd::core::exit_status_for(exit_sig) : 0;
 }

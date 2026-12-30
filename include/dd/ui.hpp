@@ -34,7 +34,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
+#include "dd/core/history.hpp"
 #include "dd/core/slot_ring.hpp"
 
 namespace dd {
@@ -434,8 +434,8 @@ struct Info {
 std::string wire_line(const LlmStats& s, const TapeView& tape, long in_total, long out_total, long cached_total);
 
 // The panel's tabs. The tab bar is the top border of the main panel.
-enum class Tab { Chat, Cpp, Agents, Options };
-inline constexpr int kTabCount = 4;
+enum class Tab { Chat, Cpp, Agents, Sessions, Options };
+inline constexpr int kTabCount = 5;
 
 // One delegate child as the Agents tab shows it (dd_tui maps tools::ChildView onto this).
 struct AgentLane {
@@ -721,8 +721,38 @@ private:
     void paint_cpp(Frame& f, int x, int y, int w, int h) const;
     void paint_agents(Frame& f, int x, int y, int w, int h);
     void paint_options(Frame& f, int x, int y, int w, int h) const;
+    void paint_sessions(Frame& f, int x, int y, int w, int h);
     void paint_prompt(Frame& f, int x, int y, int w, int& cur_x) const;
     void paint_status(Frame& f, int y, int w) const;
+
+public:
+    // ---- Sessions History & Step-by-Step Replay tab (render thread) ----
+    enum class HistoryFilter : uint8_t { All, Turns, Tools, Errors };
+
+    void set_history(std::shared_ptr<const core::HistoryIndex> idx);
+    bool history_in_session() const { return hist_open_; }
+    void history_move(int d);
+    void history_enter();
+    bool history_back();
+    void history_turn_step(int d);
+    void history_cycle_filter();
+    void history_toggle_raw() { hist_raw_ = !hist_raw_; }
+    bool history_raw() const { return hist_raw_; }
+    HistoryFilter history_filter() const { return hist_filter_; }
+    bool history_open_session(const std::string& sid);
+    std::string history_selected_session_id() const;
+    std::string history_copy_text() const;
+
+private:
+    std::vector<size_t> history_filtered_steps(const core::SessionHistory& sh) const;
+    std::shared_ptr<const core::HistoryIndex> hist_;
+    bool hist_open_ = false;
+    bool hist_raw_ = false;
+    HistoryFilter hist_filter_ = HistoryFilter::All;
+    int hist_sess_sel_ = 0, hist_sess_scroll_ = 0;
+    int hist_step_sel_ = 0, hist_step_scroll_ = 0;
+    struct HistHit { int y; int index; bool is_back; };
+    std::vector<HistHit> hist_hits_;
 };
 
 }  // namespace ui

@@ -35,7 +35,7 @@ TLS_LIBS ?= -lssl -lcrypto
 # Every executable rule writes into build/. Create it while parsing the Makefile,
 # so even direct goals such as `make $(BUILD)/ariadne` work from a clean checkout.
 $(shell mkdir -p $(BUILD))
-CORE := src/core/path.cpp src/core/yaml.cpp src/core/json.cpp src/core/message.cpp src/core/logbook.cpp src/core/warmth.cpp
+CORE := src/core/path.cpp src/core/yaml.cpp src/core/json.cpp src/core/message.cpp src/core/logbook.cpp src/core/warmth.cpp src/core/history.cpp
 VISION := src/tools/vision_tool.cpp src/core/sha256.cpp   # the digest the tool dedupes on links with it
 DESKTOP := src/desktop/client.cpp src/tools/desktop_tools.cpp src/core/sha256.cpp
 SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
