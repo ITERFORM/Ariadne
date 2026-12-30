@@ -98,20 +98,13 @@ std::string error_envelope(desktop::ErrorCode code, const std::string& msg) {
     return core::json_dump(o);
 }
 
-std::string ok_envelope(const desktop::CallResult& r) {
-    Json o = core::json_deep_copy(r.data);
-    if (o.type != Json::Obj) o = json_obj();
-    obj_set(o, "ok", json_bool(true));
-    if (!json_get(o, "revision")) obj_set(o, "revision", json_num(static_cast<double>(r.revision)));
-    return core::json_dump(o);
-}
-
 // Attach a binary PNG frame payload as a standard
 // [[IMAGE <sha256> image/png <base64>]] marker inside a JSON field so the
 // serialized tool output stays valid JSON BOTH before and after
 // core::extract_tool_images() lifts the pixels into Message::images.
 bool attach_png_image(Json& o, const std::vector<std::uint8_t>& bin,
-                      const std::string& method, std::string& err) {
+                      const std::string& method, std::string& err,
+                      std::string* digest_out = nullptr) {
     if (bin.empty()) return true;
     if (!has_png_magic(bin)) {
         err = method + " binary attachment is not a valid PNG";
@@ -126,23 +119,64 @@ bool attach_png_image(Json& o, const std::vector<std::uint8_t>& bin,
     obj_set(img, "sha256", json_str(digest));
     obj_set(img, "payload", json_str("[[IMAGE " + digest + " image/png " + b64 + "]]"));
     obj_set(o, "image", std::move(img));
+    if (digest_out) *digest_out = digest;
     return true;
+}
+
+std::int64_t json_int_or(const Json& o, const char* key, std::int64_t fallback = 0) {
+    const Json* v = json_get(o, key);
+    return (v && v->type == Json::Num) ? static_cast<std::int64_t>(v->num) : fallback;
+}
+
+bool json_bool_or(const Json& o, const char* key, bool fallback = false) {
+    const Json* v = json_get(o, key);
+    return (v && v->type == Json::Bool) ? v->b : fallback;
+}
+
+std::string json_str_or(const Json& o, const char* key, const char* fallback = "") {
+    const Json* v = json_get(o, key);
+    return (v && v->type == Json::Str) ? v->str : std::string(fallback);
 }
 
 // Forward a generic desktop verb, enforcing action budget for mutating verbs,
 // optionally lifting binary PNG attachments into multimodal image markers,
-// and never echoing secret text.
+// optionally auto-observing mutating GUI actions (1-round-trip action -> live
+// diff + fresh capture_id + PNG frame, with auto-grid on miss), and never
+// echoing secret text.
 std::function<std::string(const Json&)> make_verb_handler(desktop::DesktopRuntimeClient& client,
                                                           std::string method,
                                                           bool mutating,
-                                                          bool may_attach_png = false) {
-    return [&client, method = std::move(method), mutating, may_attach_png](const Json& args) -> std::string {
+                                                          bool may_attach_png = false,
+                                                          int default_observe_ms = 0,
+                                                          DesktopPerceiver* perceiver = nullptr) {
+    return [&client, method = std::move(method), mutating, may_attach_png, default_observe_ms,
+            perceiver](const Json& args) -> std::string {
         if (mutating) {
             std::string berr;
             if (!client.consume_action_budget(&berr))
                 return error_envelope(desktop::ErrorCode::Rejected, berr);
         }
-        const desktop::CallResult r = client.call(method, args.type == Json::Obj ? args : json_obj());
+
+        // Extract harness-side observation options (`observe_ms`, `grid`) before
+        // forwarding strict daemon params to desktopd.
+        int observe_ms = default_observe_ms;
+        bool want_grid = false;
+        Json wire_args = args.type == Json::Obj ? core::json_deep_copy(args) : json_obj();
+        if (default_observe_ms > 0 && wire_args.type == Json::Obj) {
+            if (const Json* om = json_get(wire_args, "observe_ms"); om && om->type == Json::Num) {
+                observe_ms = static_cast<int>(om->num);
+                if (observe_ms < 0) observe_ms = 0;
+                if (observe_ms > 15000) observe_ms = 15000;
+            }
+            if (const Json* gr = json_get(wire_args, "grid"); gr && gr->type == Json::Bool) {
+                want_grid = gr->b;
+            }
+            std::erase_if(wire_args.obj, [](const auto& kv) {
+                return kv.first == "observe_ms" || kv.first == "grid";
+            });
+        }
+
+        const desktop::CallResult r = client.call(method, wire_args);
         if (!r.ok) return error_envelope(r.code, r.error);
 
         // Secret typing: strip any accidental echoed text from the reply envelope.
@@ -158,17 +192,75 @@ std::function<std::string(const Json&)> make_verb_handler(desktop::DesktopRuntim
                 return core::json_dump(safe);
             }
         }
+
+        Json o = core::json_deep_copy(r.data);
+        if (o.type != Json::Obj) o = json_obj();
+        obj_set(o, "ok", json_bool(true));
+        if (!json_get(o, "revision")) obj_set(o, "revision", json_num(static_cast<double>(r.revision)));
+
+        // Direct PNG attachment (desktop_snapshot / desktop_screenshot / desktop_detect_change / desktop_wait_for_element).
         if (may_attach_png && !r.binary.empty()) {
-            Json o = core::json_deep_copy(r.data);
-            if (o.type != Json::Obj) o = json_obj();
-            obj_set(o, "ok", json_bool(true));
-            if (!json_get(o, "revision")) obj_set(o, "revision", json_num(static_cast<double>(r.revision)));
-            std::string perr;
-            if (!attach_png_image(o, r.binary, method, perr))
+            std::string perr, digest;
+            if (!attach_png_image(o, r.binary, method, perr, &digest))
                 return error_envelope(desktop::ErrorCode::ProtocolError, perr);
+            if (perceiver && !digest.empty()) {
+                perceiver->record_frame(digest, r.revision, json_int_or(o, "capture_id", 0));
+            }
             return core::json_dump(o);
         }
-        return ok_envelope(r);
+
+        // 1-round-trip live visual feedback after mutating GUI actions:
+        // wait briefly for screen change, return fresh capture_id/revision/changed/bbox
+        // and the new PNG frame directly on this tool result. If the action did not
+        // register (changed=false) or grid=true was requested, attach a gridded frame
+        // so the model immediately corrects coordinates without a second diagnostic turn.
+        if (default_observe_ms > 0 && observe_ms > 0) {
+            Json dreq = json_obj();
+            obj_set(dreq, "timeout_ms", json_num(static_cast<double>(observe_ms)));
+            obj_set(dreq, "poll_ms", json_num(80.0));
+            obj_set(dreq, "include_png", json_bool(true));
+            const desktop::CallResult obs = client.call("desktop_detect_change", dreq, observe_ms + 3000);
+            if (obs.ok) {
+                const bool changed = json_bool_or(obs.data, "changed", false);
+                obj_set(o, "changed", json_bool(changed));
+                if (const Json* ratio = json_get(obs.data, "change_ratio"))
+                    obj_set(o, "change_ratio", core::json_deep_copy(*ratio));
+                if (const Json* cp = json_get(obs.data, "changed_pixels"))
+                    obj_set(o, "changed_pixels", core::json_deep_copy(*cp));
+                if (const Json* bbox = json_get(obs.data, "bbox"))
+                    obj_set(o, "bbox", core::json_deep_copy(*bbox));
+
+                const std::vector<std::uint8_t>* frame_bin = &obs.binary;
+                std::uint64_t fresh_rev = obs.revision ? obs.revision : r.revision;
+                std::int64_t fresh_cid = json_int_or(obs.data, "capture_id", json_int_or(o, "capture_id", 0));
+
+                desktop::CallResult grid_obs;
+                if ((!changed || want_grid) && (method == "desktop_click" || method == "desktop_drag")) {
+                    Json greq = json_obj();
+                    obj_set(greq, "grid", json_bool(true));
+                    obj_set(greq, "grid_step", json_num(100.0));
+                    grid_obs = client.call("desktop_screenshot", greq, 3000);
+                    if (grid_obs.ok && !grid_obs.binary.empty()) {
+                        frame_bin = &grid_obs.binary;
+                        if (grid_obs.revision) fresh_rev = grid_obs.revision;
+                        if (const std::int64_t gcid = json_int_or(grid_obs.data, "capture_id", 0); gcid > 0)
+                            fresh_cid = gcid;
+                        obj_set(o, "grid", json_bool(true));
+                    }
+                }
+
+                obj_set(o, "revision", json_num(static_cast<double>(fresh_rev)));
+                if (fresh_cid > 0) obj_set(o, "capture_id", json_num(static_cast<double>(fresh_cid)));
+
+                if (frame_bin && !frame_bin->empty() && has_png_magic(*frame_bin)) {
+                    std::string perr, digest;
+                    if (attach_png_image(o, *frame_bin, method, perr, &digest) && perceiver && !digest.empty()) {
+                        perceiver->record_frame(digest, fresh_rev, fresh_cid);
+                    }
+                }
+            }
+        }
+        return core::json_dump(o);
     };
 }
 
@@ -190,7 +282,99 @@ ToolContract write_contract() {
 
 }  // namespace
 
-std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& client) {
+void DesktopPerceiver::record_frame(const std::string& sha256, std::uint64_t rev, std::int64_t capture_id) {
+    if (!sha256.empty()) last_image_sha256 = sha256;
+    if (rev > 0) last_revision = rev;
+    if (capture_id > 0) last_capture_id = capture_id;
+}
+
+void DesktopPerceiver::perceive_turn(desktop::DesktopRuntimeClient& client, core::Message& um,
+                                     bool server_has_vision) {
+    const desktop::CallResult r = client.call("desktop_snapshot", json_obj(), 2500);
+    if (!r.ok) return;
+
+    const std::int64_t sw = json_int_or(r.data, "screen_width", 0);
+    const std::int64_t sh = json_int_or(r.data, "screen_height", 0);
+    const std::int64_t cid = json_int_or(r.data, "capture_id", 0);
+    const std::uint64_t rev = r.revision;
+    std::string focused = json_str_or(r.data, "focused_window_title");
+    if (focused.empty()) focused = json_str_or(r.data, "focus");
+
+    std::string win_lines;
+    int app_count = 0;
+    if (const Json* wins = json_get(r.data, "windows"); wins && wins->type == Json::Arr) {
+        for (const auto& wp : wins->arr) {
+            if (!wp || wp->type != Json::Obj) continue;
+            const std::string title = json_str_or(*wp, "title");
+            if (title.find("i3bar") != std::string::npos) continue;
+            const bool vis = json_bool_or(*wp, "visible", true);
+            if (!vis) continue;
+            ++app_count;
+            const std::int64_t wid = json_int_or(*wp, "id", 0);
+            const bool foc = json_bool_or(*wp, "focused", false);
+            const std::int64_t wx = json_int_or(*wp, "x", 0);
+            const std::int64_t wy = json_int_or(*wp, "y", 0);
+            const std::int64_t ww = json_int_or(*wp, "width", 0);
+            const std::int64_t wh = json_int_or(*wp, "height", 0);
+            win_lines += "- id=" + std::to_string(wid) + (foc ? " [FOCUSED] \"" : " \"") + title +
+                         "\" (" + std::to_string(wx) + "," + std::to_string(wy) + " " +
+                         std::to_string(ww) + "x" + std::to_string(wh) + ")\n";
+        }
+    }
+    if (app_count == 0 && !focused.empty() && focused.find("i3bar") == std::string::npos) {
+        app_count = 1;
+        win_lines += "- [FOCUSED] \"" + focused + "\"\n";
+    }
+
+    std::string sha;
+    if (!r.binary.empty() && has_png_magic(r.binary)) {
+        const std::string raw_str(reinterpret_cast<const char*>(r.binary.data()), r.binary.size());
+        sha = core::sha256_hex(raw_str);
+    }
+
+    const std::string state_sig = std::to_string(sw) + "x" + std::to_string(sh) + "|" + focused + "|" + win_lines;
+    const bool state_changed = !observed_once || state_sig != last_state_sig;
+    const bool frame_changed = !sha.empty() && sha != last_image_sha256;
+
+    std::string block;
+    if (state_changed || frame_changed) {
+        block = "\n\n<desktop-live screen=\"" + std::to_string(sw) + "x" + std::to_string(sh) +
+                "\" revision=\"" + std::to_string(rev) + "\" capture_id=\"" + std::to_string(cid) +
+                "\" apps=\"" + std::to_string(app_count) + "\"";
+        if (!focused.empty()) block += " focused=\"" + focused + "\"";
+        block += ">\n";
+        if (app_count == 0) {
+            block += "(no application windows open; use desktop_launch to start one)\n";
+        } else {
+            block += win_lines;
+        }
+        block += "</desktop-live>";
+    } else {
+        block = "\n\n<desktop-live unchanged=\"true\" screen=\"" + std::to_string(sw) + "x" + std::to_string(sh) +
+                "\" revision=\"" + std::to_string(rev) + "\" capture_id=\"" + std::to_string(cid) +
+                "\" apps=\"" + std::to_string(app_count) + "\"/>";
+    }
+    um.content += block;
+
+    // Attach the live PNG frame on Turn 1 (when any app is open) and whenever the screen changed,
+    // without re-sending duplicate frames across unchanged coding/chat turns.
+    if (server_has_vision && app_count > 0 && frame_changed) {
+        core::ImageRef ir;
+        ir.digest = sha;
+        ir.mime = "image/png";
+        ir.b64 = b64_encode_bytes(r.binary);
+        um.images.push_back(std::move(ir));
+    }
+
+    if (!sha.empty()) last_image_sha256 = sha;
+    last_state_sig = state_sig;
+    last_revision = rev;
+    last_capture_id = cid;
+    observed_once = true;
+}
+
+std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& client,
+                                                 DesktopPerceiver* perceiver) {
     std::vector<ToolEntry> out;
     auto add = [&](const char* name, Json schema, ToolContract contract,
                    std::function<std::string(const Json&)> handler) {
@@ -206,60 +390,65 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
     // 1. desktop_status (read-only)
     add("desktop_status",
         make_schema(
-            "Read-only status of Ariadne's isolated Podman desktop: revision, window count, focused window, capture backend, and app catalog summary.",
+            "Read-only status of Ariadne's isolated Podman desktop: revision, window count, focused window, capture backend, and app catalog summary. (Note: <desktop-live> already gives current windows, capture_id, and revision at turn start.)",
             {}),
         read_contract(),
-        make_verb_handler(client, "desktop_status", false));
+        make_verb_handler(client, "desktop_status", false, false, 0, perceiver));
 
     // 2. desktop_snapshot (read-only + multimodal PNG transport)
     add("desktop_snapshot",
         make_schema(
-            "Observe Ariadne's isolated desktop: refresh the i3 window tree and capture a real PNG screenshot delivered to vision as an image part. Returns revision, capture_id, screen_width, screen_height, windows, and focus for grounded clicks/drags/scrolls. For pixel-accurate clicking or dragging (boards, buttons, canvases), call desktop_screenshot(grid=true) to see exact labeled screen coordinates instead of guessing.",
+            "Observe Ariadne's isolated desktop: refresh the i3 window tree and capture a real PNG screenshot delivered to vision. Only needed if you explicitly want a fresh full-screen capture outside an action; <desktop-live> and mutating desktop_* actions already attach live frames.",
             {}),
         read_contract(),
-        make_verb_handler(client, "desktop_snapshot", false, true));
+        make_verb_handler(client, "desktop_snapshot", false, true, 0, perceiver));
 
     // 3. desktop_launch (allowlisted app catalog only)
     add("desktop_launch",
         make_schema(
-            "Launch an allowlisted graphical application inside Ariadne's isolated desktop by catalog app_id (fixed daemon argv, no shell).",
-            {{"app_id", jsp(str_prop("catalog application id to launch"))}},
+            "Launch an allowlisted graphical application inside Ariadne's isolated desktop by catalog app_id (fixed daemon argv, no shell). Automatically observes and returns the updated screen frame + fresh capture_id/revision.",
+            {{"app_id", jsp(str_prop("catalog application id to launch"))},
+             {"observe_ms", jsp(int_prop("ms to wait for UI change after launch (default 1500, 0 to skip)"))}},
             {"app_id"}),
         write_contract(),
-        make_verb_handler(client, "desktop_launch", true));
+        make_verb_handler(client, "desktop_launch", true, false, 1500, perceiver));
 
     // 4. desktop_focus
     add("desktop_focus",
         make_schema(
-            "Focus a window on Ariadne's isolated desktop. Provide exactly one of window_id (from desktop_snapshot) or title (unique substring).",
-            {{"window_id", jsp(int_prop("X11/i3 window id from desktop_snapshot"))},
-             {"title", jsp(str_prop("unique window title substring"))}}),
+            "Focus a window on Ariadne's isolated desktop. Provide window_id or title substring. Automatically returns the updated screen frame + fresh capture_id/revision.",
+            {{"window_id", jsp(int_prop("X11/i3 window id from <desktop-live> or desktop_snapshot"))},
+             {"title", jsp(str_prop("unique window title substring"))},
+             {"observe_ms", jsp(int_prop("ms to wait for UI change after focus (default 800, 0 to skip)"))}},
+            {}),
         write_contract(),
-        make_verb_handler(client, "desktop_focus", true));
+        make_verb_handler(client, "desktop_focus", true, false, 800, perceiver));
 
-    // 5. desktop_click (freshness-grounded; dual screen-absolute or window-relative)
+    // 5. desktop_click (freshness-grounded; 1-round-trip auto-observe + auto-grid on miss)
     add("desktop_click",
         make_schema(
-            "Click via native XTEST at EITHER screen-absolute coordinates (x, y from desktop_screenshot(grid=true) or desktop_find) OR window-relative offsets (window_id|title + dx, dy). Requires fresh capture_id and revision. Reply includes exact root_x, root_y clicked; use desktop_detect_change to verify the UI responded.",
-            {{"window_id", jsp(int_prop("window id from desktop_snapshot (window-relative mode)"))},
+            "Click via native XTEST at screen-absolute (x, y) OR window-relative (window_id|title + dx, dy). Automatically observes the UI response and returns changed, bbox, fresh capture_id/revision, and the new live PNG frame (auto-attaching a labeled coordinate grid if changed=false or grid=true).",
+            {{"window_id", jsp(int_prop("window id (window-relative mode)"))},
              {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
              {"dx", jsp(int_prop("window-relative x offset in pixels"))},
              {"dy", jsp(int_prop("window-relative y offset in pixels"))},
-             {"x", jsp(int_prop("screen-absolute x coordinate in pixels (matches screenshot pixels)"))},
-             {"y", jsp(int_prop("screen-absolute y coordinate in pixels (matches screenshot pixels)"))},
+             {"x", jsp(int_prop("screen-absolute x coordinate in pixels"))},
+             {"y", jsp(int_prop("screen-absolute y coordinate in pixels"))},
              {"right", jsp(bool_prop("true for right-click"))},
              {"double_click", jsp(bool_prop("true for double-click"))},
-             {"capture_id", jsp(int_prop("capture_id from latest desktop_snapshot/desktop_screenshot"))},
-             {"revision", jsp(int_prop("revision from latest desktop_snapshot/desktop_screenshot"))}},
+             {"capture_id", jsp(int_prop("capture_id from <desktop-live> or last desktop reply"))},
+             {"revision", jsp(int_prop("revision from <desktop-live> or last desktop reply"))},
+             {"observe_ms", jsp(int_prop("ms to wait for screen change after click (default 1200, 0 to skip)"))},
+             {"grid", jsp(bool_prop("true to overlay yellow screen-coordinate grid on the returned frame"))}},
             {"capture_id", "revision"}),
         write_contract(),
-        make_verb_handler(client, "desktop_click", true));
+        make_verb_handler(client, "desktop_click", true, false, 1200, perceiver));
 
-    // 6. desktop_drag (freshness-grounded smooth drag-and-drop)
+    // 6. desktop_drag (freshness-grounded smooth drag-and-drop; 1-round-trip auto-observe + auto-grid on miss)
     add("desktop_drag",
         make_schema(
-            "Drag-and-drop via smooth interpolated XTEST pointer motion (e.g. chess pieces, sliders, files). Provide EITHER screen coordinates (x1, y1, x2, y2 from desktop_screenshot(grid=true)) OR window-relative offsets (window_id|title + dx1, dy1, dx2, dy2). Requires fresh capture_id and revision; verify the move landed with desktop_detect_change.",
-            {{"window_id", jsp(int_prop("window id from desktop_snapshot (window-relative mode)"))},
+            "Drag-and-drop via smooth interpolated XTEST motion (e.g. chess pieces, sliders, files) at screen-absolute (x1, y1, x2, y2) OR window-relative (window_id|title + dx1, dy1, dx2, dy2). Automatically observes the UI response and returns changed, bbox, fresh capture_id/revision, and the new live PNG frame (auto-attaching a labeled coordinate grid if changed=false or grid=true).",
+            {{"window_id", jsp(int_prop("window id (window-relative mode)"))},
              {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
              {"x1", jsp(int_prop("screen-absolute start x"))},
              {"y1", jsp(int_prop("screen-absolute start y"))},
@@ -272,49 +461,54 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"steps", jsp(int_prop("interpolation steps (2..60, default 12)"))},
              {"duration_ms", jsp(int_prop("total drag duration in ms (40..3000, default 220)"))},
              {"right", jsp(bool_prop("true to drag with right mouse button"))},
-             {"capture_id", jsp(int_prop("capture_id from latest desktop_snapshot/desktop_screenshot"))},
-             {"revision", jsp(int_prop("revision from latest desktop_snapshot/desktop_screenshot"))}},
+             {"capture_id", jsp(int_prop("capture_id from <desktop-live> or last desktop reply"))},
+             {"revision", jsp(int_prop("revision from <desktop-live> or last desktop reply"))},
+             {"observe_ms", jsp(int_prop("ms to wait for screen change after drag (default 1200, 0 to skip)"))},
+             {"grid", jsp(bool_prop("true to overlay yellow screen-coordinate grid on the returned frame"))}},
             {"capture_id", "revision"}),
         write_contract(),
-        make_verb_handler(client, "desktop_drag", true));
+        make_verb_handler(client, "desktop_drag", true, false, 1200, perceiver));
 
-    // 6. desktop_type
+    // 7. desktop_type
     add("desktop_type",
         make_schema(
-            "Type UTF-8 text into the currently focused window on Ariadne's isolated desktop. Set secret=true for sensitive text (never logged or echoed).",
+            "Type UTF-8 text into the currently focused window on Ariadne's isolated desktop. Set secret=true for sensitive text (never logged or echoed). Non-secret typing automatically returns the updated screen frame.",
             {{"text", jsp(str_prop("UTF-8 text to type"))},
-             {"secret", jsp(bool_prop("true to redact payload from logs and replies"))}},
+             {"secret", jsp(bool_prop("true to redact payload from logs and replies"))},
+             {"observe_ms", jsp(int_prop("ms to wait for UI change after typing (default 600, 0 to skip)"))}},
             {"text"}),
         write_contract(),
-        make_verb_handler(client, "desktop_type", true));
+        make_verb_handler(client, "desktop_type", true, false, 600, perceiver));
 
-    // 7. desktop_key
+    // 8. desktop_key
     add("desktop_key",
         make_schema(
-            "Send a native XTEST key chord (keysym names, e.g. [\"ctrl\",\"s\"], [\"Return\"]). All keys are released before returning.",
-            {{"keys", jsp(str_array_prop("ordered list of X11 keysym names"))}},
+            "Send a native XTEST key chord (keysym names, e.g. [\"ctrl\",\"s\"], [\"Return\"]). All keys are released before returning. Automatically returns the updated screen frame + fresh capture_id/revision.",
+            {{"keys", jsp(str_array_prop("ordered list of X11 keysym names"))},
+             {"observe_ms", jsp(int_prop("ms to wait for UI change after key chord (default 600, 0 to skip)"))}},
             {"keys"}),
         write_contract(),
-        make_verb_handler(client, "desktop_key", true));
+        make_verb_handler(client, "desktop_key", true, false, 600, perceiver));
 
     // 9. desktop_scroll (freshness-grounded; dual screen-absolute or window-relative)
     add("desktop_scroll",
         make_schema(
-            "Scroll at screen-absolute (x, y) OR window-relative (window_id|title + optional dx, dy). clicks > 0 down, < 0 up. Requires fresh capture_id and revision.",
-            {{"window_id", jsp(int_prop("window id from desktop_snapshot"))},
+            "Scroll at screen-absolute (x, y) OR window-relative (window_id|title + optional dx, dy). clicks > 0 down, < 0 up. Automatically returns the updated screen frame + fresh capture_id/revision.",
+            {{"window_id", jsp(int_prop("window id"))},
              {"title", jsp(str_prop("unique window title substring"))},
              {"dx", jsp(int_prop("optional window-relative x offset"))},
              {"dy", jsp(int_prop("optional window-relative y offset"))},
              {"x", jsp(int_prop("optional screen-absolute x coordinate"))},
              {"y", jsp(int_prop("optional screen-absolute y coordinate"))},
              {"clicks", jsp(int_prop("scroll notches (>0 down, <0 up)"))},
-             {"capture_id", jsp(int_prop("capture_id from latest desktop_snapshot"))},
-             {"revision", jsp(int_prop("revision from latest desktop_snapshot"))}},
+             {"capture_id", jsp(int_prop("capture_id from <desktop-live> or last desktop reply"))},
+             {"revision", jsp(int_prop("revision from <desktop-live> or last desktop reply"))},
+             {"observe_ms", jsp(int_prop("ms to wait for UI change after scroll (default 600, 0 to skip)"))}},
             {"clicks", "capture_id", "revision"}),
         write_contract(),
-        make_verb_handler(client, "desktop_scroll", true));
+        make_verb_handler(client, "desktop_scroll", true, false, 600, perceiver));
 
-    // 9. desktop_wait (read-only)
+    // 10. desktop_wait (read-only)
     add("desktop_wait",
         make_schema(
             "Wait up to timeout_ms (max 30000) for a window matching title to appear (gone=false) or disappear (gone=true).",
@@ -323,16 +517,18 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"timeout_ms", jsp(int_prop("bounded wait in milliseconds (1..30000)"))}},
             {"title"}),
         read_contract(),
-        make_verb_handler(client, "desktop_wait", false));
+        make_verb_handler(client, "desktop_wait", false, false, 0, perceiver));
 
-    // 10. desktop_close
+    // 11. desktop_close
     add("desktop_close",
         make_schema(
             "Close a window politely via i3 WM close request (protected windows are refused by desktopd). Provide window_id or title.",
-            {{"window_id", jsp(int_prop("window id from desktop_snapshot"))},
-             {"title", jsp(str_prop("unique window title substring"))}}),
+            {{"window_id", jsp(int_prop("window id"))},
+             {"title", jsp(str_prop("unique window title substring"))},
+             {"observe_ms", jsp(int_prop("ms to wait for UI change after close (default 800, 0 to skip)"))}},
+            {}),
         write_contract(),
-        make_verb_handler(client, "desktop_close", true));
+        make_verb_handler(client, "desktop_close", true, false, 800, perceiver));
 
     // 12. desktop_clipboard_set
     add("desktop_clipboard_set",
@@ -341,7 +537,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
             {{"text", jsp(str_prop("UTF-8 clipboard text"))}},
             {"text"}),
         write_contract(),
-        make_verb_handler(client, "desktop_clipboard_set", true));
+        make_verb_handler(client, "desktop_clipboard_set", true, false, 0, perceiver));
 
     // 13. desktop_screenshot (read-only + multimodal PNG; crop/window + optional coordinate grid)
     add("desktop_screenshot",
@@ -357,7 +553,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"grid_step", jsp(int_prop("grid spacing in pixels (20..500, default 100)"))}},
             {}),
         read_contract(),
-        make_verb_handler(client, "desktop_screenshot", false, true));
+        make_verb_handler(client, "desktop_screenshot", false, true, 0, perceiver));
 
     // 14. desktop_detect_change (read-only fast pixel-diff + optional bounded wait + optional PNG)
     add("desktop_detect_change",
@@ -376,7 +572,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"include_png", jsp(bool_prop("true to attach the new PNG screenshot"))}},
             {}),
         read_contract(),
-        make_verb_handler(client, "desktop_detect_change", false, true));
+        make_verb_handler(client, "desktop_detect_change", false, true, 0, perceiver));
 
     // 15. desktop_extract (read-only clipboard or OCR region text extraction)
     add("desktop_extract",
@@ -393,7 +589,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"timeout_ms", jsp(int_prop("timeout in ms (100..15000)"))}},
             {}),
         read_contract(),
-        make_verb_handler(client, "desktop_extract", false));
+        make_verb_handler(client, "desktop_extract", false, false, 0, perceiver));
 
     // 16. desktop_find (read-only OCR text search or native ARGB hex color-cluster finder)
     add("desktop_find",
@@ -412,7 +608,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"title", jsp(str_prop("optional search window title substring"))}},
             {}),
         read_contract(),
-        make_verb_handler(client, "desktop_find", false));
+        make_verb_handler(client, "desktop_find", false, false, 0, perceiver));
 
     // 17. desktop_wait_for_element (read-only bounded poll for OCR text or color match)
     add("desktop_wait_for_element",
@@ -435,7 +631,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
              {"include_png", jsp(bool_prop("true to attach the PNG screenshot when satisfied"))}},
             {}),
         read_contract(),
-        make_verb_handler(client, "desktop_wait_for_element", false, true));
+        make_verb_handler(client, "desktop_wait_for_element", false, true, 0, perceiver));
 
     return out;
 }
@@ -447,7 +643,8 @@ DesktopBoot init_desktop_tools(const core::Config& cfg, int health_timeout_ms) {
     if (!boot.config_ok || !boot.cfg.enabled) return boot;
     if (boot.client->health_check(&boot.summary, health_timeout_ms)) {
         boot.ready = true;
-        boot.tools = make_desktop_tool_entries(*boot.client);
+        boot.perceiver = std::make_shared<DesktopPerceiver>();
+        boot.tools = make_desktop_tool_entries(*boot.client, boot.perceiver.get());
     }
     return boot;
 }

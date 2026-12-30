@@ -1307,8 +1307,8 @@ static void test_prompt() {
         h.desktop = true;
         chk(has(PromptComposer::harness_contract(h), "Isolated desktop"), "prompt: desktop tools add desktop line");
         const std::string dc = PromptComposer::desktop_contract();
-        chk(has(dc, "Calibrate geometry ONCE") && has(dc, "desktop_detect_change") && has(dc, "Act, do not larp"),
-            "prompt: desktop_contract enforces calibrate-once delta-only execution");
+        chk(has(dc, "<desktop-live>") && has(dc, "Calibrate geometry ONCE") && has(dc, "Act, do not larp"),
+            "prompt: desktop_contract enforces live-stream calibrate-once delta-only execution");
     }
     PromptComposer::Contract c;
     const std::string both = PromptComposer::retrieval_contract(c);

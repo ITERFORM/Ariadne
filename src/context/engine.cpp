@@ -445,6 +445,7 @@ void TapeEngine::begin_turn(const std::string& user_message) {
     Message um;
     um.role = "user";
     um.content = user_message;
+    if (on_turn_message) on_turn_message(um);
     session_->append(std::move(um));
     injection_.clear();
 

@@ -158,13 +158,13 @@ std::string PromptComposer::harness_contract(const Harness& h) {
 
 std::string PromptComposer::desktop_contract() {
     return
-        "## Isolated desktop (interactive GUI discipline)\n"
-        "You are driving a real X11 desktop through desktop_* tools. Execute decisively; never narrate or re-scan what you already know.\n"
-        "- Calibrate geometry ONCE: on a board, grid, form, or canvas, take ONE desktop_screenshot(grid=true) to read the exact origin (x0, y0) and cell/button centers from the yellow coordinate ticks. Compute later targets mathematically from that calibration — NEVER re-read the whole board or re-enumerate unchanged squares/elements from pixels on subsequent turns.\n"
-        "- Track state by deltas only: keep a 1-line running state (e.g. move list or current step). After an action (desktop_click / desktop_drag / desktop_key), use desktop_detect_change(timeout_ms=2500, include_png=true) (or a tight crop) to read ONLY what changed, then issue the next move/action immediately.\n"
-        "- Act, do not larp: on interactive turns keep reasoning and prose minimal (1–3 short lines: observed delta -> next action -> exact screen coordinates) and call the tool right away. Never write paragraphs debating whether something is in column 3 or 4.\n"
-        "- Never repeat a dead coordinate: if an action returns changed=false or does not register, stop guessing — take ONE desktop_screenshot(grid=true) crop around the target, read the yellow coordinate labels directly, correct the offset, and execute.\n"
-        "- Prefer calibrated screen-absolute coordinates (x, y / x1, y1, x2, y2). On click-or-drag UIs (e.g. board games), use whichever gesture succeeds first and stick to it.";
+        "## Isolated desktop (live visual stream — act immediately)\n"
+        "You have live awareness of Ariadne's isolated X11 desktop:\n"
+        "- Turn-start state is ALREADY delivered in <desktop-live> (open windows, focus, screen WxH, fresh capture_id/revision, and the live screen frame when apps are open). NEVER waste Turn 1 calling desktop_status or desktop_snapshot to 'inspect the desktop first' — act immediately using the capture_id and revision already in <desktop-live>.\n"
+        "- 1 call per action: every mutating desktop_* action (desktop_click, desktop_drag, desktop_key, desktop_type, desktop_scroll, desktop_launch, desktop_focus) automatically observes the UI response and returns changed, bbox, fresh capture_id/revision, and the updated live frame. Do NOT follow actions with separate desktop_snapshot or desktop_detect_change calls unless you need a longer wait (or pass observe_ms directly).\n"
+        "- Calibrate geometry ONCE: on a board, grid, form, or canvas, pass grid=true once (or take ONE desktop_screenshot(grid=true)) to read exact origin (x0, y0) and cell centers from the yellow ticks. Compute later targets mathematically — NEVER re-read the whole board or re-enumerate unchanged elements from pixels on later turns.\n"
+        "- Track state by deltas only: keep a 1-line running state (e.g. move list or current step). Read ONLY what changed in the returned frame and immediately issue the next move/action.\n"
+        "- Act, do not larp: on interactive turns keep reasoning and prose to 1–3 short lines (observed delta -> next action -> exact screen coordinates) and call the tool right away. If changed=false, read the auto-attached yellow coordinate grid once, correct the offset, and execute.";
 }
 
 PromptComposer::Instructions PromptComposer::instructions_mode(const std::string& configured, bool is_maze) {

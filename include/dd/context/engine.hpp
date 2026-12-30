@@ -133,6 +133,10 @@ public:
     std::function<void(bool)> on_recall;                  // a turn recall started / ended
     // what a turn recall brought, and its one-line summary; unset: the summary goes to on_note
     std::function<void(const Prefetch&, const std::string&)> on_prefetch;
+    // optional live turn-start perception hook (worker thread, before appending the user message
+    // to the session): enriches um with live environment state/images (e.g. isolated desktop)
+    // while keeping the static system prompt 100% prefix-cached.
+    std::function<void(core::Message&)> on_turn_message;
 
 private:
     struct Prep {

@@ -448,18 +448,54 @@ int main() {
             CHECK(wm.images.size() == 1, "desktop_wait_for_element(include_png) lifts 1 PNG");
         }
 
-        // Screen-absolute click + drag (consumes budget #1 and #2)
+        // DesktopPerceiver: live turn-start perception + frame deduplication
         {
-            const core::Json sc = core::json_parse(reg.dispatch(
-                "desktop_click", core::json_parse(R"({"x":320,"y":240,"capture_id":42,"revision":7})")));
-            CHECK(core::json_get(sc, "ok")->b && core::json_get(sc, "clicked")->b,
-                  "screen-absolute desktop_click succeeds without dx/dy");
+            tools::DesktopPerceiver perc;
+            core::Message um1;
+            um1.role = "user";
+            um1.content = "play e4";
+            perc.perceive_turn(client, um1, true);
+            CHECK(um1.content.find("<desktop-live ") != std::string::npos &&
+                      um1.content.find("capture_id=\"42\"") != std::string::npos &&
+                      um1.content.find("Firefox") != std::string::npos,
+                  "perceive_turn injects <desktop-live> window state & capture_id on Turn 1");
+            CHECK(um1.images.size() == 1, "perceive_turn attaches live PNG frame on Turn 1");
 
-            const core::Json dr = core::json_parse(reg.dispatch(
+            // Second turn with identical screen/windows deduplicates PNG and marks unchanged
+            core::Message um2;
+            um2.role = "user";
+            um2.content = "next move";
+            perc.perceive_turn(client, um2, true);
+            CHECK(um2.content.find("unchanged=\"true\"") != std::string::npos &&
+                      um2.content.find("capture_id=\"42\"") != std::string::npos,
+                  "perceive_turn compacts unchanged turn-start state while keeping capture_id");
+            CHECK(um2.images.empty(), "perceive_turn deduplicates identical PNG frame across turns");
+        }
+
+        // Screen-absolute click + drag (consumes budget #1 and #2) with 1-round-trip auto-observation
+        {
+            core::Message cm;
+            cm.role = "tool";
+            cm.content = reg.dispatch(
+                "desktop_click", core::json_parse(R"({"x":320,"y":240,"capture_id":42,"revision":7})"));
+            core::extract_tool_images(cm);
+            const core::Json sc = core::json_parse(cm.content);
+            CHECK(core::json_get(sc, "ok")->b && core::json_get(sc, "clicked")->b &&
+                      core::json_get(sc, "changed")->b,
+                  "screen-absolute desktop_click succeeds and auto-observes change");
+            CHECK(cm.images.size() == 1, "desktop_click auto-attaches post-action live PNG");
+
+            core::Message dm;
+            dm.role = "tool";
+            dm.content = reg.dispatch(
                 "desktop_drag",
-                core::json_parse(R"({"x1":100,"y1":200,"x2":300,"y2":400,"steps":10,"duration_ms":200,"capture_id":42,"revision":7})")));
-            CHECK(core::json_get(dr, "ok")->b && core::json_get(dr, "dragged")->b,
-                  "screen-absolute desktop_drag succeeds");
+                core::json_parse(R"({"x1":100,"y1":200,"x2":300,"y2":400,"steps":10,"duration_ms":200,"capture_id":42,"revision":7})"));
+            core::extract_tool_images(dm);
+            const core::Json dr = core::json_parse(dm.content);
+            CHECK(core::json_get(dr, "ok")->b && core::json_get(dr, "dragged")->b &&
+                      core::json_get(dr, "changed")->b,
+                  "screen-absolute desktop_drag succeeds and auto-observes change");
+            CHECK(dm.images.size() == 1, "desktop_drag auto-attaches post-action live PNG");
         }
 
         // Stale revision click rejected by daemon and preserved as structured error (consumes budget #3)

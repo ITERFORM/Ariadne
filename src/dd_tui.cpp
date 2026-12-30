@@ -1644,6 +1644,14 @@ int main(int argc, char** argv) {
     }
     auto desktop_boot = dd::tools::boot_and_register_desktop(cfg, add_tool, sources, boot_errors, boot_progress);
     std::set<std::string> core_set{"read_file", "write_file", "edit_file", "list_dir", "run_terminal", "job", "find", "skill_load", "skills_list", "todo"};
+    if (desktop_boot.ready) {
+        // Keep primary interactive desktop verbs immediately callable on Turn 1 (zero find("desktop") round-trip).
+        for (const char* dv : {"desktop_click", "desktop_drag", "desktop_type", "desktop_key",
+                               "desktop_scroll", "desktop_screenshot", "desktop_launch", "desktop_focus",
+                               "desktop_find", "desktop_detect_change"}) {
+            core_set.insert(dv);
+        }
+    }
     for (const auto& n : disabled_tools) core_set.erase(n);
     deck.arrange(core_set);
     tool_cat->refresh();   // local and instant: searchable at once, and the one catalogue that reads the deck
@@ -1839,6 +1847,11 @@ int main(int argc, char** argv) {
     const bool soak = maze->configured() && !std::getenv("DD_NO_SOAK");   // test runs: recall, never write
     dd::context::TapeEngine engine(ec, system_prompt, ep, maze, soak ? &soaker : nullptr, deck, llm,
                                    work + "/spill", &router);
+    if (desktop_boot.ready && desktop_boot.client && desktop_boot.perceiver) {
+        engine.on_turn_message = [&desktop_boot, &ep](dd::core::Message& um) {
+            desktop_boot.perceiver->perceive_turn(*desktop_boot.client, um, ep.info().vision);
+        };
+    }
     router.set_ratio([&engine] { return engine.ratio(); });   // notes are counted in the server's tokens
     router.cancelled = [] { return dd::tools::interrupt::is_interrupted(); };
     router.on_log = [path = (home.logs() / "knowledge.jsonl").string()](const std::string& line) {   // what was offered, and what was opened
