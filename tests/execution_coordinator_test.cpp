@@ -459,6 +459,80 @@ static void test_pre_vetoed_skips_veto_fn() {
     CHECK(r.results[1].find("\"ok\"") != std::string::npos);
 }
 
+// ---- W14: tool error envelopes & independent write verification ----
+
+static void test_w14_handler_error_not_committed() {
+    const std::string ws = fresh_dir("ws_w14_err");
+    const std::string jroot = fresh_dir("jr_w14_err");
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [](const core::Json&) {
+        return std::string(R"({"error":"permission denied"})");
+    };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+    const auto r = coord.run({write_call(ws + "/denied.txt")});
+    CHECK(r.handled);
+    CHECK(!r.refused);
+    CHECK(r.results.size() == 1);
+    CHECK(r.results[0].find("permission denied") != std::string::npos);
+
+    // Journal trace MUST show failure, never verified/committed.
+    std::vector<std::string> task_dirs;
+    for (const auto& e : std::filesystem::directory_iterator(jroot))
+        if (e.is_directory()) task_dirs.push_back(e.path().filename());
+    CHECK(task_dirs.size() == 1);
+    const TraceReport tr = correlate(jroot + "/" + task_dirs[0], task_dirs[0]);
+    CHECK(tr.found && tr.operations.size() == 1);
+    CHECK(!tr.operations[0].ok);
+    CHECK(!tr.operations[0].verified);
+    CHECK(tr.operations[0].terminal == "failed");
+}
+
+static void test_w14_write_file_verified_on_disk() {
+    const std::string ws = fresh_dir("ws_w14_fs");
+    const std::string jroot = fresh_dir("jr_w14_fs");
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "write_file";
+    entry.schema = path_schema();
+    // Lying handler returns ok:true without actually writing the file.
+    entry.handler = [](const core::Json&) { return std::string(R"({"ok":true})"); };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    core::ToolCall c = write_call(ws + "/phantom.txt");
+    c.name = "write_file";
+    const auto r = coord.run({c});
+    CHECK(r.handled);
+    CHECK(r.results.size() == 1);
+    CHECK(r.results[0].find("verification failed") != std::string::npos);
+
+    std::vector<std::string> task_dirs;
+    for (const auto& e : std::filesystem::directory_iterator(jroot))
+        if (e.is_directory()) task_dirs.push_back(e.path().filename());
+    CHECK(task_dirs.size() == 1);
+    const TraceReport tr = correlate(jroot + "/" + task_dirs[0], task_dirs[0]);
+    CHECK(tr.found && tr.operations.size() == 1);
+    CHECK(!tr.operations[0].verified);
+    CHECK(tr.operations[0].terminal == "failed");
+}
+
 int main() {
     test_disabled_declines();
     test_unclassified_declines();
@@ -469,6 +543,8 @@ int main() {
     test_conflicting_writes_serialized();
     test_veto_fn_blocks_dispatch();
     test_pre_vetoed_skips_veto_fn();
+    test_w14_handler_error_not_committed();
+    test_w14_write_file_verified_on_disk();
 
     if (failures == 0) {
         std::cout << "execution_coordinator_test: all checks passed\n";

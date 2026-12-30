@@ -59,6 +59,24 @@ const char* durability_name(Durability d) {
     return d == Durability::Sync ? "sync" : "buffered";
 }
 
+const char* dispatch_status_name(DispatchStatus s) {
+    switch (s) {
+        case DispatchStatus::Ok: return "ok";
+        case DispatchStatus::Failed: return "failed";
+        case DispatchStatus::Unspecified: return "unspecified";
+    }
+    return "unspecified";
+}
+
+const char* tool_status_name(ToolStatus s) {
+    switch (s) {
+        case ToolStatus::Ok: return "ok";
+        case ToolStatus::Error: return "error";
+        case ToolStatus::Unspecified: return "unspecified";
+    }
+    return "unspecified";
+}
+
 }  // anon
 
 Scheduler::Scheduler(const ValidatedGraph& graph, Journal* journal,
@@ -228,11 +246,30 @@ void Scheduler::execute_one(std::size_t idx) {
         out = executor_(op);
     } catch (const std::exception& e) {
         out.ok = false;
+        out.dispatch = DispatchStatus::Failed;
+        out.tool = ToolStatus::Error;
         out.error = e.what();
     } catch (...) {
         out.ok = false;
+        out.dispatch = DispatchStatus::Failed;
+        out.tool = ToolStatus::Error;
         out.error = "executor threw an unknown exception";
     }
+    // W14: normalize explicit dispatch/tool stages and defense-in-depth check
+    // against JSON error envelopes so valid JSON can never masquerade as success.
+    if (out.dispatch == DispatchStatus::Unspecified) {
+        out.dispatch = out.ok ? DispatchStatus::Ok : DispatchStatus::Failed;
+    }
+    if (out.tool == ToolStatus::Unspecified) {
+        out.tool = (out.ok && out.dispatch == DispatchStatus::Ok) ? ToolStatus::Ok
+                                                                  : ToolStatus::Error;
+    }
+    std::string payload_err;
+    if (out.tool == ToolStatus::Ok && tool_result_has_error(out.result, &payload_err)) {
+        out.tool = ToolStatus::Error;
+        if (out.error.empty()) out.error = payload_err;
+    }
+    out.ok = (out.dispatch == DispatchStatus::Ok && out.tool == ToolStatus::Ok);
     // W10 telemetry: wall duration of the executor call. This thread owns
     // this slot (the same claim contract as outcomes_), so the write is safe.
     durations_[idx] = mono_ns() - t0;
@@ -254,15 +291,22 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
         results_[idx] = err;
     };
 
-    // W10/W13: persist OperationResult before exposing ResultRecorded. For
-    // consequential operations, fdatasync must succeed or the node enters
-    // NeedsRecovery (the side effect already ran, outcome is not durable).
+    // W10/W13/W14: persist OperationResult with explicit dispatch_status and
+    // tool_status before exposing ResultRecorded.
     const std::string oid = op_id(idx);
+    const bool tool_ok =
+        out.ok && out.dispatch == DispatchStatus::Ok && out.tool == ToolStatus::Ok;
     core::Json result_ev = core::json_obj();
-    core::obj_set(result_ev, "ok", core::json_bool(out.ok));
+    core::obj_set(result_ev, "ok", core::json_bool(tool_ok));
+    core::obj_set(result_ev, "dispatch_status",
+                  core::json_str(dispatch_status_name(out.dispatch)));
+    core::obj_set(result_ev, "tool_status",
+                  core::json_str(tool_status_name(out.tool)));
     core::obj_set(result_ev, "operation_id", core::json_str(oid));
     core::obj_set(result_ev, "result_category",
-                  core::json_str(out.ok ? "ok" : "error"));
+                  core::json_str(tool_ok ? "ok"
+                                         : (out.dispatch == DispatchStatus::Ok ? "tool_error"
+                                                                               : "dispatch_error")));
     core::obj_set(result_ev, "duration_ns",
                   core::json_num(static_cast<double>(durations_[idx])));
     const std::size_t result_bytes = core::json_dump(out.result).size();
@@ -282,48 +326,122 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
         states_[idx] = NodeState::ResultRecorded;
     }
 
-    if (out.ok) {
-        // W10: when the executor stored a large result, the journal carries
-        // the content-addressed reference alongside the byte count.
-        if (!out.artifact_id.empty()) {
-            core::Json art = core::json_obj();
-            core::obj_set(art, "artifact_id", core::json_str(out.artifact_id));
-            core::obj_set(art, "operation_id", core::json_str(oid));
-            core::obj_set(art, "result_bytes",
-                          core::json_num(static_cast<double>(result_bytes)));
-            if (!journal_event(nid, EventType::ArtifactHashRecorded, art, Durability::Buffered,
-                               &jerr)) {
-                mark_needs_recovery("artifact_hash_recorded", jerr);
-                return;
-            }
+    // Record artifact reference whenever produced (even on tool errors).
+    if (!out.artifact_id.empty()) {
+        core::Json art = core::json_obj();
+        core::obj_set(art, "artifact_id", core::json_str(out.artifact_id));
+        core::obj_set(art, "operation_id", core::json_str(oid));
+        core::obj_set(art, "result_bytes",
+                      core::json_num(static_cast<double>(result_bytes)));
+        if (!journal_event(nid, EventType::ArtifactHashRecorded, art, Durability::Buffered,
+                           &jerr)) {
+            mark_needs_recovery("artifact_hash_recorded", jerr);
+            return;
         }
+    }
 
-        // ResultRecorded -> Verifying -> Verified -> Committed. W6 does the
-        // state walk with a trivial verifier; W14 replaces it with real
-        // acceptance checks. Every journal write is checked; a persistence
-        // failure before commit forces NeedsRecovery, never Committed.
+    if (tool_ok) {
+        // W14: ResultRecorded -> Verifying -> (Verified -> Committed | Failed).
+        // Independent verification runs EVERY acceptance check via commit_gate()
+        // (or the configured verifier). SUCCEEDED/Committed is impossible
+        // without real passing evidence.
         if (node_transition_ok(states_[idx], NodeState::Verifying)) {
             states_[idx] = NodeState::Verifying;
         }
+        const auto& node = graph_.graph.nodes[idx];
         const std::string verification_id = oid + ":v";
+        const std::string verifier_name = opt_.verifier ? "custom" : "commit_gate";
         core::Json vs = core::json_obj();
         core::obj_set(vs, "verification_id", core::json_str(verification_id));
         core::Json checks = core::json_arr();
-        for (const auto& check : graph_.graph.nodes[idx].acceptance_checks) {
+        for (const auto& check : node.acceptance_checks) {
             core::arr_push(checks, core::json_str(check));
         }
         core::obj_set(vs, "checks", checks);
-        core::obj_set(vs, "verifier", core::json_str("w6-trivial"));
+        core::obj_set(vs, "verifier", core::json_str(verifier_name));
         if (!journal_event(nid, EventType::VerificationStarted, vs, Durability::Buffered, &jerr)) {
             mark_needs_recovery("verification_started", jerr);
             return;
         }
+
+        // Determine whether this node is terminal (no other node depends on it).
+        bool has_dependents = false;
+        for (const auto& other : graph_.graph.nodes) {
+            if (std::find(other.depends_on.begin(), other.depends_on.end(), nid) !=
+                other.depends_on.end()) {
+                has_dependents = true;
+                break;
+            }
+        }
+
+        VerifyResult vr;
+        std::vector<std::string> ev_lines;
+        if (opt_.verifier) {
+            vr = opt_.verifier(node, out.result, graph_.graph.task.workspace);
+            if (!vr.evidence.empty()) ev_lines.push_back(vr.evidence);
+        } else if (node.acceptance_checks.empty()) {
+            if (!has_dependents) {
+                vr.ok = false;
+                vr.reason = "terminal node has no acceptance checks";
+                vr.evidence = vr.reason;
+                ev_lines.push_back(vr.evidence);
+            } else {
+                vr = result_verifier("ok", &out.result);
+                ev_lines.push_back(vr.evidence);
+            }
+        } else {
+            vr.ok = commit_gate(node.acceptance_checks, ev_lines, graph_.graph.task.workspace,
+                                &out.result);
+            if (!vr.ok) {
+                vr.reason = ev_lines.empty() ? "acceptance check failed" : ev_lines.back();
+            }
+            for (const auto& line : ev_lines) {
+                if (!vr.evidence.empty()) vr.evidence += "; ";
+                vr.evidence += line;
+            }
+        }
+
+        outcomes_[idx].verification =
+            vr.ok ? VerificationStatus::Passed : VerificationStatus::Failed;
+
+        if (!vr.ok) {
+            core::Json cf = core::json_obj();
+            core::obj_set(cf, "verification_id", core::json_str(verification_id));
+            core::obj_set(cf, "verifier", core::json_str(verifier_name));
+            core::obj_set(cf, "reason", core::json_str(vr.reason));
+            core::Json ev_arr = core::json_arr();
+            for (const auto& line : ev_lines) core::arr_push(ev_arr, core::json_str(line));
+            core::obj_set(cf, "evidence", ev_arr);
+            if (!journal_event(nid, EventType::CheckFailed, cf, dur, &jerr)) {
+                mark_needs_recovery("check_failed", jerr);
+                return;
+            }
+            if (node_transition_ok(states_[idx], NodeState::Failed)) {
+                states_[idx] = NodeState::Failed;
+            }
+            core::Json fail = core::json_obj();
+            core::obj_set(fail, "error", core::json_str("verification failed: " + vr.reason));
+            core::obj_set(fail, "operation_id", core::json_str(oid));
+            core::obj_set(fail, "verification_id", core::json_str(verification_id));
+            journal_event(nid, EventType::NodeFailed, fail, dur);
+            core::Json err = core::json_obj();
+            core::obj_set(err, "error", core::json_str("verification failed: " + vr.reason));
+            if (out.result.type == core::Json::Obj) {
+                core::obj_set(err, "tool_result", out.result);
+            }
+            results_[idx] = err;
+            return;
+        }
+
         if (node_transition_ok(states_[idx], NodeState::Verified)) {
             states_[idx] = NodeState::Verified;
         }
         core::Json cp = core::json_obj();
         core::obj_set(cp, "verification_id", core::json_str(verification_id));
-        core::obj_set(cp, "basis", core::json_str("w6-trivial-verifier"));
+        core::obj_set(cp, "verifier", core::json_str(verifier_name));
+        core::Json ev_arr = core::json_arr();
+        for (const auto& line : ev_lines) core::arr_push(ev_arr, core::json_str(line));
+        core::obj_set(cp, "evidence", ev_arr);
         if (!journal_event(nid, EventType::CheckPassed, cp, Durability::Buffered, &jerr)) {
             mark_needs_recovery("check_passed", jerr);
             return;
@@ -341,17 +459,27 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
         }
         results_[idx] = out.result;
     } else {
-        // ResultRecorded -> Failed.
+        // ResultRecorded -> Failed. Preserve the tool's exact JSON payload in
+        // results_[idx] (so the model still receives stdout/stderr/hints/error
+        // verbatim), while recording NodeFailed — never Committed.
         if (node_transition_ok(states_[idx], NodeState::Failed)) {
             states_[idx] = NodeState::Failed;
         }
         core::Json fail = core::json_obj();
         core::obj_set(fail, "error", core::json_str(out.error));
         core::obj_set(fail, "operation_id", core::json_str(oid));
+        core::obj_set(fail, "dispatch_status",
+                      core::json_str(dispatch_status_name(out.dispatch)));
+        core::obj_set(fail, "tool_status",
+                      core::json_str(tool_status_name(out.tool)));
         journal_event(nid, EventType::NodeFailed, fail, dur);
-        core::Json err = core::json_obj();
-        core::obj_set(err, "error", core::json_str(out.error));
-        results_[idx] = err;
+        if (out.result.type == core::Json::Obj) {
+            results_[idx] = out.result;
+        } else {
+            core::Json err = core::json_obj();
+            core::obj_set(err, "error", core::json_str(out.error));
+            results_[idx] = err;
+        }
     }
 }
 

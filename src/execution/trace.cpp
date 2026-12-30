@@ -108,6 +108,10 @@ TraceReport correlate(const std::filesystem::path& journal_dir, const std::strin
             case EventType::CheckPassed:
                 op.verified = true;
                 break;
+            case EventType::CheckFailed:
+                op.verified = false;
+                if (op.error.empty()) op.error = jstr(ev.payload, "reason");
+                break;
             case EventType::NodeCommitted:
                 op.terminal = "committed";
                 if (op.operation_id.empty()) op.operation_id = jstr(ev.payload, "operation_id");

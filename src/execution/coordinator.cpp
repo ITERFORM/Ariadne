@@ -10,6 +10,7 @@
 #include "dd/execution/journal.hpp"
 #include "dd/execution/scheduler.hpp"
 #include "dd/execution/validate.hpp"
+#include "dd/execution/verifier.hpp"
 #include "dd/tools/contract.hpp"
 #include "dd/tools/registry.hpp"
 
@@ -93,12 +94,22 @@ std::optional<ExecutionGraph> ExecutionCoordinator::build_graph(
                                  : "tool '" + calls[i].name + "' arguments are not a JSON object";
             return std::nullopt;
         }
-        node.acceptance_checks = {"result observed"};
-
         const tools::ToolContract c = registry_->contract_of(calls[i].name);
         const tools::ResourceScope sc = tools::resolve_scope(
             c, calls[i].name, registry_->get_toolset_for_tool(calls[i].name),
             node.operation.arguments);
+
+        // W14: attach executable acceptance checks, never prose placeholders.
+        // Every call must satisfy result:ok (no tool error envelope or non-zero
+        // exit); built-in filesystem writes additionally require independent
+        // post-write file existence verification.
+        node.acceptance_checks = {"result:ok"};
+        if ((calls[i].name == "write_file" || calls[i].name == "edit_file") &&
+            !sc.paths.empty()) {
+            for (const auto& p : sc.paths) {
+                node.acceptance_checks.push_back("invariant:file_exists:" + p);
+            }
+        }
         for (std::size_t j = 0; j < i; ++j) {
             if ((c.mutates() || contracts[j].mutates()) &&
                 tools::scopes_conflict(sc, scopes[j])) {
@@ -310,16 +321,31 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     OperationExecutor exec = [this, &store, &vg](const OperationSpec& op) -> OperationOutcome {
         OperationOutcome out;
         std::string raw = registry_->dispatch(op.tool, op.arguments);
-        // Parse the result into a Json.
+        // W14: distinguish transport/dispatch success from tool-level success.
+        // ToolRegistry::dispatch() returns valid JSON for handler errors too
+        // (e.g. {"error":"permission denied"}, ok:false, non-zero exit), so
+        // valid JSON never implies tool success.
         bool parsed = true;
         try {
             out.result = core::json_parse_strict(raw);
-            out.ok = true;
+            out.dispatch = DispatchStatus::Ok;
+            std::string tool_err;
+            if (tool_result_has_error(out.result, &tool_err)) {
+                out.tool = ToolStatus::Error;
+                out.ok = false;
+                out.error = tool_err;
+            } else {
+                out.tool = ToolStatus::Ok;
+                out.ok = true;
+            }
         } catch (...) {
-            // The result is not valid JSON. Wrap it.
+            // The result is not valid JSON. Wrap raw output; empty response
+            // fails dispatch, non-empty raw output succeeds dispatch.
             parsed = false;
             out.result = core::json_obj();
             core::obj_set(out.result, "__raw__", core::json_str(raw));
+            out.dispatch = DispatchStatus::Ok;
+            out.tool = ToolStatus::Ok;
             out.ok = true;
         }
         // W10: large results live in the artifact store; the journal carries

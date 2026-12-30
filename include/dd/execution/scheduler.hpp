@@ -26,6 +26,7 @@
 #include "dd/execution/journal.hpp"
 #include "dd/execution/telemetry.hpp"
 #include "dd/execution/validate.hpp"
+#include "dd/execution/verifier.hpp"
 #include "dd/tools/contract.hpp"
 
 namespace dd {
@@ -65,6 +66,33 @@ struct ScheduleOptions {
     // these counts so bounded grants are enforced across batches, not reset
     // per Scheduler instance.
     std::vector<std::uint64_t>* grant_usage = nullptr;
+    // W14: optional independent verifier override. When null (the default),
+    // the scheduler executes node.acceptance_checks through commit_gate()
+    // against graph.task.workspace and the observed tool result; no node can
+    // reach Verified/Committed without passing independent evidence.
+    std::function<VerifyResult(const NodeSpec&, const core::Json&, const std::string&)> verifier;
+};
+
+// W14: explicit separation between transport/dispatch success, tool-level
+// success, and independent verification success. Valid JSON alone never
+// implies tool success (handlers report errors as {"error":...}, ok:false,
+// non-zero exit).
+enum class DispatchStatus : std::uint8_t {
+    Unspecified,  // legacy mock executor that only set `ok`
+    Failed,       // transport/dispatch/exception failure before tool returned
+    Ok,           // handler returned a bounded response
+};
+
+enum class ToolStatus : std::uint8_t {
+    Unspecified,
+    Error,        // handler reported an error envelope or non-zero exit
+    Ok,           // handler completed without reporting an error
+};
+
+enum class VerificationStatus : std::uint8_t {
+    NotRun,
+    Failed,
+    Passed,
 };
 
 // The outcome of one operation, as the executor reports it. The scheduler
@@ -72,8 +100,10 @@ struct ScheduleOptions {
 // touches the journal or the node state.
 struct OperationOutcome {
     bool ok = false;
-    core::Json result;  // the tool's result; large outputs belong in the
-                        // artifact store and are referenced by hash
+    DispatchStatus dispatch = DispatchStatus::Unspecified;
+    ToolStatus tool = ToolStatus::Unspecified;
+    VerificationStatus verification = VerificationStatus::NotRun;
+    core::Json result;  // the tool's exact result payload (preserved for model)
     std::string error;  // what went wrong, in words a model can act on
     // W10: set by the executor when it stored the (large) result in the
     // artifact store; the scheduler then journals the hash reference

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -140,7 +141,7 @@ static NodeSpec write_node(const std::string& id, const std::string& path,
     n.depends_on = std::move(deps);
     n.operation.tool = "fx_write";
     n.operation.arguments = mk_obj({{"path", core::json_str(path)}});
-    n.acceptance_checks = {"file exists"};
+    n.acceptance_checks = {"result:ok"};
     n.budget.wall_ms = 1000;
     return n;
 }
@@ -151,7 +152,7 @@ static NodeSpec shell_node(const std::string& id, std::vector<std::string> deps 
     n.depends_on = std::move(deps);
     n.operation.tool = "fx_shell";
     n.operation.arguments = mk_obj({{"command", core::json_str("true")}});
-    n.acceptance_checks = {"exit 0"};
+    n.acceptance_checks = {"result:ok"};
     n.budget.wall_ms = 1000;
     return n;
 }
@@ -636,8 +637,10 @@ static void test_w10_telemetry_payloads() {
                 p = core::json_get(ev.payload, "verification_id");
                 CHECK(p && p->type == core::Json::Str);
                 if (p) cp_vid = p->str;
-                p = core::json_get(ev.payload, "basis");
-                CHECK(p && p->str == "w6-trivial-verifier");
+                p = core::json_get(ev.payload, "verifier");
+                CHECK(p && p->str == "commit_gate");
+                p = core::json_get(ev.payload, "evidence");
+                CHECK(p && p->type == core::Json::Arr && !p->arr.empty());
                 break;
             case EventType::NodeCommitted:
                 saw_committed = true;
@@ -869,6 +872,153 @@ static void test_w13_result_sync_failure_marks_needs_recovery() {
     CHECK(core::json_dump(sched.results()[0]).find("needs_recovery") != std::string::npos);
 }
 
+// ---- W14: honest outcomes and real commit verification ----
+
+static void test_w14_tool_error_envelope_never_commits() {
+    ToolRegistry reg = make_registry();
+    const char* envelopes[] = {
+        R"({"error":"permission denied"})",
+        R"({"ok":false,"detail":"failed"})",
+        R"({"cmd":"make","exit":2,"stdout":"compiler error"})",
+    };
+    for (const char* env_json : envelopes) {
+        ExecutionGraph g = base_graph();
+        g.nodes.push_back(write_node("w1", "/home/alca/proj/out.txt"));
+        ValidatedGraph vg = accept_or_die(g, reg);
+
+        const std::string dir = fresh_dir("w14_err_env");
+        std::string err;
+        auto jnl = Journal::open(dir, JournalOptions{}, &err);
+        CHECK(jnl != nullptr);
+
+        OperationExecutor exec = [env_json](const OperationSpec&) -> OperationOutcome {
+            OperationOutcome out;
+            out.ok = true;
+            out.dispatch = DispatchStatus::Ok;
+            out.tool = ToolStatus::Ok;
+            out.result = core::json_parse_strict(env_json);
+            return out;
+        };
+
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        Scheduler sched(vg, jnl.get(), exec, opt);
+        const TaskState ts = sched.run();
+        CHECK(ts == TaskState::Failed);
+        CHECK(sched.node_states()[0] == NodeState::Failed);
+        CHECK(core::json_dump(sched.results()[0]) ==
+              core::json_dump(core::json_parse_strict(env_json)));
+
+        bool saw_committed = false, saw_check_passed = false, saw_failed = false;
+        Journal::replay(dir, [&](const JournalEvent& ev) {
+            if (ev.type == EventType::NodeCommitted) saw_committed = true;
+            if (ev.type == EventType::CheckPassed) saw_check_passed = true;
+            if (ev.type == EventType::NodeFailed) saw_failed = true;
+        });
+        CHECK(!saw_committed);
+        CHECK(!saw_check_passed);
+        CHECK(saw_failed);
+    }
+}
+
+static void test_w14_verification_gate_enforced() {
+    ToolRegistry reg = make_registry();
+    const std::string ws = fresh_dir("w14_ws");
+
+    // 1. Failing real invariant check blocks commit even when tool succeeded.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.workspace = ws;
+        NodeSpec n = write_node("w1", ws + "/never_written.txt");
+        n.acceptance_checks = {"result:ok", "invariant:file_exists:never_written.txt"};
+        g.nodes.push_back(n);
+        ValidatedGraph vg = accept_or_die(g, reg);
+
+        const std::string jdir = fresh_dir("w14_vfail");
+        std::string err;
+        auto jnl = Journal::open(jdir, JournalOptions{}, &err);
+        CHECK(jnl != nullptr);
+
+        CallLog log;
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        Scheduler sched(vg, jnl.get(), ok_executor(&log), opt);
+        const TaskState ts = sched.run();
+        CHECK(ts == TaskState::Failed);
+        CHECK(sched.node_states()[0] == NodeState::Failed);
+
+        bool saw_check_failed = false, saw_committed = false;
+        Journal::replay(jdir, [&](const JournalEvent& ev) {
+            if (ev.type == EventType::CheckFailed) saw_check_failed = true;
+            if (ev.type == EventType::NodeCommitted) saw_committed = true;
+        });
+        CHECK(saw_check_failed);
+        CHECK(!saw_committed);
+    }
+
+    // 2. Prose placeholder check ("looks good") fails closed instead of passing.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.workspace = ws;
+        NodeSpec n = write_node("w1", ws + "/a.txt");
+        n.acceptance_checks = {"looks good"};
+        g.nodes.push_back(n);
+        ValidatedGraph vg = accept_or_die(g, reg);
+
+        CallLog log;
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        Scheduler sched(vg, nullptr, ok_executor(&log), opt);
+        CHECK(sched.run() == TaskState::Failed);
+        CHECK(sched.node_states()[0] == NodeState::Failed);
+    }
+
+    // 3. Independent file + runtime pattern checks pass when real output exists.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.workspace = ws;
+        NodeSpec n = write_node("w1", ws + "/real.txt");
+        n.acceptance_checks = {
+            "result:ok",
+            "invariant:file_exists:real.txt",
+            "runtime:cat real.txt||verified_payload",
+        };
+        g.nodes.push_back(n);
+        ValidatedGraph vg = accept_or_die(g, reg);
+
+        const std::string jdir = fresh_dir("w14_vpass");
+        std::string err;
+        auto jnl = Journal::open(jdir, JournalOptions{}, &err);
+        CHECK(jnl != nullptr);
+
+        OperationExecutor real_writer = [&ws](const OperationSpec&) -> OperationOutcome {
+            std::ofstream(ws + "/real.txt") << "verified_payload\n";
+            OperationOutcome out;
+            out.ok = true;
+            out.dispatch = DispatchStatus::Ok;
+            out.tool = ToolStatus::Ok;
+            out.result = mk_obj({{"ok", core::json_bool(true)}});
+            return out;
+        };
+
+        ScheduleOptions opt;
+        opt.max_parallel = 1;
+        Scheduler sched(vg, jnl.get(), real_writer, opt);
+        CHECK(sched.run() == TaskState::Succeeded);
+        CHECK(sched.node_states()[0] == NodeState::Committed);
+
+        bool saw_commit_gate = false;
+        Journal::replay(jdir, [&](const JournalEvent& ev) {
+            if (ev.type == EventType::CheckPassed) {
+                const core::Json* v = core::json_get(ev.payload, "verifier");
+                if (v && v->type == core::Json::Str && v->str == "commit_gate")
+                    saw_commit_gate = true;
+            }
+        });
+        CHECK(saw_commit_gate);
+    }
+}
+
 int main() {
     test_ready_and_order();
     test_exclusive_runs_alone();
@@ -883,6 +1033,8 @@ int main() {
     test_w13_durable_intent_before_effect();
     test_w13_intent_faults_block_side_effect();
     test_w13_result_sync_failure_marks_needs_recovery();
+    test_w14_tool_error_envelope_never_commits();
+    test_w14_verification_gate_enforced();
 
     if (failures == 0) {
         std::cout << "execution_scheduler_test: all checks passed\n";

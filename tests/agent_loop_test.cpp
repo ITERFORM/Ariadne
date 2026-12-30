@@ -1,11 +1,15 @@
 // tests/agent_loop_test.cpp — agent run loop + helpers against a scripted LLM.
 #include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <vector>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include "dd/agent/agent.hpp"
 #include "dd/agent/iteration_budget.hpp"
 #include "dd/core/message.hpp"
@@ -690,28 +694,46 @@ static int test_fabric_authority_and_gate() {
         CHECK(results[0].find("execution refused") != std::string::npos);
     }
 
-    // 3. Cross-batch grant budget: budget=1 allows round 1 write and refuses round 2.
+    // 3. Cross-batch grant budget: budget=1 allows round 1 write (with real
+    //    file created so W14 verification passes) and refuses round 2.
     {
+        namespace fs = std::filesystem;
+        const char* env_tmp = std::getenv("DD_TEST_TMP");
+        std::error_code ec;
+        const fs::path ws =
+            fs::absolute(fs::path(env_tmp && *env_tmp ? env_tmp : "build/tmp") /
+                         ("agloop-w12-" + std::to_string(::getpid())),
+                         ec);
+        fs::create_directories(ws, ec);
+        const std::string p1 = (ws / "a.txt").string();
+        const std::string p2 = (ws / "b.txt").string();
+
         tools::ToolRegistry reg;
         std::atomic<int> writes{0};
         tools::ToolEntry e;
         e.name = "write_file";
-        e.handler = [&](const Json&) { ++writes; return std::string("{\"ok\":true}"); };
+        e.handler = [&](const Json& args) {
+            ++writes;
+            if (const Json* p = core::json_get(args, "path"); p && p->type == Json::Str)
+                std::ofstream(p->str) << "ok";
+            return std::string("{\"ok\":true}");
+        };
         reg.register_tool(e);
 
         struct TwoWriteRounds : agent::LLMClient {
+            std::string p1, p2;
             int round = 0;
             core::Message chat(const std::vector<core::Message>&, const core::Json&) override {
                 core::Message m;
                 m.role = "assistant";
                 if (round == 0) {
                     ++round;
-                    m.tool_calls = {{"c1", "write_file", "{\"path\":\"/ws/a.txt\"}"}};
+                    m.tool_calls = {{"c1", "write_file", "{\"path\":\"" + p1 + "\"}"}};
                     return m;
                 }
                 if (round == 1) {
                     ++round;
-                    m.tool_calls = {{"c2", "write_file", "{\"path\":\"/ws/b.txt\"}"}};
+                    m.tool_calls = {{"c2", "write_file", "{\"path\":\"" + p2 + "\"}"}};
                     return m;
                 }
                 m.content = "done";
@@ -719,12 +741,15 @@ static int test_fabric_authority_and_gate() {
                 return m;
             }
         } llm;
+        llm.p1 = p1;
+        llm.p2 = p2;
 
         agent::Agent ag;
         ag.registry = &reg;
         ag.llm = &llm;
         ag.fabric_enabled = true;
-        ag.fabric_grants = {execution::CapabilityGrant{"files.write", "/ws", "operator", 0, 1}};
+        ag.fabric_grants = {
+            execution::CapabilityGrant{"files.write", ws.string(), "operator", 0, 1}};
         std::vector<std::string> results;
         ag.step_hook = [&](const core::Message& m) {
             if (m.role == "tool") results.push_back(m.content);
@@ -734,6 +759,7 @@ static int test_fabric_authority_and_gate() {
         CHECK(results.size() == 2);
         CHECK(results[0].find("\"ok\"") != std::string::npos);
         CHECK(results[1].find("grant_budget_exceeded") != std::string::npos);
+        fs::remove_all(ws, ec);
     }
 
     return 0;
