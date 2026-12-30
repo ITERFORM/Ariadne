@@ -16,6 +16,47 @@
 
 ---
 
+## What's changed in RC 0.3.0
+
+Since v0.2.0, Ariadne grew an **execution fabric**: work is no longer just a
+tool-call loop — it is a validated, journaled, verifiable execution system.
+
+- **Execution graph + validator** — typed task/node state machines; a graph
+  must pass `accept_graph` (structure, contracts, capabilities resolved from
+  the tool registry, never from the proposal) before any executor sees it.
+- **Durable journal + artifact store** — framed, crc32c-checked, SHA-256
+  hash-chained records; content-addressed artifacts; a torn tail is cut and
+  counted, never handed to a reader as valid.
+- **Deterministic scheduler** — stable ordering, fixed concurrency cap, every
+  transition journaled before the state is exposed. No work stealing, no
+  learned policy, no adaptive tuning.
+- **ExecutionCoordinator at the tool-call seam** — one dispatch boundary for
+  TUI, headless and delegate children; a declined batch falls through to the
+  legacy path — a call is never run by both.
+- **Verification adapters + commit gate** — independent build/test/runtime/
+  invariant checks; promotion only when every adapter passes.
+- **OS isolation** — sandbox profiles with RLIMIT_AS/CPU/NPROC/NOFILE,
+  best-effort network-namespace isolation.
+- **Resource telemetry + causal traces** — /proc and getrusage sampling,
+  JSON baselines compared by ratio and verdict, journal-correlated traces,
+  deterministic replay reports.
+- **Architectural evolution laboratory** — `ariadne-skills lab`: propose a
+  falsifiable hypothesis, cut a candidate worktree outside the repo, run the
+  benchmark corpus under the supervisor's shell, fold the journal into a
+  scorecard, gate promotion, roll back. Every step is a journal record; the
+  scorecard is a pure fold over the journal bytes, and the candidate holds no
+  handle on its own evidence.
+- **Agent contract** — the masterplan's operating prompt is config;
+  engineering preflight retrieval is a bounded, fact-derived query at turn
+  start; tool calls are validated against each tool's own JSON schema, and an
+  unknown contract stays unknown — legacy mode only.
+- **Hardening** — shared ledgers and caches are multi-instance safe under
+  kernel flock (zero userspace mutexes); config fails loud on unconsumed
+  YAML; the test gate runs every binary in parallel.
+
+Details: `ENGINEERING_README.md` (execution fabric, telemetry, laboratory),
+`docs/ACCEPTANCE-CORPUS.md` (the cases every change is judged against).
+
 **Start here:** [`docs/OVERVIEW.md`](docs/OVERVIEW.md) — Ariadne from the inside out, one page, core first.
 
 ## What is Ariadne?
