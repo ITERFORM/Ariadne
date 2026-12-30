@@ -945,7 +945,11 @@ SandboxResult run_sandboxed(const std::string& workspace,
     };
 
     while (!eof) {
-        if (opt.cancel && opt.cancel->load(std::memory_order_acquire)) {
+        const bool want_cancel =
+            (opt.cancel && opt.cancel->load(std::memory_order_acquire)) ||
+            (opt.cancel2 && opt.cancel2->load(std::memory_order_acquire)) ||
+            (opt.cancel3 && opt.cancel3->load(std::memory_order_acquire));
+        if (want_cancel) {
             result.cancelled = true;
             ::kill(-pid, SIGTERM);
             break;

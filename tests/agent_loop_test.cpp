@@ -759,6 +759,77 @@ static int test_fabric_authority_and_gate() {
         CHECK(results.size() == 2);
         CHECK(results[0].find("\"ok\"") != std::string::npos);
         CHECK(results[1].find("grant_budget_exceeded") != std::string::npos);
+        CHECK(ag.last_fabric_refused);
+        CHECK(ag.last_fabric_decline_reason.find("grant_budget_exceeded") != std::string::npos);
+        fs::remove_all(ws, ec);
+    }
+
+    // 4. W16: Agent::interrupt_requested propagates into Coordinator/Scheduler
+    //    between nodes in a batch; notice hook surfaces decline/refusal reasons.
+    {
+        namespace fs = std::filesystem;
+        const char* env_tmp = std::getenv("DD_TEST_TMP");
+        std::error_code ec;
+        const fs::path ws =
+            fs::absolute(fs::path(env_tmp && *env_tmp ? env_tmp : "build/tmp") /
+                         ("agloop-w16-" + std::to_string(::getpid())),
+                         ec);
+        fs::create_directories(ws, ec);
+        const std::string p1 = (ws / "one.txt").string();
+        const std::string p2 = (ws / "two.txt").string();
+
+        tools::ToolRegistry reg;
+        std::atomic<int> writes{0};
+        agent::Agent ag;
+        tools::ToolEntry e;
+        e.name = "write_file";
+        e.handler = [&](const Json& args) {
+            ++writes;
+            if (const Json* p = core::json_get(args, "path"); p && p->type == Json::Str)
+                std::ofstream(p->str) << "ok";
+            // Interrupt after first write completes: second write in batch must cancel.
+            ag.interrupt_requested.store(true, std::memory_order_release);
+            return std::string("{\"ok\":true}");
+        };
+        reg.register_tool(e);
+
+        struct TwoSameBatch : agent::LLMClient {
+            std::string p1, p2;
+            int round = 0;
+            core::Message chat(const std::vector<core::Message>&, const core::Json&) override {
+                core::Message m;
+                m.role = "assistant";
+                if (round++ == 0) {
+                    m.tool_calls = {
+                        {"c1", "write_file", "{\"path\":\"" + p1 + "\"}"},
+                        {"c2", "write_file", "{\"path\":\"" + p2 + "\"}"},
+                    };
+                    return m;
+                }
+                m.content = "done";
+                m.finish_reason = "stop";
+                return m;
+            }
+        } llm;
+        llm.p1 = p1;
+        llm.p2 = p2;
+
+        ag.registry = &reg;
+        ag.llm = &llm;
+        ag.fabric_enabled = true;
+        ag.fabric_workspace = ws.string();
+        ag.fabric_source_revision = "rev123";
+        ag.fabric_grants = {
+            execution::CapabilityGrant{"files.write", ws.string(), "operator", 0, 0}};
+        std::vector<std::string> results;
+        ag.step_hook = [&](const core::Message& m) {
+            if (m.role == "tool") results.push_back(m.content);
+        };
+        ag.run("go");
+        CHECK(writes == 1);
+        CHECK(results.size() == 2);
+        CHECK(results[0].find("\"ok\"") != std::string::npos);
+        CHECK(results[1].find("cancelled") != std::string::npos);
         fs::remove_all(ws, ec);
     }
 

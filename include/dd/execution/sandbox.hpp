@@ -42,6 +42,8 @@ struct SandboxOptions {
     long timeout_ms = 60000;                // <= 0 disables wall timeout
     std::size_t max_output_bytes = 64u << 10;
     const std::atomic<bool>* cancel = nullptr;
+    const std::atomic<bool>* cancel2 = nullptr;
+    const std::atomic<bool>* cancel3 = nullptr;
     std::vector<std::string> extra_rw_paths;  // extra writable dirs under Landlock
     std::vector<std::string> extra_ro_paths;  // extra readable dirs under Landlock
     // When true (default), inability to enforce ANY restriction required by

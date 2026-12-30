@@ -17,6 +17,7 @@
 #include "dd/core/home.hpp"
 #include "dd/core/json.hpp"
 #include "dd/core/message.hpp"
+#include "dd/execution/coordinator.hpp"
 #include "dd/tools/todo_tool.hpp"
 #include "dd/tools/delegate_tool.hpp"
 #include "dd/tools/vision_tool.hpp"
@@ -178,6 +179,17 @@ int main(int argc, char** argv) {
     agent.fabric_min_parallel = cfg.has("execution.fabric.min_parallel")
                                     ? static_cast<int>(cfg.get_int("execution.fabric.min_parallel"))
                                     : 1;
+    // W16: runtime integration parity — same workspace, source revision,
+    // isolation profile, and operator grants as the TUI.
+    {
+        std::error_code ec;
+        agent.fabric_workspace = std::filesystem::current_path(ec).string();
+    }
+    agent.fabric_source_revision = dd::execution::resolve_git_revision(agent.fabric_workspace);
+    agent.fabric_process_profile =
+        dd::execution::parse_execution_profile(cfg.get_string("execution.fabric.process_profile"));
+    agent.fabric_grants = dd::execution::parse_fabric_grants(
+        cfg.get_list("execution.fabric.grants"), agent.fabric_workspace);
 
     // the same ledger the TUI keeps: the plan rides the ephemeral prompt, not the tape
     dd::tools::TodoStore todos;

@@ -92,7 +92,13 @@ Scheduler::Scheduler(const ValidatedGraph& graph, Journal* journal,
 Scheduler::~Scheduler() = default;
 
 bool Scheduler::cancel_requested() const {
-    return cancel_.load(std::memory_order_acquire);
+    return cancel_.load(std::memory_order_acquire) ||
+           (opt_.external_cancel &&
+            opt_.external_cancel->load(std::memory_order_acquire)) ||
+           (opt_.external_cancel2 &&
+            opt_.external_cancel2->load(std::memory_order_acquire)) ||
+           (opt_.external_cancel3 &&
+            opt_.external_cancel3->load(std::memory_order_acquire));
 }
 
 void Scheduler::request_cancel() {
@@ -602,16 +608,16 @@ void Scheduler::execute_batch(const std::vector<std::size_t>& batch) {
         std::vector<std::thread> threads;
         threads.reserve(nthreads);
         for (unsigned t = 0; t < nthreads; ++t) {
-            threads.emplace_back([this, &next, &dispatchable, n] {
+            threads.emplace_back([this, &next, &dispatchable, &executed, n] {
                 std::size_t i;
                 while ((i = next.fetch_add(1, std::memory_order_relaxed)) < n) {
+                    if (cancel_requested()) break;
                     execute_one(dispatchable[i]);
+                    executed[i] = 1;  // this worker exclusively owns slot i
                 }
             });
         }
         for (auto& th : threads) th.join();
-        // Every slot in a parallel batch is claimed before join returns.
-        std::fill(executed.begin(), executed.end(), 1);
     }
 
     // Fold each *executed* outcome into a state transition + journal record

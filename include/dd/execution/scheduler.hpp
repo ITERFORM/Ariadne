@@ -71,6 +71,11 @@ struct ScheduleOptions {
     // against graph.task.workspace and the observed tool result; no node can
     // reach Verified/Committed without passing independent evidence.
     std::function<VerifyResult(const NodeSpec&, const core::Json&, const std::string&)> verifier;
+    // W16: external cancellation flags observed alongside Scheduler::cancel_
+    // (e.g. Agent::interrupt_requested, delegate parent Esc, delegate job_stop).
+    const std::atomic<bool>* external_cancel = nullptr;
+    const std::atomic<bool>* external_cancel2 = nullptr;
+    const std::atomic<bool>* external_cancel3 = nullptr;
 };
 
 // W14: explicit separation between transport/dispatch success, tool-level

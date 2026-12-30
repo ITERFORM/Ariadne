@@ -15,9 +15,12 @@
 #include "dd/tools/contract.hpp"
 #include "dd/tools/registry.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <set>
 
 #include <unistd.h>
@@ -109,6 +112,7 @@ std::optional<ExecutionGraph> ExecutionCoordinator::build_graph(
     // safe across PID reuse and concurrent agents sharing a journal root.
     g.task.id = make_task_id("fabric");
     g.task.workspace = opt_.workspace;
+    g.task.source_revision = opt_.source_revision;
     g.task.requested_outcome = "execute tool batch";
     g.task.acceptance_criteria = {"all calls returned a result"};
     g.task.budget.wall_ms = 60000;
@@ -374,6 +378,9 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     opt.registry_generation = registry_->generation();
     opt.gate = opt_.gate;
     opt.grant_usage = opt_.grant_usage;
+    opt.external_cancel = opt_.external_cancel;
+    opt.external_cancel2 = opt_.external_cancel2;
+    opt.external_cancel3 = opt_.external_cancel3;
 
     const ExecutionProfile proc_profile =
         required_process_profile(vg.graph.task.grants, opt_.process_profile);
@@ -403,6 +410,9 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
             SandboxOptions sopt = opt_.sandbox_options;
             sopt.task_id = vg.graph.task.id;
             sopt.graph_revision = vg.graph.revision;
+            if (!sopt.cancel) sopt.cancel = opt_.external_cancel;
+            if (!sopt.cancel2) sopt.cancel2 = opt_.external_cancel2;
+            if (!sopt.cancel3) sopt.cancel3 = opt_.external_cancel3;
             const SandboxResult sr =
                 run_sandboxed(vg.graph.task.workspace, cmd, proc_profile, sopt, journal_ptr);
             raw = sandbox_result_json(cmd, sr);
@@ -454,13 +464,16 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     Scheduler sched(vg, journal_ptr, exec, opt);
     sched.run();
 
-    // W12: map the fabric results back to the call order. The scheduler
-    // produced one result per dispatched node, in graph order; node i of the
-    // fabric graph is calls[allowed_idx[i]]. Vetoed calls keep their veto text.
+    // W12/W16: map the fabric results back to the call order. Cancelled nodes
+    // receive the exact legacy cancellation envelope so tape semantics match.
     const auto& sched_results = sched.results();
+    const auto& sched_states = sched.node_states();
     for (std::size_t i = 0; i < fabric_calls.size(); ++i) {
         const std::size_t call_idx = allowed_idx[i];
-        if (i < sched_results.size() && sched_results[i].type == core::Json::Obj) {
+        if (i < sched_states.size() && sched_states[i] == NodeState::Cancelled) {
+            result.results[call_idx] = "[Tool execution cancelled — " + fabric_calls[i].name +
+                                       " was skipped due to user interrupt]";
+        } else if (i < sched_results.size() && sched_results[i].type == core::Json::Obj) {
             // Check if there's a __raw__ field.
             if (const auto* raw = core::json_get(sched_results[i], "__raw__"); raw && raw->type == core::Json::Str) {
                 result.results[call_idx] = raw->str;
@@ -468,13 +481,192 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
                 result.results[call_idx] = core::json_dump(sched_results[i]);
             }
         } else {
-            // The node was cancelled or failed. Produce an error result.
+            // The node did not produce a result.
             result.results[call_idx] = "{\"error\":\"node did not complete\"}";
         }
     }
 
     result.handled = true;
     return result;
+}
+
+// ---- W16: shared runtime integration helpers ----
+
+namespace {
+
+std::string trim_ws(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
+        s.pop_back();
+    std::size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+}
+
+bool read_first_line(const std::filesystem::path& p, std::string& out) {
+    std::ifstream f(p);
+    if (!f.is_open()) return false;
+    if (!std::getline(f, out)) return false;
+    out = trim_ws(out);
+    return !out.empty();
+}
+
+}  // anon
+
+std::string resolve_git_revision(const std::string& workspace) {
+    if (workspace.empty()) return {};
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path cur = fs::weakly_canonical(fs::path(workspace), ec);
+    if (ec || cur.empty()) cur = fs::path(workspace);
+
+    // Walk upward to find the enclosing .git directory or worktree pointer file.
+    fs::path gitdir;
+    for (;;) {
+        const fs::path cand = cur / ".git";
+        if (fs::is_directory(cand, ec)) {
+            gitdir = cand;
+            break;
+        }
+        if (fs::is_regular_file(cand, ec)) {
+            std::string line;
+            if (read_first_line(cand, line) && line.rfind("gitdir:", 0) == 0) {
+                fs::path target = trim_ws(line.substr(7));
+                if (target.is_relative()) target = cur / target;
+                gitdir = target;
+                break;
+            }
+        }
+        if (cur == cur.parent_path() || cur.empty()) break;
+        cur = cur.parent_path();
+    }
+    if (gitdir.empty()) return {};
+
+    std::string head;
+    if (!read_first_line(gitdir / "HEAD", head)) return {};
+    if (head.rfind("ref:", 0) == 0) {
+        const std::string ref_name = trim_ws(head.substr(4));
+        std::string rev;
+        if (read_first_line(gitdir / ref_name, rev)) return rev.substr(0, 64);
+        // Check commondir (worktree) and packed-refs.
+        fs::path common = gitdir;
+        std::string cdir;
+        if (read_first_line(gitdir / "commondir", cdir)) {
+            fs::path cp(cdir);
+            common = cp.is_relative() ? (gitdir / cp) : cp;
+        }
+        if (read_first_line(common / ref_name, rev)) return rev.substr(0, 64);
+        std::ifstream packed(common / "packed-refs");
+        std::string line;
+        while (std::getline(packed, line)) {
+            if (line.empty() || line[0] == '#' || line[0] == '^') continue;
+            const auto sp = line.find(' ');
+            if (sp != std::string::npos && trim_ws(line.substr(sp + 1)) == ref_name) {
+                return trim_ws(line.substr(0, sp)).substr(0, 64);
+            }
+        }
+        return {};
+    }
+    return head.substr(0, 64);
+}
+
+ExecutionProfile parse_execution_profile(const std::string& name) {
+    std::string low = name;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low == "sandboxed") return ExecutionProfile::Sandboxed;
+    if (low == "restricted") return ExecutionProfile::Restricted;
+    return ExecutionProfile::Full;
+}
+
+std::vector<CapabilityGrant> parse_fabric_grants(const core::Json* list,
+                                                 const std::string& workspace) {
+    std::vector<CapabilityGrant> out;
+    if (!list || list->type != core::Json::Arr) return out;
+    for (const auto& sp : list->arr) {
+        if (!sp || sp->type != core::Json::Obj) continue;
+        const core::Json* cap = core::json_get(*sp, "capability");
+        const core::Json* scope = core::json_get(*sp, "resource_scope");
+        if (!cap || cap->type != core::Json::Str || cap->str.empty()) {
+            core::logbook::emit(core::logbook::Level::Warn, "execution", "config.grant_skipped",
+                                {{"why", core::logbook::S("missing capability")}});
+            continue;
+        }
+        if (!scope || scope->type != core::Json::Str || scope->str.empty()) {
+            core::logbook::emit(core::logbook::Level::Warn, "execution", "config.grant_skipped",
+                                {{"capability", core::logbook::S(cap->str)},
+                                 {"why", core::logbook::S("missing resource_scope")}});
+            continue;
+        }
+        CapabilityGrant gr;
+        gr.capability = cap->str;
+        if ((scope->str == "$workspace" || scope->str == ".") && !workspace.empty()) {
+            gr.resource_scope = workspace;
+        } else {
+            gr.resource_scope = scope->str;
+        }
+        // Config grants are authored by the operator in config.yaml.
+        gr.issuer = "operator";
+        if (const core::Json* exp = core::json_get(*sp, "expires_at_ns");
+            exp && exp->type == core::Json::Num && exp->num >= 0.0) {
+            gr.expires_at_ns = static_cast<std::uint64_t>(exp->num);
+        }
+        if (const core::Json* bud = core::json_get(*sp, "budget");
+            bud && bud->type == core::Json::Num && bud->num >= 0.0) {
+            gr.budget = static_cast<std::uint64_t>(bud->num);
+        }
+        out.push_back(std::move(gr));
+    }
+    return out;
+}
+
+std::vector<CapabilityGrant> narrow_child_grants(
+    const std::vector<CapabilityGrant>& parent_grants,
+    const std::vector<std::uint64_t>& parent_usage,
+    const std::vector<std::string>& allowed_toolsets,
+    const std::string& workspace) {
+    auto has_toolset = [&](const char* name) {
+        return std::find(allowed_toolsets.begin(), allowed_toolsets.end(), name) !=
+               allowed_toolsets.end();
+    };
+    const bool allow_file = has_toolset("file");
+    const bool allow_term = has_toolset("terminal");
+
+    std::vector<CapabilityGrant> child;
+    for (std::size_t i = 0; i < parent_grants.size(); ++i) {
+        const auto& pg = parent_grants[i];
+        if (!is_trusted_issuer(pg.issuer)) continue;
+
+        const bool is_fs = pg.capability == "files.write" ||
+                           pg.capability.rfind("files.write:", 0) == 0 ||
+                           pg.capability == "files.read" ||
+                           pg.capability.rfind("files.read:", 0) == 0;
+        const bool is_proc = pg.capability == "process.spawn" ||
+                             pg.capability.rfind("process.spawn:", 0) == 0;
+        const bool is_ext = pg.capability == "ext.write" ||
+                            pg.capability.rfind("ext.write:", 0) == 0;
+
+        // Drop capabilities outside the child's narrowed toolsets; children
+        // never inherit external mutation authority (e.g. parent todo/remote).
+        if (is_ext) continue;
+        if (is_fs && !allow_file) continue;
+        if (is_proc && !allow_term) continue;
+        if (!is_fs && !is_proc) continue;
+
+        // Carry only remaining budget; an exhausted parent grant yields none.
+        CapabilityGrant cg = pg;
+        cg.issuer = "parent_task";
+        if (pg.budget > 0) {
+            const std::uint64_t used = (i < parent_usage.size()) ? parent_usage[i] : 0;
+            if (used >= pg.budget) continue;
+            cg.budget = pg.budget - used;
+        }
+        // Narrow unrestricted wildcard scope down to workspace when known.
+        if (cg.resource_scope == "*" && !workspace.empty()) {
+            cg.resource_scope = workspace;
+        }
+        child.push_back(std::move(cg));
+    }
+    return child;
 }
 
 }  // namespace execution

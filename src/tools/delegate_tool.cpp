@@ -3,6 +3,7 @@
 // this file is the spawn, the focused prompt, the depth/width limits, the
 // concurrent batch and the structured report the parent's model reads.
 #include "dd/tools/delegate_tool.hpp"
+#include "dd/execution/coordinator.hpp"
 #include "dd/execution/graph.hpp"
 
 #include <algorithm>
@@ -245,7 +246,9 @@ struct ParentFacts {
     int depth = 0;
     int batch = 0;   // which delegate_task call started the child
     std::vector<execution::CapabilityGrant> grants;   // W7.3: the parent's grants
-    // W10: the parent's fabric posture — flag, cap, persistence dirs, gate.
+    std::vector<std::uint64_t> grant_usage;           // W16: remaining budget accounting
+    // W10/W16: the parent's fabric posture — flag, cap, persistence dirs, gate,
+    // workspace, source revision, and isolation profile.
     bool fabric_enabled = false;
     int fabric_max_parallel = 1;
     std::string fabric_journal_dir;
@@ -253,6 +256,9 @@ struct ParentFacts {
     bool fabric_resource_gate = false;
     double fabric_mem_floor_mb = 512.0;
     int fabric_min_parallel = 1;
+    std::string fabric_workspace;
+    std::string fabric_source_revision;
+    execution::ExecutionProfile fabric_process_profile = execution::ExecutionProfile::Full;
 };
 
 ParentFacts facts_of(const DelegateToolDeps& deps) {
@@ -261,7 +267,8 @@ ParentFacts facts_of(const DelegateToolDeps& deps) {
         f.model = deps.parent->model;
         f.gate = deps.parent->gate;
         f.depth = deps.parent->delegate_depth;
-        f.grants = deps.parent->fabric_grants;   // W7.3: copy the parent's grants
+        f.grants = deps.parent->fabric_grants;
+        f.grant_usage = deps.parent->fabric_grant_usage();
         f.fabric_enabled = deps.parent->fabric_enabled;
         f.fabric_max_parallel = deps.parent->fabric_max_parallel;
         f.fabric_journal_dir = deps.parent->fabric_journal_dir;
@@ -269,6 +276,9 @@ ParentFacts facts_of(const DelegateToolDeps& deps) {
         f.fabric_resource_gate = deps.parent->fabric_resource_gate;
         f.fabric_mem_floor_mb = deps.parent->fabric_mem_floor_mb;
         f.fabric_min_parallel = deps.parent->fabric_min_parallel;
+        f.fabric_workspace = deps.parent->fabric_workspace;
+        f.fabric_source_revision = deps.parent->fabric_source_revision;
+        f.fabric_process_profile = deps.parent->fabric_process_profile;
     }
     return f;
 }
@@ -640,13 +650,25 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
     if (!assigned) child.llm = &llm;
     child.gate = facts.gate;   // the parent's scope holds for children
     child.delegate_depth = child_depth;
-    // W7.3: the child receives only a subset of the parent's grants. For now,
-    // the child inherits the parent's grants (no narrowing yet). The narrowing
-    // will be enforced when the coordinator is wired into the delegation.
-    child.fabric_grants = facts.grants;
+    // W16: propagate parent cancellation (turn Esc) + job kill into the child
+    // agent loop, coordinator, scheduler, and sandboxed subprocesses.
+    child.external_cancel = interrupt::current();
+    child.external_cancel2 = job_stop;
+    // W16: carry workspace, source revision, isolation profile, and strictly
+    // narrowed grants (issuer="parent_task", filtered to child toolsets,
+    // scoped to workspace, remaining budget only — never widened).
+    const std::string child_ws =
+        !facts.fabric_workspace.empty() ? facts.fabric_workspace : deps.workspace_hint;
+    child.fabric_workspace = child_ws;
+    child.fabric_source_revision = !facts.fabric_source_revision.empty()
+                                       ? facts.fabric_source_revision
+                                       : execution::resolve_git_revision(child_ws);
+    child.fabric_process_profile = facts.fabric_process_profile;
+    child.fabric_grants = execution::narrow_child_grants(
+        facts.grants, facts.grant_usage,
+        std::vector<std::string>(toolsets.begin(), toolsets.end()), child_ws);
     // W10: the child inherits the parent's fabric posture — same flag, same
-    // cap, same persistence dirs, same gate. A child batch the coordinator
-    // declines still runs through the legacy path.
+    // cap, same persistence dirs, same gate.
     child.fabric_enabled = facts.fabric_enabled;
     child.fabric_max_parallel = facts.fabric_max_parallel;
     child.fabric_journal_dir = facts.fabric_journal_dir;

@@ -10,9 +10,10 @@
 #include "dd/tools/contract.hpp"
 
 #include <algorithm>
-#include <thread>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 namespace dd {
@@ -127,7 +128,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
 
     // If an interrupt is already pending, cancel every call up front without
     // firing tripwires or entering either the fabric or the legacy dispatcher.
-    if (interrupt_requested.load(std::memory_order_acquire)) {
+    if (is_cancelled()) {
         for (size_t i = 0; i < n; ++i) {
             core::Message tm;
             tm.role = "tool";
@@ -151,7 +152,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
 
     // A gate itself may request an interrupt; honour it before dispatching
     // into either the fabric or the legacy path.
-    if (interrupt_requested.load(std::memory_order_acquire)) {
+    if (is_cancelled()) {
         for (size_t i = 0; i < n; ++i) {
             core::Message tm;
             tm.role = "tool";
@@ -165,19 +166,31 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         return;
     }
 
-    // W7/W12: try the execution coordinator first. When the fabric is enabled,
-    // classified batches are authorized against fabric_grants (failing closed
-    // on missing/expired/untrusted/over-budget grants or journal errors). Only
-    // unclassified tools decline to the legacy path.
+    // W7/W12/W16: try the execution coordinator first. Propagate workspace,
+    // source_revision, grants, budgets, isolation profile, and cancellation
+    // flags; expose decline and refusal reasons explicitly.
+    last_fabric_decline_reason.clear();
+    last_fabric_refused = false;
     if (fabric_enabled && registry && n > 0) {
         if (fabric_grant_usage_.size() != fabric_grants.size())
             fabric_grant_usage_.assign(fabric_grants.size(), 0);
+        std::string ws = fabric_workspace;
+        if (ws.empty()) {
+            std::error_code ec;
+            ws = std::filesystem::current_path(ec).string();
+        }
         execution::CoordinatorOptions opt;
         opt.enabled = true;
         opt.max_parallel = static_cast<uint32_t>(fabric_max_parallel);
+        opt.workspace = ws;
+        opt.source_revision = fabric_source_revision;
         opt.grants = fabric_grants;
         opt.grant_usage = &fabric_grant_usage_;
         opt.pre_vetoed = vetoed;
+        opt.process_profile = fabric_process_profile;
+        opt.external_cancel = &interrupt_requested;
+        opt.external_cancel2 = external_cancel;
+        opt.external_cancel3 = external_cancel2;
         // W10: the durable trace and bounded resource-aware scheduling.
         opt.journal_dir = fabric_journal_dir;
         opt.artifact_dir = fabric_artifact_dir;
@@ -187,6 +200,11 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         execution::ExecutionCoordinator coordinator(registry, opt);
         auto coord_result = coordinator.run(calls);
         if (coord_result.handled) {
+            if (coord_result.refused) {
+                last_fabric_refused = true;
+                last_fabric_decline_reason = coord_result.decline_reason;
+                if (fabric_notice_hook) fabric_notice_hook(coord_result.decline_reason, true);
+            }
             // The coordinator handled (or failed closed on) the batch.
             for (size_t i = 0; i < n; ++i) {
                 core::Message tm;
@@ -199,10 +217,14 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
             }
             return;
         }
-        // Only unclassified tools decline here; expose the reason in the logbook.
+        // Only unclassified tools decline here; expose the reason explicitly.
+        last_fabric_decline_reason = coord_result.decline_reason;
         core::logbook::emit(core::logbook::Level::Info, "execution", "fabric.declined",
                             {{"reason", core::logbook::S(coord_result.decline_reason)},
+                             {"workspace", core::logbook::S(ws)},
+                             {"source_revision", core::logbook::S(fabric_source_revision)},
                              {"calls", core::logbook::N(static_cast<double>(n))}});
+        if (fabric_notice_hook) fabric_notice_hook(coord_result.decline_reason, false);
     }
 
     const auto run_one = [&](size_t i) {
@@ -221,7 +243,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
             std::vector<std::thread> workers;
             for (size_t k = 0; k < batch; ++k) {
                 const size_t idx = i + k;
-                if (interrupt_requested.load(std::memory_order_acquire)) {
+                if (is_cancelled()) {
                     results[idx] = cancelled(calls[idx]);
                     continue;
                 }
@@ -230,7 +252,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
                     continue;
                 }
                 workers.emplace_back([&, idx] {
-                    if (interrupt_requested.load(std::memory_order_acquire)) results[idx] = cancelled(calls[idx]);
+                    if (is_cancelled()) results[idx] = cancelled(calls[idx]);
                     else run_one(idx);
                 });
             }
@@ -239,7 +261,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         }
     } else {
         for (size_t i = 0; i < n; ++i) {
-            if (interrupt_requested.load(std::memory_order_acquire)) {
+            if (is_cancelled()) {
                 results[i] = cancelled(calls[i]);
                 continue;
             }
@@ -250,7 +272,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
             run_one(i);
             if (tool_delay > 0 && i + 1 < n) {   // slices, so an interrupt ends the wait within one
                 const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(tool_delay);
-                while (!interrupt_requested.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < end)
+                while (!is_cancelled() && std::chrono::steady_clock::now() < end)
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }
@@ -375,9 +397,9 @@ std::string Agent::run(const std::string& user_message) {
                   {{"ms", logbook::N(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count())},
                    {"iterations", logbook::N(static_cast<double>(api_call_count))},
                    {"out_bytes", logbook::N(static_cast<double>(final_response.size()))},
-                   {"cut", logbook::B(interrupted || interrupt_requested.load())},
+                   {"cut", logbook::B(interrupted || is_cancelled())},
                    {"depth", logbook::N(static_cast<double>(delegate_depth))}});
-    if (context) context->end_turn(final_response, interrupted || interrupt_requested.load());
+    if (context) context->end_turn(final_response, interrupted || is_cancelled());
     return final_response;
 }
 
@@ -406,7 +428,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
     bool held_once = false;  // the engine held a draft back once (the recall it was owed landed): never twice
 
     while (api_call_count < max_iterations && budget->remaining() > 0) {
-        if (interrupt_requested.load(std::memory_order_acquire)) { interrupted = true; break; }
+        if (is_cancelled()) { interrupted = true; break; }
 
         if (!budget->consume()) {
             if (!quiet_mode)
@@ -494,8 +516,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
                 // call continues from it.
                 if (assistant.finish_reason == "length" || assistant.finish_reason == "wire_cut") {
                     ++cut_replies;
-                    if (cut_replies <= kCutReplyContinuations &&
-                        !interrupt_requested.load(std::memory_order_acquire))
+                    if (cut_replies <= kCutReplyContinuations && !is_cancelled())
                         continue;
                     const std::string by_what = assistant.finish_reason == "wire_cut"
                                                     ? "the wire dying mid-reply"
@@ -509,7 +530,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
                 // in flight waits it out here -- the rest of the past-question budget -- and, when it
                 // says something, appends it and asks once more: the draft is on the tape, the recall
                 // under it, and the next reply is the answer. One hold per turn, never on an interrupt.
-                if (context && !held_once && !interrupt_requested.load(std::memory_order_acquire) &&
+                if (context && !held_once && !is_cancelled() &&
                     api_call_count < max_iterations && budget->remaining() > 0 && context->before_final(assistant)) {
                     held_once = true;
                     continue;
@@ -518,7 +539,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
                 break;
             }
             ++blank_replies;
-            if (blank_replies <= kBlankReplyRetries && !interrupt_requested.load(std::memory_order_acquire))
+            if (blank_replies <= kBlankReplyRetries && !is_cancelled())
                 continue;
             const std::string cut = assistant.finish_reason == "length"
                                        ? " (the reply was cut off by the token budget)"
@@ -543,7 +564,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
         // Mid-turn steering, after the round's results and the router's note: the
         // operator's newest words enter the next call, so a turn can be redirected
         // without waiting for it to finish.
-        if (steer_hook && !interrupt_requested.load(std::memory_order_acquire)) {
+        if (steer_hook && !is_cancelled()) {
             const std::vector<std::string> typed = steer_hook();
             if (!typed.empty()) {
                 std::vector<core::Message> notes;
@@ -559,7 +580,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
         }
     }
 
-    if (final_response.empty() && !interrupted && !interrupt_requested.load(std::memory_order_acquire) &&
+    if (final_response.empty() && !interrupted && !is_cancelled() &&
         max_iterations > 0 && api_call_count >= max_iterations)
         final_response = handle_max_iterations(window, api_call_count);
     return final_response;

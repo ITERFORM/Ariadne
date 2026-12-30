@@ -35,6 +35,9 @@ struct CoordinatorOptions {
     std::uint32_t max_parallel = 1;
     // The workspace the task runs in.
     std::string workspace;
+    // W16: git commit / source revision of the workspace, carried into every
+    // task graph and journal OperationIntent record.
+    std::string source_revision;
     // W12: the trusted capability grants this batch may exercise. The
     // coordinator is NOT an issuer: it consumes these grants as given by the
     // trusted policy authority (the agent's fabric_grants) and never mints
@@ -74,6 +77,11 @@ struct CoordinatorOptions {
     ExecutionProfile process_profile = ExecutionProfile::Full;
     // Optional sandbox options override (timeout, max output, fault injection).
     SandboxOptions sandbox_options;
+    // W16: external cancellation flags propagated into Scheduler and sandboxed
+    // child processes (e.g. Agent::interrupt_requested, delegate job_stop).
+    const std::atomic<bool>* external_cancel = nullptr;
+    const std::atomic<bool>* external_cancel2 = nullptr;
+    const std::atomic<bool>* external_cancel3 = nullptr;
 };
 
 struct CoordinationResult {
@@ -112,6 +120,35 @@ private:
     tools::ToolRegistry* registry_;
     CoordinatorOptions opt_;
 };
+
+// ---- W16: shared runtime integration helpers ----
+// Used identically by TUI (dd_tui.cpp), headless (dd_agent_main.cpp), and
+// delegate children (delegate_tool.cpp).
+
+// Pure filesystem lookup of the current git HEAD commit hash (handles normal
+// repos, worktree .git files, and packed-refs; zero subprocesses).
+std::string resolve_git_revision(const std::string& workspace);
+
+// Parse "full" | "restricted" | "sandboxed" (case-insensitive); unknown values
+// default to Full.
+ExecutionProfile parse_execution_profile(const std::string& name);
+
+// Parse operator-configured execution.fabric.grants YAML list into trusted
+// CapabilityGrant entries (issuer="operator"). Expands "$workspace" or "."
+// scopes to `workspace`. Skips malformed entries (missing capability or scope).
+std::vector<CapabilityGrant> parse_fabric_grants(const core::Json* list,
+                                                 const std::string& workspace);
+
+// W16: narrow parent grants for a delegate child. Re-stamps issuer to
+// "parent_task", drops capabilities not backed by `allowed_toolsets`, always
+// drops ext.write, narrows wildcard ("*") write/process scopes to `workspace`
+// when non-empty, and carries only the remaining unspent budget (dropping
+// exhausted grants). A child can NEVER widen scope, budget, or effect.
+std::vector<CapabilityGrant> narrow_child_grants(
+    const std::vector<CapabilityGrant>& parent_grants,
+    const std::vector<std::uint64_t>& parent_usage,
+    const std::vector<std::string>& allowed_toolsets,
+    const std::string& workspace);
 
 }  // namespace execution
 }  // namespace dd

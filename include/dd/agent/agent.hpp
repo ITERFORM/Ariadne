@@ -25,7 +25,7 @@
 #include <functional>
 #include <dd/tools/registry.hpp>
 #include <dd/agent/iteration_budget.hpp>
-#include <dd/execution/graph.hpp>
+#include <dd/execution/sandbox.hpp>
 
 namespace dd {
 namespace agent {
@@ -134,12 +134,33 @@ public:
     bool fabric_resource_gate = false;
     double fabric_mem_floor_mb = 512.0;
     int fabric_min_parallel = 1;
+    // W16: runtime parity fields carried into every fabric task and trace.
+    std::string fabric_workspace;
+    std::string fabric_source_revision;
+    execution::ExecutionProfile fabric_process_profile = execution::ExecutionProfile::Full;
+    // W16: observability for fabric declines and fail-closed refusals.
+    std::string last_fabric_decline_reason;
+    bool last_fabric_refused = false;
+    std::function<void(const std::string& reason, bool refused)> fabric_notice_hook;
 
     // ---- owned state ----
     std::unique_ptr<IterationBudget> budget;
     int api_call_count = 0;
     // Set from another thread (a TUI's Esc); the loop polls it between steps.
     std::atomic<bool> interrupt_requested{false};
+    // W16: optional external cancellation flags (e.g. parent Esc + job_stop
+    // for delegate children), observed by the loop, coordinator, scheduler,
+    // and sandboxed subprocesses.
+    const std::atomic<bool>* external_cancel = nullptr;
+    const std::atomic<bool>* external_cancel2 = nullptr;
+
+    bool is_cancelled() const {
+        return interrupt_requested.load(std::memory_order_acquire) ||
+               (external_cancel && external_cancel->load(std::memory_order_acquire)) ||
+               (external_cancel2 && external_cancel2->load(std::memory_order_acquire));
+    }
+
+    const std::vector<std::uint64_t>& fabric_grant_usage() const { return fabric_grant_usage_; }
     // How many delegate_task hops deep this agent runs: 0 for a top-level run,
     // +1 per hop. The delegate tool reads it and registers itself into a child
     // only while the depth stays under kDelegateMaxDepth (delegate_tool.hpp).

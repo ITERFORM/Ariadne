@@ -43,6 +43,7 @@
 #include "dd/core/message.hpp"
 #include "dd/core/slot_ring.hpp"
 #include "dd/core/warmth.hpp"
+#include "dd/execution/coordinator.hpp"
 #include "dd/gateway/cli.hpp"
 #include "dd/gateway/device_gateway.hpp"
 #include "dd/gateway/identity.hpp"
@@ -77,7 +78,6 @@
 #include "dd/ui.hpp"
 #include "dd/ui_keys.hpp"
 #include "dd/ui_simd.hpp"
-
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -1962,6 +1962,17 @@ int main(int argc, char** argv) {
     agent.fabric_min_parallel = cfg.has("execution.fabric.min_parallel")
                                     ? static_cast<int>(cfg.get_int("execution.fabric.min_parallel"))
                                     : 1;
+    // W16: runtime integration parity — workspace, source revision, isolation
+    // profile, and operator-configured trusted grants (never self-minted).
+    {
+        std::error_code ec;
+        agent.fabric_workspace = std::filesystem::current_path(ec).string();
+    }
+    agent.fabric_source_revision = dd::execution::resolve_git_revision(agent.fabric_workspace);
+    agent.fabric_process_profile =
+        dd::execution::parse_execution_profile(cfg.get_string("execution.fabric.process_profile"));
+    agent.fabric_grants = dd::execution::parse_fabric_grants(
+        cfg.get_list("execution.fabric.grants"), agent.fabric_workspace);
 
     // The first line of every run, and the one a later reading needs to make sense of the rest:
     // what this process is, where its home is, which model it speaks to, what it was given to work

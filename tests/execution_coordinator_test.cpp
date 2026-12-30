@@ -21,6 +21,7 @@
 #include "dd/tools/registry.hpp"
 #include "dd/tools/tool.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -603,6 +604,123 @@ static void test_w15_sandboxed_grant_enforced_and_fails_closed() {
     }
 }
 
+// ---- W16: cancellation propagation, workspace/revision, config grants, child narrowing ----
+
+static void test_w16_external_cancel_stops_between_nodes() {
+    const std::string ws = fresh_dir("ws_w16_cancel");
+    const std::string jroot = fresh_dir("jr_w16_cancel");
+    std::atomic<bool> cancel_flag{false};
+    int ran = 0;
+
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&ran, &cancel_flag](const core::Json&) {
+        ++ran;
+        // Simulate Esc arriving during node 0: node 1 must not start.
+        cancel_flag.store(true, std::memory_order_release);
+        return std::string(R"({"ok":true})");
+    };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.max_parallel = 1;
+    opt.workspace = ws;
+    opt.source_revision = "abc123def456";
+    opt.journal_dir = jroot;
+    opt.external_cancel = &cancel_flag;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    const std::string same = ws + "/seq.txt";
+    const auto r = coord.run({write_call(same), write_call(same)});
+    CHECK(r.handled);
+    CHECK(ran == 1);
+    CHECK(r.results.size() == 2);
+    CHECK(r.results[0].find("\"ok\"") != std::string::npos);
+    CHECK(r.results[1].find("cancelled") != std::string::npos);
+
+    std::vector<std::string> task_dirs;
+    for (const auto& e : std::filesystem::directory_iterator(jroot))
+        if (e.is_directory()) task_dirs.push_back(e.path().filename());
+    CHECK(task_dirs.size() == 1);
+    if (task_dirs.size() == 1) {
+        const TraceReport tr = correlate(jroot + "/" + task_dirs[0], task_dirs[0]);
+        CHECK(tr.found && tr.operations.size() == 2);
+        CHECK(tr.operations[0].workspace == ws);
+        CHECK(tr.operations[0].source_revision == "abc123def456");
+        CHECK(tr.operations[0].terminal == "committed");
+        CHECK(tr.operations[1].terminal == "cancelled");
+    }
+}
+
+static void test_w16_runtime_helpers_and_narrowing() {
+    // 1. resolve_git_revision finds HEAD in this checked-out repository
+    //    (and subdirectories inside it), and returns empty outside any repo.
+    const std::string rev = resolve_git_revision(".");
+    CHECK(rev.size() >= 7);
+    CHECK(resolve_git_revision(fresh_dir("inside_repo")) == rev);
+    CHECK(resolve_git_revision("/").empty());
+
+    // 2. parse_execution_profile.
+    CHECK(parse_execution_profile("full") == ExecutionProfile::Full);
+    CHECK(parse_execution_profile("Restricted") == ExecutionProfile::Restricted);
+    CHECK(parse_execution_profile("SANDBOXED") == ExecutionProfile::Sandboxed);
+    CHECK(parse_execution_profile("nonsense") == ExecutionProfile::Full);
+
+    // 3. parse_fabric_grants expands $workspace, stamps "operator", skips bad entries.
+    const core::Json cfg_grants = core::json_parse_strict(R"([
+        {"capability": "files.write", "resource_scope": "$workspace", "budget": 5},
+        {"capability": "process.spawn:sandboxed", "resource_scope": "."},
+        {"capability": "files.write"},
+        {"resource_scope": "*"}
+    ])");
+    const auto parsed = parse_fabric_grants(&cfg_grants, "/repo/ws");
+    CHECK(parsed.size() == 2);
+    CHECK(parsed[0].capability == "files.write");
+    CHECK(parsed[0].resource_scope == "/repo/ws");
+    CHECK(parsed[0].issuer == "operator");
+    CHECK(parsed[0].budget == 5);
+    CHECK(parsed[1].capability == "process.spawn:sandboxed");
+    CHECK(parsed[1].resource_scope == "/repo/ws");
+    CHECK(parsed[1].issuer == "operator");
+
+    // 4. narrow_child_grants drops disallowed toolsets, drops ext.write,
+    //    narrows "*" -> workspace, subtracts spent budget, drops exhausted grants.
+    const std::vector<CapabilityGrant> parent = {
+        CapabilityGrant{"files.write", "*", "operator", 0, 5},
+        CapabilityGrant{"process.spawn:sandboxed", "*", "operator", 0, 1},
+        CapabilityGrant{"ext.write", "*", "operator", 0, 0},
+        CapabilityGrant{"files.write", "/other", "coordinator", 0, 0},  // untrusted -> dropped
+    };
+    const std::vector<std::uint64_t> usage = {2, 1, 0, 0};
+
+    // Child with only "file" toolset: gets narrowed files.write (remaining budget 3),
+    // no process.spawn, no ext.write, no untrusted grant.
+    const auto c_file = narrow_child_grants(parent, usage, {"file"}, "/repo/ws");
+    CHECK(c_file.size() == 1);
+    CHECK(c_file[0].capability == "files.write");
+    CHECK(c_file[0].resource_scope == "/repo/ws");
+    CHECK(c_file[0].issuer == "parent_task");
+    CHECK(c_file[0].budget == 3);
+
+    // Child with "file" + "terminal": process.spawn had budget=1 and usage=1 -> exhausted -> dropped!
+    const auto c_both = narrow_child_grants(parent, usage, {"file", "terminal"}, "/repo/ws");
+    CHECK(c_both.size() == 1);
+
+    // With usage=0 on process.spawn, child receives both (narrowed to workspace).
+    const std::vector<std::uint64_t> usage2 = {2, 0, 0, 0};
+    const auto c_both2 = narrow_child_grants(parent, usage2, {"file", "terminal"}, "/repo/ws");
+    CHECK(c_both2.size() == 2);
+    CHECK(c_both2[1].capability == "process.spawn:sandboxed");
+    CHECK(c_both2[1].resource_scope == "/repo/ws");
+    CHECK(c_both2[1].issuer == "parent_task");
+    CHECK(c_both2[1].budget == 1);
+}
+
 int main() {
     test_disabled_declines();
     test_unclassified_declines();
@@ -616,6 +734,8 @@ int main() {
     test_w14_handler_error_not_committed();
     test_w14_write_file_verified_on_disk();
     test_w15_sandboxed_grant_enforced_and_fails_closed();
+    test_w16_external_cancel_stops_between_nodes();
+    test_w16_runtime_helpers_and_narrowing();
 
     if (failures == 0) {
         std::cout << "execution_coordinator_test: all checks passed\n";
