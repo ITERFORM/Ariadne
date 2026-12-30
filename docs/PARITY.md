@@ -344,7 +344,7 @@ classDiagram
 
 Anchors: `include/dd/ui.hpp:2` (Canvas), `:101` (Frame), `:206-220` (GrammarSet::load), `:234-243` (CodeCtx),
 `:381` (Scene), `:485` (`SlotRing<kEventSlots, Event> q_`), `:502` (LiveBuf), `:521-522` (the paint cache),
-`include/dd/agent/agent.hpp:66` (`steer_hook`), `include/dd/context/engine.hpp:86` (`on_steering`),
+`include/dd/agent/agent.hpp:66` (`steer_hook`), `include/dd/context/engine.hpp:99` (`on_steering`),
 `include/dd/learn/sink.hpp:43`, `include/dd/know/router.hpp:78`, `src/context/maze.cpp:277`
 (`SlotRing<256, Job>`).
 
@@ -370,7 +370,7 @@ each step built, tested, then looked at:
    still on the wire rather than whether some revision is: when no anchor
    survives the cut, the list is restated as the epoch's own anchor and the
    deltas that rode with the dropped one go with it
-   (`src/context/engine.cpp:53`, `src/context/engine.cpp:630`). An emptied
+   (`src/context/engine.cpp:69`, `src/context/engine.cpp:764`). An emptied
    ledger retires itself with a revision that says so. Sidebar panel, `/plan`,
    and a count on the status row in verbose.
    *Corrected 2026-10-28:* the premise was wrong on Strata's hybrid models. The

@@ -62,7 +62,8 @@ std::string PromptComposer::workflow_contract(const Contract& c) {
         "- A change is not done when it compiles; it is done when the thing that changed was run and its result was looked at.\n"
         "- Fix the cause. Suppressing an error or special-casing an input to make a symptom disappear is not a fix.\n"
         "- Independent steps run together; steps that depend on an earlier result run in order.\n"
-        "- Skills are guidelines you read and adapt, not a ritual to follow exactly.\n";
+        "- Skills are guidelines you read and adapt, not a ritual to follow exactly.\n"
+        "- Reasoning discipline: optimize for verified completion, not reasoning length. Establish facts once and preserve them — never re-derive established facts without contradictory evidence. Repetition is not verification. When enough evidence supports an action, stop deliberating and act immediately.\n";
     if (c.learn) s += "- Close a turn by recording what is true now: the decision, the path, the number — not a retelling of the work.\n";
     return s;
 }
@@ -163,8 +164,8 @@ std::string PromptComposer::desktop_contract() {
         "- Turn-start state + live frame are ALREADY delivered in <desktop-live>. NEVER call desktop_status or desktop_snapshot before acting — act immediately.\n"
         "- Execute multi-step actions in ONE `desktop_act(steps=[...])` call (e.g. click-from + click-to for a board move, click + type + Return, drag + confirm). `capture_id` and `revision` are managed automatically by the harness — never waste a turn taking a screenshot just to refresh `capture_id`.\n"
         "- Every `desktop_act` / `desktop_click` / `desktop_drag` automatically waits for the UI/opponent response, settles, and returns `changed`, `bbox`, and the new live PNG frame (with an automatic yellow coordinate grid if `changed=false`).\n"
-        "- Calibrate geometry ONCE from a gridded frame or visible sidebar/move list; compute all later coordinates mathematically. NEVER re-read or re-verify unchanged squares/elements from pixels on later turns.\n"
-        "- Think fast, look 2–3 moves ahead, act immediately: keep reasoning and output to 2–5 terse lines (`Delta` -> `2–3 move plan` -> `Execute`). Never burn thousands of tokens narrating or second-guessing what is on screen.";
+        "- Calibrate geometry ONCE from a gridded frame or visible sidebar/move list, then keep a compact stateful ledger (orientation, active side, last confirmed move/delta, target). NEVER rediscover orientation or re-scan unchanged squares/elements from pixels on later turns.\n"
+        "- Think fast, look 2–3 moves ahead, act immediately (OBSERVE -> INTERPRET -> DECIDE -> ACT -> VERIFY): once an action is supported, stop deliberating and call the tool right away. Keep output to 2–5 terse lines.";
 }
 
 PromptComposer::Instructions PromptComposer::instructions_mode(const std::string& configured, bool is_maze) {

@@ -402,6 +402,56 @@ int main() {
             "the rebase anchor names the turns by id");
     }
 
+    // ---- dd-... session-key resume works offline / mid-turn via local store & harness.jsonl ----
+    {
+        auto g = std::make_shared<FakeGraph>();   // empty maze: zero auto:turn:* rows
+        tools::ToolRegistry reg;
+        ToolDeck deck(reg, tools::ToolSearchConfig::from_raw(core::Json{}));
+        deck.arrange({});
+        Endpoint ep("http://203.0.113.1/v1");
+        agent::HttpLLM llm;
+        const std::string store = tmp_dir("sessions");
+        const std::string logf = tmp_dir("hist") + "/harness.jsonl";
+        {
+            std::ofstream lf(logf);
+            lf << R"({"t":1798662397.8,"lvl":"info","cat":"start","ev":"ariadne","session":"dd-6b3568fd-e39d"})" << "\n";
+            lf << R"({"t":1798662410.0,"lvl":"info","cat":"agent","ev":"turn.start","session":"dd-6b3568fd-e39d","prompt":"play chess"})" << "\n";
+            lf << R"({"t":1798664191.6,"lvl":"error","cat":"agent","ev":"turn.throw","session":"dd-6b3568fd-e39d","iterations":31})" << "\n";
+        }
+        EngineConfig cfg;
+        cfg.fast_layer_tokens = 100000;
+        cfg.prewarm = false;
+        cfg.session_store_dir = store;
+        cfg.history_log_path = logf;
+        TapeEngine eng(cfg, "sys", ep, g, nullptr, deck, llm, tmp_dir("spill2"));
+
+        // Persist an interrupted session (begin_turn + on_assistant, NO end_turn / NO maze soak)
+        eng.begin_turn("first live prompt");
+        core::Message am;
+        am.role = "assistant";
+        am.content = "working on move 1";
+        eng.on_assistant(am);
+        const std::string live_sid = eng.session().id();
+
+        // Resume from harness.jsonl even with ZERO auto:turn:* in maze
+        std::string why;
+        chk(eng.resume("dd-6b3568fd-e39d", &why), "resume from harness.jsonl without maze auto:turn: " + why);
+        chk(eng.session().id() == "dd-6b3568fd-e39d" && eng.session().items().size() == 2 &&
+                eng.session().items()[0]->msg.content.find("play chess") != std::string::npos,
+            "harness.jsonl resume restores dd-... key and prompt context");
+
+        // Resume the interrupted live session by dd-... prefix from local JSONL store
+        chk(eng.resume(live_sid.substr(0, 10), &why), "resume local session by dd- prefix: " + why);
+        chk(eng.session().id() == live_sid && eng.session().items().size() == 2 &&
+                eng.session().items()[0]->msg.content == "first live prompt" &&
+                eng.session().items()[1]->msg.content == "working on move 1",
+            "local JSONL resume preserves exact mid-turn conversation");
+
+        // recent_sessions merges both local store and harness.jsonl even when maze is empty
+        const auto rec = eng.recent_sessions("dd-", 8);
+        chk(rec.size() >= 2, "recent_sessions lists local + harness.jsonl dd- sessions");
+    }
+
 
     // ---- the engine holds a draft for the recall it is owed, once, and only while something is in flight ----
     {

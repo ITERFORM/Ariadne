@@ -1,6 +1,8 @@
 // src/context/engine.cpp — impl of dd/context/engine.hpp.
 #include "dd/context/engine.hpp"
 #include "dd/context/plan.hpp"
+#include "dd/core/history.hpp"
+#include "dd/core/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -9,6 +11,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <map>
 
 namespace dd {
 namespace context {
@@ -445,6 +450,7 @@ void TapeEngine::begin_turn(const std::string& user_message) {
     Message um;
     um.role = "user";
     um.content = user_message;
+    persist_session_msg("user", user_message);
     if (on_turn_message) on_turn_message(um);
     session_->append(std::move(um));
     injection_.clear();
@@ -906,6 +912,7 @@ bool TapeEngine::take_ephemeral(const std::string& prompt) {
 
 void TapeEngine::on_assistant(const Message& m) {
     session_->append(m);
+    if (!m.content.empty()) persist_session_msg("assistant", m.content);
     pending_calls_ = m.tool_calls;   // each meets its result in on_tool_results
 }
 
@@ -929,6 +936,7 @@ void TapeEngine::on_tool_results(const std::vector<Message>& results) {
 void TapeEngine::on_steering(const std::vector<Message>& notes) {
     for (const auto& m : notes) {
         session_->append(m)->steered = true;
+        persist_session_msg("user", m.content);
         steered_ += 1;
     }
 }
@@ -1124,69 +1132,287 @@ void TapeEngine::reset() {
     emit();
 }
 
-std::vector<TapeEngine::SessionRef> TapeEngine::recent_sessions(const std::string& prefix, int limit) const {
-    std::vector<SessionRef> out;
-    if (!mem_ || !mem_->configured()) return out;
-    std::vector<Hit> rows;
-    for (int off = 0; off < 5000; off += 500) {
-        auto page = mem_->labels("auto:turn:" + prefix, off, 500);
-        rows.insert(rows.end(), page.begin(), page.end());
-        if (page.size() < 500) break;
+namespace {
+
+bool safe_session_filename(const std::string& sid) {
+    if (sid.empty() || sid.size() > 128) return false;
+    for (char c : sid) {
+        const bool ok = std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.';
+        if (!ok) return false;
     }
-    for (const auto& r : rows) {   // auto:turn:<session>:<hex ts>
-        if (r.label.size() <= 10 || r.label.rfind("auto:turn:", 0) != 0) continue;
-        const std::string rest = r.label.substr(10);
-        const size_t c = rest.rfind(':');
-        if (c == std::string::npos) continue;
-        const std::string sid = rest.substr(0, c), ts = rest.substr(c + 1);
-        auto it = std::find_if(out.begin(), out.end(), [&](const SessionRef& s) { return s.id == sid; });
-        if (it == out.end()) out.push_back(SessionRef{sid, ts, 1});
-        else {
-            ++it->turns;
-            if (ts > it->last) it->last = ts;
+    return sid.find("..") == std::string::npos;
+}
+
+std::string fmt_utc(std::time_t t) {
+    if (t <= 0) return "";
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char b[32];
+    std::strftime(b, sizeof b, "%Y-%m-%d %H:%M UTC", &tm);
+    return b;
+}
+
+struct LocalTurn {
+    std::string role;
+    std::string content;
+};
+
+std::vector<LocalTurn> read_local_session_file(const std::string& dir, const std::string& sid) {
+    std::vector<LocalTurn> out;
+    if (dir.empty() || !safe_session_filename(sid)) return out;
+    std::ifstream f(std::filesystem::path(dir) / (sid + ".jsonl"));
+    if (!f) return out;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty()) continue;
+        try {
+            const core::Json j = core::json_parse(line);
+            const core::Json* r = core::json_get(j, "role");
+            const core::Json* c = core::json_get(j, "content");
+            if (r && r->type == core::Json::Str && c && c->type == core::Json::Str && !c->str.empty()) {
+                out.push_back(LocalTurn{r->str, c->str});
+            }
+        } catch (...) {}
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, std::time_t>> list_local_session_files(const std::string& dir,
+                                                                          const std::string& prefix) {
+    std::vector<std::pair<std::string, std::time_t>> out;
+    if (dir.empty()) return out;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) return out;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string stem = entry.path().stem().string();
+        if (entry.path().extension() != ".jsonl") continue;
+        if (!prefix.empty() && stem.rfind(prefix, 0) != 0) continue;
+        const auto ft = entry.last_write_time(ec);
+        std::time_t mt = 0;
+        if (!ec) {
+            const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                ft - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+            mt = std::chrono::system_clock::to_time_t(sctp);
+        }
+        out.emplace_back(stem, mt);
+    }
+    return out;
+}
+
+std::string build_history_resume_summary(const core::SessionHistory& h) {
+    std::string s = "[Resumed session " + h.id + " from local harness.jsonl";
+    if (!h.started_at.empty()) s += " (started " + h.started_at + ")";
+    s += ": " + std::to_string(h.turns) + " turn(s), " + std::to_string(h.llm_calls) + " LLM call(s), " +
+         std::to_string(h.tool_calls) + " tool call(s), " + std::to_string(h.errors) + " error(s).]\n";
+    if (!h.preview.empty()) s += "Initial prompt: " + h.preview + "\n";
+    std::vector<std::string> prompts;
+    std::vector<std::string> tail;
+    for (const auto& st : h.steps) {
+        if (st.cat == "agent" && st.ev == "turn.start") {
+            for (const auto& kv : st.fields) {
+                if (kv.key == "prompt" && !kv.value.empty()) prompts.push_back(kv.value);
+            }
+        }
+        if (!st.headline.empty()) {
+            tail.push_back(st.clock + " " + st.cat + "." + st.ev + ": " + st.headline);
         }
     }
-    std::sort(out.begin(), out.end(), [](const SessionRef& a, const SessionRef& b) {
-        return a.last.size() != b.last.size() ? a.last.size() > b.last.size() : a.last > b.last;
+    if (prompts.size() > 1) {
+        s += "Prompts in session:\n";
+        const size_t start = prompts.size() > 8 ? prompts.size() - 8 : 0;
+        for (size_t i = start; i < prompts.size(); ++i) s += "- " + prompts[i] + "\n";
+    }
+    if (!tail.empty()) {
+        s += "Last recorded events:\n";
+        const size_t start = tail.size() > 15 ? tail.size() - 15 : 0;
+        for (size_t i = start; i < tail.size(); ++i) s += "- " + tail[i] + "\n";
+    }
+    return s;
+}
+
+}  // namespace
+
+void TapeEngine::persist_session_msg(const std::string& role, const std::string& content) const {
+    if (cfg_.session_store_dir.empty() || content.empty() || !session_) return;
+    const std::string sid = session_->id();
+    if (!safe_session_filename(sid)) return;
+    std::error_code ec;
+    std::filesystem::create_directories(cfg_.session_store_dir, ec);
+    if (ec) return;
+    core::Json j = core::json_obj();
+    core::obj_set(j, "role", core::json_str(role));
+    core::obj_set(j, "t", core::json_num(static_cast<double>(std::time(nullptr))));
+    core::obj_set(j, "content", core::json_str(content));
+    std::ofstream f(std::filesystem::path(cfg_.session_store_dir) / (sid + ".jsonl"), std::ios::app);
+    if (f) f << core::json_dump(j) << "\n";
+}
+
+std::vector<TapeEngine::SessionRef> TapeEngine::recent_sessions(const std::string& prefix, int limit) const {
+    struct Rec {
+        std::string id;
+        int turns = 0;
+        std::time_t ts = 0;
+        std::string hex_last;
+    };
+    std::map<std::string, Rec> by;
+
+    // 1. MazeMaker auto:turn sessions (when configured)
+    if (mem_ && mem_->configured()) {
+        std::vector<Hit> rows;
+        for (int off = 0; off < 5000; off += 500) {
+            auto page = mem_->labels("auto:turn:" + prefix, off, 500);
+            rows.insert(rows.end(), page.begin(), page.end());
+            if (page.size() < 500) break;
+        }
+        for (const auto& r : rows) {
+            if (r.label.size() <= 10 || r.label.rfind("auto:turn:", 0) != 0) continue;
+            const std::string rest = r.label.substr(10);
+            const size_t c = rest.rfind(':');
+            if (c == std::string::npos) continue;
+            const std::string sid = rest.substr(0, c), ts = rest.substr(c + 1);
+            auto& d = by[sid];
+            d.id = sid;
+            d.turns += 1;
+            if (ts.size() > d.hex_last.size() || (ts.size() == d.hex_last.size() && ts > d.hex_last)) {
+                d.hex_last = ts;
+                d.ts = std::max(d.ts, static_cast<std::time_t>(std::strtoll(ts.c_str(), nullptr, 16)));
+            }
+        }
+    }
+
+    // 2. Local per-session JSONL store (<home>/state/sessions/<dd-...>.jsonl)
+    for (const auto& [sid, mt] : list_local_session_files(cfg_.session_store_dir, prefix)) {
+        auto& d = by[sid];
+        d.id = sid;
+        if (d.turns == 0) {
+            const auto msgs = read_local_session_file(cfg_.session_store_dir, sid);
+            int u = 0;
+            for (const auto& m : msgs) if (m.role == "user") ++u;
+            d.turns = std::max(d.turns, std::max(1, u));
+        }
+        d.ts = std::max(d.ts, mt);
+    }
+
+    // 3. Local harness.jsonl history (catches interrupted/older dd-... sessions too)
+    if (!cfg_.history_log_path.empty()) {
+        core::HistoryLoadOptions opt;
+        opt.max_sessions = 128;
+        opt.max_steps_per_session = 64;
+        const core::HistoryIndex idx = core::load_session_history(cfg_.history_log_path, opt);
+        for (const auto& sh : idx.sessions) {
+            if (!prefix.empty() && sh.id.rfind(prefix, 0) != 0) continue;
+            auto& d = by[sh.id];
+            d.id = sh.id;
+            d.turns = std::max(d.turns, sh.turns);
+            d.ts = std::max(d.ts, static_cast<std::time_t>(sh.end_t > 0 ? sh.end_t : sh.start_t));
+        }
+    }
+
+    std::vector<Rec> sorted;
+    sorted.reserve(by.size());
+    for (auto& [_, v] : by) sorted.push_back(std::move(v));
+    std::sort(sorted.begin(), sorted.end(), [](const Rec& a, const Rec& b) {
+        if (a.ts != b.ts) return a.ts > b.ts;
+        return a.hex_last.size() != b.hex_last.size() ? a.hex_last.size() > b.hex_last.size() : a.hex_last > b.hex_last;
     });
-    if (static_cast<int>(out.size()) > limit) out.resize(static_cast<size_t>(limit));
-    for (auto& s : out) {   // hex unix seconds -> UTC
-        const std::time_t t = static_cast<std::time_t>(std::strtoll(s.last.c_str(), nullptr, 16));
-        std::tm tm{};
-        gmtime_r(&t, &tm);
-        char b[32];
-        std::strftime(b, sizeof b, "%Y-%m-%d %H:%M UTC", &tm);
-        s.last = b;
+    if (static_cast<int>(sorted.size()) > limit) sorted.resize(static_cast<size_t>(limit));
+    std::vector<SessionRef> out;
+    out.reserve(sorted.size());
+    for (const auto& r : sorted) {
+        out.push_back(SessionRef{r.id, fmt_utc(r.ts), r.turns});
     }
     return out;
 }
 
 bool TapeEngine::resume(const std::string& session_id, std::string* why) {
-    if (!mem_ || !mem_->configured()) {
-        if (why) *why = "no mazemaker";
+    if (session_id.empty()) {
+        if (why) *why = "empty session id";
         return false;
     }
-    std::vector<Hit> rows;
-    for (int off = 0; off < 5000; off += 500) {
-        auto page = mem_->labels("auto:turn:" + session_id + ":", off, 500);
-        rows.insert(rows.end(), page.begin(), page.end());
-        if (page.size() < 500) break;
+
+    // 1. Resolve dd-... session key (exact or unique prefix) across local store, harness.jsonl, and maze.
+    std::string resolved = session_id;
+    core::HistoryIndex hist_idx;
+    const core::SessionHistory* hist_match = nullptr;
+    if (!cfg_.history_log_path.empty()) {
+        hist_idx = core::load_session_history(cfg_.history_log_path);
+        for (const auto& sh : hist_idx.sessions) {
+            if (sh.id == resolved) { hist_match = &sh; break; }
+        }
+        if (!hist_match) {
+            std::vector<const core::SessionHistory*> pref;
+            for (const auto& sh : hist_idx.sessions)
+                if (sh.id.rfind(resolved, 0) == 0) pref.push_back(&sh);
+            if (pref.size() == 1) {
+                hist_match = pref[0];
+                resolved = hist_match->id;
+            }
+        }
     }
-    if (rows.empty()) {
-        if (why) *why = "no auto:turn:" + session_id + ":* in the maze";
+
+    std::vector<LocalTurn> local_msgs = read_local_session_file(cfg_.session_store_dir, resolved);
+    if (local_msgs.empty() && !cfg_.session_store_dir.empty()) {
+        const auto files = list_local_session_files(cfg_.session_store_dir, resolved);
+        if (files.size() == 1) {
+            resolved = files[0].first;
+            local_msgs = read_local_session_file(cfg_.session_store_dir, resolved);
+        }
+    }
+
+    // 2. Best-effort MazeMaker lookup for this dd-... session key (never blocks local resume).
+    std::vector<Hit> maze_rows;
+    std::vector<Hit> maze_bodies;
+    bool has_maze_plan = false;
+    if (mem_ && mem_->configured()) {
+        for (int off = 0; off < 5000; off += 500) {
+            auto page = mem_->labels("auto:turn:" + resolved + ":", off, 500);
+            maze_rows.insert(maze_rows.end(), page.begin(), page.end());
+            if (page.size() < 500) break;
+        }
+        if (maze_rows.empty() && local_msgs.empty() && !hist_match) {
+            auto pref_rows = mem_->labels("auto:turn:" + resolved, 0, 500);
+            std::set<std::string> sids;
+            for (const auto& r : pref_rows) {
+                if (r.label.size() <= 10 || r.label.rfind("auto:turn:", 0) != 0) continue;
+                const std::string rest = r.label.substr(10);
+                const size_t c = rest.rfind(':');
+                if (c != std::string::npos) sids.insert(rest.substr(0, c));
+            }
+            if (sids.size() == 1) {
+                resolved = *sids.begin();
+                for (int off = 0; off < 5000; off += 500) {
+                    auto page = mem_->labels("auto:turn:" + resolved + ":", off, 500);
+                    maze_rows.insert(maze_rows.end(), page.begin(), page.end());
+                    if (page.size() < 500) break;
+                }
+            }
+        }
+        if (!maze_rows.empty()) {
+            std::vector<long> ids;
+            ids.reserve(maze_rows.size());
+            for (const auto& r : maze_rows) ids.push_back(r.id);
+            maze_bodies = mem_->get(ids);
+            std::sort(maze_bodies.begin(), maze_bodies.end(), [](const Hit& a, const Hit& b) {
+                return a.label.size() != b.label.size() ? a.label.size() < b.label.size() : a.label < b.label;
+            });
+        }
+        PlanDoc pdoc;
+        if (plan_of(*mem_, resolved, &pdoc)) has_maze_plan = true;
+    }
+
+    if (local_msgs.empty() && maze_bodies.empty() && !hist_match && !has_maze_plan) {
+        if (why) {
+            *why = "session '" + session_id + "' not found (checked local sessions, harness.jsonl, and maze)";
+        }
         return false;
     }
-    std::vector<long> ids;
-    for (const auto& r : rows) ids.push_back(r.id);
-    auto bodies = mem_->get(ids);
-    std::sort(bodies.begin(), bodies.end(), [](const Hit& a, const Hit& b) {
-        return a.label.size() != b.label.size() ? a.label.size() < b.label.size() : a.label < b.label;
-    });
+
     join_prep(true);
     delete ready_.exchange(nullptr);
     turn_open_ = false;
     spill_->remove_all();
-    session_ = std::make_unique<Session>(session_id);
+    session_ = std::make_unique<Session>(resolved);
     spill_ = std::make_unique<Spill>(spill_root_ + "/" + session_->id());
     render_ = Renderer(cfg_.render, [m = mem_] { return m && m->up(); }, [this](Item& it) { soak(it); }, spill_.get());
     tape_.reset();
@@ -1206,23 +1432,53 @@ bool TapeEngine::resume(const std::string& session_id, std::string* why) {
     tokens_ = prompt_ = reused_ = 0;
     tool_chars_ = 0;
     if (router_) router_->on(know::SessionStarted{});
-    std::string last;
-    for (const auto& b : bodies) {   // "session:… @ …\n\n=== USER ===\n<u>\n\n=== ASSISTANT ===\n<a>"
-        static const std::string kUser = "=== USER ===\n", kAsst = "\n\n=== ASSISTANT ===\n";
-        const size_t u = b.content.find(kUser), a = b.content.find(kAsst);
-        if (u == std::string::npos || a == std::string::npos || a < u) continue;
-        Message um, am;
-        um.role = "user";
-        um.content = b.content.substr(u + kUser.size(), a - u - kUser.size());
-        am.role = "assistant";
-        am.content = b.content.substr(a + kAsst.size());
-        session_->append(std::move(um));
-        session_->append(std::move(am));
-        ledger_.push_back(LedgerEntry{"turn", b.label, session_id, b.id, session_->generation()});
-        last = b.label;
+
+    std::string last_maze_label;
+    for (const auto& b : maze_bodies) {
+        ledger_.push_back(LedgerEntry{"turn", b.label, resolved, b.id, session_->generation()});
+        last_maze_label = b.label;
     }
-    if (soaker_ && !last.empty()) soaker_->continue_chain(last);
-    note("⟲ resumed " + session_id + " from the maze: " + std::to_string(ledger_.size()) + " turns");
+
+    std::string source_note;
+    if (!local_msgs.empty()) {
+        for (const auto& m : local_msgs) {
+            Message msg;
+            msg.role = m.role;
+            msg.content = m.content;
+            session_->append(std::move(msg));
+        }
+        source_note = "local transcript: " + std::to_string(local_msgs.size()) + " messages";
+    } else if (!maze_bodies.empty()) {
+        for (const auto& b : maze_bodies) {   // "session:… @ …\n\n=== USER ===\n<u>\n\n=== ASSISTANT ===\n<a>"
+            static const std::string kUser = "=== USER ===\n", kAsst = "\n\n=== ASSISTANT ===\n";
+            const size_t u = b.content.find(kUser), a = b.content.find(kAsst);
+            if (u == std::string::npos || a == std::string::npos || a < u) continue;
+            Message um, am;
+            um.role = "user";
+            um.content = b.content.substr(u + kUser.size(), a - u - kUser.size());
+            am.role = "assistant";
+            am.content = b.content.substr(a + kAsst.size());
+            session_->append(std::move(um));
+            session_->append(std::move(am));
+        }
+        source_note = "maze: " + std::to_string(ledger_.size()) + " turns";
+    } else if (hist_match) {
+        Message um;
+        um.role = "user";
+        um.content = build_history_resume_summary(*hist_match);
+        session_->append(std::move(um));
+        Message am;
+        am.role = "assistant";
+        am.content = "Resumed session " + resolved + " from local harness history. Ready to continue.";
+        session_->append(std::move(am));
+        source_note = "harness.jsonl: " + std::to_string(hist_match->turns) + " turns, " +
+                      std::to_string(hist_match->steps.size()) + " events";
+    } else {
+        source_note = "maze plan ledger";
+    }
+
+    if (soaker_ && !last_maze_label.empty()) soaker_->continue_chain(last_maze_label);
+    note("⟲ resumed " + resolved + " (" + source_note + ")");
     emit();
     return true;
 }

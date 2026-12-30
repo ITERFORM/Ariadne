@@ -53,6 +53,8 @@ struct EngineConfig {
     long recall_timeout_ms = 30000;
     bool prewarm = true;            // compression.prewarm: next epoch between turns
     std::string workspace;          // the repository this session works in; a retrieval facet, "" when unknown
+    std::string session_store_dir;  // <home>/state/sessions: durable per-session JSONL by dd-... key
+    std::string history_log_path;   // <home>/logs/harness.jsonl: fallback lookup for older/interrupted sessions
 };
 
 struct TapeStats {
@@ -193,7 +195,8 @@ private:
     long high_at() const;
     std::string level(long pool) const;
     void soak(Item& item);
-    void append_note(const std::string& text);   // a hidden user item after the tool results, rendered once
+    void append_note(const std::string& text);
+    void persist_session_msg(const std::string& role, const std::string& content) const;   // a hidden user item after the tool results, rendered once
     void speak_after_tools();                    // the router's notes for a finished batch
     void note(const std::string& s) const;
     TapeStats compute_stats() const;             // the owning thread's

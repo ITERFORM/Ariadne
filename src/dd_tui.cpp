@@ -1804,7 +1804,7 @@ int main(int argc, char** argv) {
     // ... and the repository the work happens in: a retrieval facet, not a permission. A question about a
     // parser is not only a sentence; which tree it is about is half of what makes a stored contract
     // retrievable. Same value the delegate children get (deps.workspace_hint below).
-    ec.workspace = std::filesystem::current_path().string();
+    ec.workspace = std::filesystem::current_path().string(); ec.session_store_dir = work + "/sessions"; ec.history_log_path = (cfg.has("logging.path") && !cfg.get_string("logging.path").empty()) ? dd::know::expand_home(cfg.get_string("logging.path")).string() : (home.logs() / "harness.jsonl").string();
     if (const char* v = std::getenv("DD_FAST_LAYER")) ec.fast_layer_tokens = std::atol(v);   // tests force a rebase
     {   // one voice: the preamble, the operator's text and what a server asked for, then the harness's side of retrieval
         dd::know::PromptComposer composer;
@@ -2758,15 +2758,15 @@ int main(int argc, char** argv) {
                     run_cmd("resume", [&, arg] {
                         if (arg.empty()) {
                             std::string list;
-                            for (const auto& r : engine.recent_sessions("dd-", 8))
-                                list += "\n  " + r.id + " · " + std::to_string(r.turns) + " turns · " + r.last;
-                            scene.note(list.empty() ? std::string("no ariadne sessions in the maze yet")
-                                                    : "sessions in the maze (/resume <id>, any auto:turn session works):" + list);
+                            for (const auto& r : engine.recent_sessions("dd-", 12))
+                                list += "\n  " + r.id + " · " + std::to_string(r.turns) + " turns" + (r.last.empty() ? "" : " · " + r.last);
+                            scene.note(list.empty() ? std::string("no ariadne sessions found yet")
+                                                    : "sessions (/resume <dd-...> or prefix):" + list);
                             return;
                         }
                         std::string why, sid = arg;
                         if (arg == "last")   // the newest session that is not this one
-                            for (const auto& r : engine.recent_sessions("dd-", 3))
+                            for (const auto& r : engine.recent_sessions("dd-", 4))
                                 if (r.id != engine.session().id()) {
                                     sid = r.id;
                                     break;
@@ -2775,17 +2775,25 @@ int main(int argc, char** argv) {
                             scene.error("resume " + sid + ": " + why);
                             return;
                         }
+                        const std::string resolved_sid = engine.session().id();
+                        dd::core::logbook::context("session", resolved_sid);
                         scene.clear();
-                        // The plan comes back with the session: the maze is where a plan outlives
-                        // the run that wrote it, and a resumed turn with no list in it is the model
-                        // picking up text without the work it was doing.
+                        // Show the tail of the resumed session in Chat so the operator sees where it picks up.
+                        const auto& resumed_items = engine.session().items();
+                        const size_t show_from = resumed_items.size() > 8 ? resumed_items.size() - 8 : 0;
+                        for (size_t i = show_from; i < resumed_items.size(); ++i) {
+                            const auto& rm = resumed_items[i]->msg;
+                            if (rm.role == "user" && !rm.content.empty()) scene.user(rm.content);
+                            else if (rm.role == "assistant" && !rm.content.empty()) scene.say(rm.content);
+                        }
+                        // AFTER the dd-... session is found, best-effort restore its plan/todo ledger from the maze.
                         dd::context::PlanDoc doc;
                         todos.items.clear();
-                        if (dd::context::plan_of(*maze, sid, &doc)) {
+                        if (maze && maze->configured() && dd::context::plan_of(*maze, resolved_sid, &doc)) {
                             todos.items = doc.items;
-                            plan_log.session(engine.session().id());
+                            plan_log.session(resolved_sid);
                             plan_log.adopt(doc);
-                            scene.note("◈ plan of " + sid + " from the maze: revision " + std::to_string(doc.rev) +
+                            scene.note("◈ plan of " + resolved_sid + " restored from maze: revision " + std::to_string(doc.rev) +
                                        " · " + std::to_string(dd::context::plan_open(doc.items)) + " of " +
                                        std::to_string(doc.items.size()) + " open" + (doc.done ? " (closed)" : ""));
                         }
