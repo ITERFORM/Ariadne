@@ -145,7 +145,10 @@ logging:
 # The context tape: what each request carries.
 context:
   payload_tape: true       # render once, append only; false renders every call from scratch
-  reasoning_window: 3      # newest reasoning blocks kept at an epoch start
+  # preserve_thinking: false # default: false when MazeMaker is configured (true without it); sends
+                             # chat_template_kwargs.preserve_thinking=false and drops all prior
+                             # reasoning at epoch boundaries so old <think> blocks stay in MazeMaker
+  reasoning_window: 3      # newest reasoning blocks kept at an epoch start (when preserve_thinking is true)
   tool_group_ttl: 8        # newest tool exchanges kept whole at an epoch start
   image_window: 4          # newest image messages kept at an epoch start (< 0 keeps all; never dropped mid-epoch)
 

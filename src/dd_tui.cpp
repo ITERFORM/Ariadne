@@ -1782,7 +1782,7 @@ int main(int argc, char** argv) {
     dd::context::EngineConfig ec;
     ec.tape = !cfg.has("context.payload_tape") || cfg.get_bool("context.payload_tape");
     ec.render.window_turns = cfg.has("memory.soak.window_turns") ? static_cast<int>(cfg.get_int("memory.soak.window_turns")) : -1;
-    ec.render.reasoning_window = static_cast<int>(num_or("context.reasoning_window", 3));
+    ec.render.preserve_thinking = ep.preserve_thinking = cfg.has("context.preserve_thinking") ? cfg.get_bool("context.preserve_thinking") : !maze->configured(); ec.render.reasoning_window = static_cast<int>(num_or("context.reasoning_window", ec.render.preserve_thinking ? 3 : 0));
     ec.render.tool_group_ttl = static_cast<int>(num_or("context.tool_group_ttl", 8)); ec.render.image_window = static_cast<int>(num_or("context.image_window", 4));
     ec.render.context_length = ep.info().n_ctx;
     ec.fast_layer_tokens = static_cast<long>(num_or("compression.fast_layer_tokens", 0));
