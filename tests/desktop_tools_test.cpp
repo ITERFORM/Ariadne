@@ -157,6 +157,52 @@ private:
             core::obj_set(resp, "error", core::json_null());
             if (m == Mode::BadPng) out.binary = {'N', 'O', 'T', 'P', 'N', 'G', '!', '!'};
             else out.binary = sample_png();
+        } else if (method == "desktop_screenshot") {
+            core::Json data = core::json_obj();
+            core::obj_set(data, "revision", core::json_num(7));
+            core::obj_set(data, "capture_id", core::json_num(43));
+            core::obj_set(data, "width", core::json_num(640));
+            core::obj_set(data, "height", core::json_num(480));
+            core::obj_set(data, "grid", core::json_bool(params && core::json_get(*params, "grid") && core::json_get(*params, "grid")->b));
+            core::obj_set(resp, "ok", core::json_bool(true));
+            core::obj_set(resp, "data", std::move(data));
+            core::obj_set(resp, "error", core::json_null());
+            out.binary = sample_png();
+        } else if (method == "desktop_detect_change") {
+            core::Json data = core::json_obj();
+            core::obj_set(data, "changed", core::json_bool(true));
+            core::obj_set(data, "ratio", core::json_num(0.042));
+            core::obj_set(data, "changed_pixels", core::json_num(320));
+            core::obj_set(resp, "ok", core::json_bool(true));
+            core::obj_set(resp, "data", std::move(data));
+            core::obj_set(resp, "error", core::json_null());
+            if (params && core::json_get(*params, "include_png") && core::json_get(*params, "include_png")->b)
+                out.binary = sample_png();
+        } else if (method == "desktop_extract") {
+            core::Json data = core::json_obj();
+            core::obj_set(data, "mode", core::json_str(params && core::json_get(*params, "mode") ? core::json_get(*params, "mode")->str : "clipboard"));
+            core::obj_set(data, "text", core::json_str("e2e4"));
+            core::obj_set(resp, "ok", core::json_bool(true));
+            core::obj_set(resp, "data", std::move(data));
+            core::obj_set(resp, "error", core::json_null());
+        } else if (method == "desktop_find" || method == "desktop_wait_for_element") {
+            core::Json data = core::json_obj();
+            core::obj_set(data, "count", core::json_num(1));
+            core::obj_set(resp, "ok", core::json_bool(true));
+            core::obj_set(resp, "data", std::move(data));
+            core::obj_set(resp, "error", core::json_null());
+            if (params && core::json_get(*params, "include_png") && core::json_get(*params, "include_png")->b)
+                out.binary = sample_png();
+        } else if (method == "desktop_drag") {
+            core::Json data = core::json_obj();
+            core::obj_set(data, "dragged", core::json_bool(true));
+            core::obj_set(data, "from_x", core::json_num(100));
+            core::obj_set(data, "from_y", core::json_num(200));
+            core::obj_set(data, "to_x", core::json_num(300));
+            core::obj_set(data, "to_y", core::json_num(400));
+            core::obj_set(resp, "ok", core::json_bool(true));
+            core::obj_set(resp, "data", std::move(data));
+            core::obj_set(resp, "error", core::json_null());
         } else if (method == "desktop_click") {
             const core::Json* rev = params ? core::json_get(*params, "revision") : nullptr;
             if (!rev || static_cast<long long>(rev->num) != 7) {
@@ -293,7 +339,7 @@ int main() {
         dc.enabled = true;
         dc.socket_path = sock;
         dc.timeout_ms = 2000;
-        dc.max_actions_per_task = 2;
+        dc.max_actions_per_task = 4;
         desktop::DesktopRuntimeClient client(dc);
 
         std::string summary;
@@ -303,17 +349,33 @@ int main() {
 
         tools::ToolRegistry reg;
         auto entries = tools::make_desktop_tool_entries(client);
-        CHECK(entries.size() == 11, "all 11 native desktop tools created");
+        CHECK(entries.size() == 17, "all 17 native desktop tools created");
         for (auto& e : entries) reg.register_tool(e);
 
         // Contract + ACP verification
         CHECK(reg.contract_of("desktop_status").effect == tools::Effect::Read, "desktop_status is Read");
         CHECK(reg.contract_of("desktop_snapshot").effect == tools::Effect::Read, "desktop_snapshot is Read");
+        CHECK(reg.contract_of("desktop_screenshot").effect == tools::Effect::Read, "desktop_screenshot is Read");
+        CHECK(reg.contract_of("desktop_detect_change").effect == tools::Effect::Read, "desktop_detect_change is Read");
+        CHECK(reg.contract_of("desktop_extract").effect == tools::Effect::Read, "desktop_extract is Read");
+        CHECK(reg.contract_of("desktop_find").effect == tools::Effect::Read, "desktop_find is Read");
+        CHECK(reg.contract_of("desktop_wait_for_element").effect == tools::Effect::Read, "desktop_wait_for_element is Read");
         CHECK(reg.contract_of("desktop_click").effect == tools::Effect::ExternalWrite, "desktop_click is ExternalWrite");
         CHECK(reg.contract_of("desktop_click").parallel == tools::Parallel::Exclusive, "desktop_click is Exclusive");
-        CHECK(reg.get_toolset_for_tool("desktop_click") == "desktop", "toolset is desktop");
+        CHECK(reg.contract_of("desktop_drag").effect == tools::Effect::ExternalWrite, "desktop_drag is ExternalWrite");
+        CHECK(reg.contract_of("desktop_drag").parallel == tools::Parallel::Exclusive, "desktop_drag is Exclusive");
+        CHECK(reg.get_toolset_for_tool("desktop_drag") == "desktop", "toolset is desktop");
         CHECK(acp::get_tool_kind("desktop_snapshot") == "read", "ACP kind for desktop_snapshot");
+        CHECK(acp::get_tool_kind("desktop_screenshot") == "read", "ACP kind for desktop_screenshot");
+        CHECK(acp::get_tool_kind("desktop_find") == "search", "ACP kind for desktop_find");
+        CHECK(acp::get_tool_kind("desktop_drag") == "execute", "ACP kind for desktop_drag");
         CHECK(acp::get_tool_kind("desktop_click") == "execute", "ACP kind for desktop_click");
+        CHECK(acp::build_tool_title("desktop_click", core::json_parse(R"({"x":320,"y":240})")) ==
+                  "desktop click (320,240)",
+              "ACP title formats screen-absolute click");
+        CHECK(acp::build_tool_title("desktop_drag", core::json_parse(R"({"x1":10,"y1":20,"x2":30,"y2":40})")) ==
+                  "desktop drag (10,20->30,40)",
+              "ACP title formats screen-absolute drag");
         CHECK(acp::build_tool_title("desktop_type", core::json_parse(R"({"text":"pw","secret":true})"))
                       .find("redacted") != std::string::npos,
               "ACP title redacts secret desktop_type");
@@ -351,7 +413,56 @@ int main() {
               "non-PNG binary attachment refused as protocol_error");
         daemon.mode.store(static_cast<int>(FakeDesktopDaemon::Mode::Normal));
 
-        // Stale revision click rejected by daemon and preserved as structured error (consumes budget #1)
+        // desktop_screenshot + desktop_detect_change(include_png=true) lift PNGs too
+        {
+            core::Message sm;
+            sm.role = "tool";
+            sm.content = reg.dispatch("desktop_screenshot", core::json_parse(R"({"grid":true,"grid_step":50})"));
+            core::extract_tool_images(sm);
+            CHECK(sm.images.size() == 1, "desktop_screenshot lifts 1 PNG image part");
+            core::Json sj = core::json_parse(sm.content);
+            CHECK(core::json_get(sj, "ok")->b && core::json_get(sj, "grid")->b,
+                  "desktop_screenshot stays valid JSON after extraction");
+
+            core::Message dm;
+            dm.role = "tool";
+            dm.content = reg.dispatch("desktop_detect_change", core::json_parse(R"({"include_png":true,"threshold":0.01})"));
+            core::extract_tool_images(dm);
+            CHECK(dm.images.size() == 1, "desktop_detect_change(include_png) lifts 1 PNG image part");
+            core::Json dj = core::json_parse(dm.content);
+            CHECK(core::json_get(dj, "ok")->b && core::json_get(dj, "changed")->b,
+                  "desktop_detect_change stays valid JSON after extraction");
+
+            const core::Json ext = core::json_parse(reg.dispatch("desktop_extract", core::json_parse(R"({"mode":"ocr"})")));
+            CHECK(core::json_get(ext, "ok")->b && core::json_get(ext, "text")->str == "e2e4",
+                  "desktop_extract forwards OCR mode and returns text");
+
+            const core::Json fnd = core::json_parse(reg.dispatch("desktop_find", core::json_parse(R"({"color":"#FF0000"})")));
+            CHECK(core::json_get(fnd, "ok")->b && static_cast<long long>(core::json_get(fnd, "count")->num) == 1,
+                  "desktop_find returns match count");
+
+            core::Message wm;
+            wm.role = "tool";
+            wm.content = reg.dispatch("desktop_wait_for_element", core::json_parse(R"({"query":"Play","include_png":true})"));
+            core::extract_tool_images(wm);
+            CHECK(wm.images.size() == 1, "desktop_wait_for_element(include_png) lifts 1 PNG");
+        }
+
+        // Screen-absolute click + drag (consumes budget #1 and #2)
+        {
+            const core::Json sc = core::json_parse(reg.dispatch(
+                "desktop_click", core::json_parse(R"({"x":320,"y":240,"capture_id":42,"revision":7})")));
+            CHECK(core::json_get(sc, "ok")->b && core::json_get(sc, "clicked")->b,
+                  "screen-absolute desktop_click succeeds without dx/dy");
+
+            const core::Json dr = core::json_parse(reg.dispatch(
+                "desktop_drag",
+                core::json_parse(R"({"x1":100,"y1":200,"x2":300,"y2":400,"steps":10,"duration_ms":200,"capture_id":42,"revision":7})")));
+            CHECK(core::json_get(dr, "ok")->b && core::json_get(dr, "dragged")->b,
+                  "screen-absolute desktop_drag succeeds");
+        }
+
+        // Stale revision click rejected by daemon and preserved as structured error (consumes budget #3)
         const core::Json stale = core::json_parse(reg.dispatch(
             "desktop_click",
             core::json_parse(R"({"title":"Firefox","dx":10,"dy":20,"capture_id":42,"revision":5})")));
@@ -359,7 +470,7 @@ int main() {
                   core::json_get(stale, "error_code")->str == "stale_session",
               "stale revision click surfaces stale_session");
 
-        // Secret desktop_type redacts echoed text (consumes budget #2)
+        // Secret desktop_type redacts echoed text (consumes budget #4)
         const std::string secret_res = reg.dispatch(
             "desktop_type", core::json_parse(R"({"text":"super-secret-password","secret":true})"));
         CHECK(secret_res.find("super-secret-password") == std::string::npos,
@@ -368,7 +479,7 @@ int main() {
         CHECK(core::json_get(secret_j, "ok")->b && core::json_get(secret_j, "redacted")->b,
               "secret desktop_type marks redacted=true");
 
-        // Budget exhausted on 3rd mutating action, while read-only status still works
+        // Budget exhausted on 5th mutating action, while read-only status still works
         const core::Json over = core::json_parse(
             reg.dispatch("desktop_key", core::json_parse(R"({"keys":["Return"]})")));
         CHECK(!core::json_get(over, "ok")->b && core::json_get(over, "error_code")->str == "rejected",

@@ -79,8 +79,12 @@ inline std::string get_tool_kind(const std::string& tool_name) {
         {"vision_analyze", "read"}, {"image_generate", "execute"},
         {"text_to_speech", "execute"}, {"_thinking", "think"},
         {"desktop_status", "read"}, {"desktop_snapshot", "read"},
+        {"desktop_screenshot", "read"}, {"desktop_detect_change", "read"},
+        {"desktop_extract", "read"}, {"desktop_find", "search"},
+        {"desktop_wait_for_element", "read"},
         {"desktop_wait", "read"}, {"desktop_launch", "execute"},
         {"desktop_focus", "execute"}, {"desktop_click", "execute"},
+        {"desktop_drag", "execute"},
         {"desktop_type", "execute"}, {"desktop_key", "execute"},
         {"desktop_scroll", "execute"}, {"desktop_close", "execute"},
         {"desktop_clipboard_set", "execute"},
@@ -134,7 +138,16 @@ inline std::string build_tool_title(const std::string& tool_name, const Json& ar
         return "desktop focus: " + (t.empty() ? "#" + jget_str(args, "window_id", "?") : t);
     }
     if (tool_name == "desktop_click") {
+        if (json_get(args, "x") && json_get(args, "y"))
+            return "desktop click (" + jget_str(args, "x", "?") + "," + jget_str(args, "y", "?") + ")";
         return "desktop click (" + jget_str(args, "dx", "?") + "," + jget_str(args, "dy", "?") + ")";
+    }
+    if (tool_name == "desktop_drag") {
+        if (json_get(args, "x1") && json_get(args, "x2"))
+            return "desktop drag (" + jget_str(args, "x1", "?") + "," + jget_str(args, "y1", "?") +
+                   "->" + jget_str(args, "x2", "?") + "," + jget_str(args, "y2", "?") + ")";
+        return "desktop drag (" + jget_str(args, "dx1", "?") + "," + jget_str(args, "dy1", "?") +
+               "->" + jget_str(args, "dx2", "?") + "," + jget_str(args, "dy2", "?") + ")";
     }
     if (tool_name == "desktop_type") {
         return jget_truthy(args, "secret") ? std::string("desktop type: [redacted]") : std::string("desktop type");
@@ -147,6 +160,18 @@ inline std::string build_tool_title(const std::string& tool_name, const Json& ar
         return "desktop close: " + (t.empty() ? "#" + jget_str(args, "window_id", "?") : t);
     }
     if (tool_name == "desktop_clipboard_set") return "desktop clipboard set";
+    if (tool_name == "desktop_screenshot")
+        return jget_truthy(args, "grid") ? std::string("desktop: screenshot (grid)") : std::string("desktop: screenshot");
+    if (tool_name == "desktop_detect_change") return "desktop: detect change";
+    if (tool_name == "desktop_extract") return "desktop extract: " + jget_str(args, "mode", "clipboard");
+    if (tool_name == "desktop_find") {
+        const std::string q = jget_str(args, "query", "");
+        return "desktop find: " + (q.empty() ? jget_str(args, "color", "?") : q);
+    }
+    if (tool_name == "desktop_wait_for_element") {
+        const std::string q = jget_str(args, "query", "");
+        return "desktop wait element: " + (q.empty() ? jget_str(args, "color", "?") : q);
+    }
     return tool_name;
 }
 

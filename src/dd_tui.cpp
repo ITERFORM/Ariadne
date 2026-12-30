@@ -2869,7 +2869,7 @@ int main(int argc, char** argv) {
                         const bool ok = desktop_boot.client->health_check(&summary, 2000);
                         scene.note("desktop: " + (ok ? summary : "offline (" + summary + ")") +
                                    "\n  socket: " + desktop_boot.cfg.socket_path +
-                                   "\n  tools: " + (desktop_boot.ready ? "11 registered (toolset: desktop)" :
+                                   "\n  tools: " + (desktop_boot.ready ? std::to_string(desktop_boot.tools.size()) + " registered (toolset: desktop)" :
                                                     desktop_boot.cfg.enabled ? "omitted (daemon offline at boot)" : "disabled (set desktop.enabled: true)") +
                                    "\n  viewer: " + desktop_boot.cfg.viewer_cmd +
                                    (desktop_boot.cfg.viewer_readonly ? " -ViewOnly " : " ") +

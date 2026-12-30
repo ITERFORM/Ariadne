@@ -1,4 +1,4 @@
-// src/tools/desktop_tools.cpp — native desktop ToolEntry factory (11 verbs).
+// src/tools/desktop_tools.cpp — native desktop ToolEntry factory (17 verbs).
 #include "dd/tools/desktop_tools.hpp"
 
 #include <cstddef>
@@ -36,6 +36,10 @@ Json str_prop(const std::string& desc) {
 
 Json int_prop(const std::string& desc) {
     return json_obj({{"type", jsp(json_str("integer"))}, {"description", jsp(json_str(desc))}});
+}
+
+Json num_prop(const std::string& desc) {
+    return json_obj({{"type", jsp(json_str("number"))}, {"description", jsp(json_str(desc))}});
 }
 
 Json bool_prop(const std::string& desc) {
@@ -102,12 +106,37 @@ std::string ok_envelope(const desktop::CallResult& r) {
     return core::json_dump(o);
 }
 
-// Forward a generic desktop verb, enforcing action budget for mutating verbs
+// Attach a binary PNG frame payload as a standard
+// [[IMAGE <sha256> image/png <base64>]] marker inside a JSON field so the
+// serialized tool output stays valid JSON BOTH before and after
+// core::extract_tool_images() lifts the pixels into Message::images.
+bool attach_png_image(Json& o, const std::vector<std::uint8_t>& bin,
+                      const std::string& method, std::string& err) {
+    if (bin.empty()) return true;
+    if (!has_png_magic(bin)) {
+        err = method + " binary attachment is not a valid PNG";
+        return false;
+    }
+    const std::string raw_str(reinterpret_cast<const char*>(bin.data()), bin.size());
+    const std::string digest = core::sha256_hex(raw_str);
+    const std::string b64 = b64_encode_bytes(bin);
+    Json img = json_obj();
+    obj_set(img, "mime", json_str("image/png"));
+    obj_set(img, "bytes", json_num(static_cast<double>(bin.size())));
+    obj_set(img, "sha256", json_str(digest));
+    obj_set(img, "payload", json_str("[[IMAGE " + digest + " image/png " + b64 + "]]"));
+    obj_set(o, "image", std::move(img));
+    return true;
+}
+
+// Forward a generic desktop verb, enforcing action budget for mutating verbs,
+// optionally lifting binary PNG attachments into multimodal image markers,
 // and never echoing secret text.
 std::function<std::string(const Json&)> make_verb_handler(desktop::DesktopRuntimeClient& client,
                                                           std::string method,
-                                                          bool mutating) {
-    return [&client, method = std::move(method), mutating](const Json& args) -> std::string {
+                                                          bool mutating,
+                                                          bool may_attach_png = false) {
+    return [&client, method = std::move(method), mutating, may_attach_png](const Json& args) -> std::string {
         if (mutating) {
             std::string berr;
             if (!client.consume_action_budget(&berr))
@@ -129,41 +158,17 @@ std::function<std::string(const Json&)> make_verb_handler(desktop::DesktopRuntim
                 return core::json_dump(safe);
             }
         }
-        return ok_envelope(r);
-    };
-}
-
-// Snapshot handler: keeps metadata JSON clean and embeds the PNG payload as a
-// standard [[IMAGE <sha256> image/png <base64>]] marker inside a JSON field so
-// the string stays valid JSON BOTH before and after core::extract_tool_images()
-// lifts the pixels into Message::images.
-std::function<std::string(const Json&)> make_snapshot_handler(desktop::DesktopRuntimeClient& client) {
-    return [&client](const Json& args) -> std::string {
-        const desktop::CallResult r =
-            client.call("desktop_snapshot", args.type == Json::Obj ? args : json_obj());
-        if (!r.ok) return error_envelope(r.code, r.error);
-
-        Json o = core::json_deep_copy(r.data);
-        if (o.type != Json::Obj) o = json_obj();
-        obj_set(o, "ok", json_bool(true));
-        if (!json_get(o, "revision")) obj_set(o, "revision", json_num(static_cast<double>(r.revision)));
-
-        if (!r.binary.empty()) {
-            if (!has_png_magic(r.binary)) {
-                return error_envelope(desktop::ErrorCode::ProtocolError,
-                                      "desktop_snapshot binary attachment is not a valid PNG");
-            }
-            const std::string raw_str(reinterpret_cast<const char*>(r.binary.data()), r.binary.size());
-            const std::string digest = core::sha256_hex(raw_str);
-            const std::string b64 = b64_encode_bytes(r.binary);
-            Json img = json_obj();
-            obj_set(img, "mime", json_str("image/png"));
-            obj_set(img, "bytes", json_num(static_cast<double>(r.binary.size())));
-            obj_set(img, "sha256", json_str(digest));
-            obj_set(img, "payload", json_str("[[IMAGE " + digest + " image/png " + b64 + "]]"));
-            obj_set(o, "image", std::move(img));
+        if (may_attach_png && !r.binary.empty()) {
+            Json o = core::json_deep_copy(r.data);
+            if (o.type != Json::Obj) o = json_obj();
+            obj_set(o, "ok", json_bool(true));
+            if (!json_get(o, "revision")) obj_set(o, "revision", json_num(static_cast<double>(r.revision)));
+            std::string perr;
+            if (!attach_png_image(o, r.binary, method, perr))
+                return error_envelope(desktop::ErrorCode::ProtocolError, perr);
+            return core::json_dump(o);
         }
-        return core::json_dump(o);
+        return ok_envelope(r);
     };
 }
 
@@ -209,10 +214,10 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
     // 2. desktop_snapshot (read-only + multimodal PNG transport)
     add("desktop_snapshot",
         make_schema(
-            "Observe Ariadne's isolated desktop: refresh the i3 window tree and capture a real PNG screenshot delivered to vision as an image part. Returns revision, capture_id, windows, and focus for grounded clicks/scrolls.",
+            "Observe Ariadne's isolated desktop: refresh the i3 window tree and capture a real PNG screenshot delivered to vision as an image part. Returns revision, capture_id, screen_width, screen_height, windows, and focus for grounded clicks/drags/scrolls.",
             {}),
         read_contract(),
-        make_snapshot_handler(client));
+        make_verb_handler(client, "desktop_snapshot", false, true));
 
     // 3. desktop_launch (allowlisted app catalog only)
     add("desktop_launch",
@@ -232,21 +237,46 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
         write_contract(),
         make_verb_handler(client, "desktop_focus", true));
 
-    // 5. desktop_click (freshness-grounded)
+    // 5. desktop_click (freshness-grounded; dual screen-absolute or window-relative)
     add("desktop_click",
         make_schema(
-            "Click inside a window at window-relative offsets (dx, dy) via native XTEST. Requires fresh capture_id and revision from desktop_snapshot plus exactly one of window_id or title.",
-            {{"window_id", jsp(int_prop("window id from desktop_snapshot"))},
-             {"title", jsp(str_prop("unique window title substring"))},
+            "Click via native XTEST at EITHER screen-absolute coordinates (x, y from desktop_snapshot/desktop_screenshot) OR window-relative offsets (window_id|title + dx, dy). Requires fresh capture_id and revision. Reply includes exact root_x, root_y clicked.",
+            {{"window_id", jsp(int_prop("window id from desktop_snapshot (window-relative mode)"))},
+             {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
              {"dx", jsp(int_prop("window-relative x offset in pixels"))},
              {"dy", jsp(int_prop("window-relative y offset in pixels"))},
+             {"x", jsp(int_prop("screen-absolute x coordinate in pixels (matches screenshot pixels)"))},
+             {"y", jsp(int_prop("screen-absolute y coordinate in pixels (matches screenshot pixels)"))},
              {"right", jsp(bool_prop("true for right-click"))},
              {"double_click", jsp(bool_prop("true for double-click"))},
-             {"capture_id", jsp(int_prop("capture_id from latest desktop_snapshot"))},
-             {"revision", jsp(int_prop("revision from latest desktop_snapshot"))}},
-            {"dx", "dy", "capture_id", "revision"}),
+             {"capture_id", jsp(int_prop("capture_id from latest desktop_snapshot/desktop_screenshot"))},
+             {"revision", jsp(int_prop("revision from latest desktop_snapshot/desktop_screenshot"))}},
+            {"capture_id", "revision"}),
         write_contract(),
         make_verb_handler(client, "desktop_click", true));
+
+    // 6. desktop_drag (freshness-grounded smooth drag-and-drop)
+    add("desktop_drag",
+        make_schema(
+            "Drag-and-drop via smooth interpolated XTEST pointer motion (e.g. chess pieces, sliders, files). Provide EITHER screen coordinates (x1, y1, x2, y2) OR window-relative offsets (window_id|title + dx1, dy1, dx2, dy2). Requires fresh capture_id and revision.",
+            {{"window_id", jsp(int_prop("window id from desktop_snapshot (window-relative mode)"))},
+             {"title", jsp(str_prop("unique window title substring (window-relative mode)"))},
+             {"x1", jsp(int_prop("screen-absolute start x"))},
+             {"y1", jsp(int_prop("screen-absolute start y"))},
+             {"x2", jsp(int_prop("screen-absolute end x"))},
+             {"y2", jsp(int_prop("screen-absolute end y"))},
+             {"dx1", jsp(int_prop("window-relative start x offset"))},
+             {"dy1", jsp(int_prop("window-relative start y offset"))},
+             {"dx2", jsp(int_prop("window-relative end x offset"))},
+             {"dy2", jsp(int_prop("window-relative end y offset"))},
+             {"steps", jsp(int_prop("interpolation steps (2..60, default 12)"))},
+             {"duration_ms", jsp(int_prop("total drag duration in ms (40..3000, default 220)"))},
+             {"right", jsp(bool_prop("true to drag with right mouse button"))},
+             {"capture_id", jsp(int_prop("capture_id from latest desktop_snapshot/desktop_screenshot"))},
+             {"revision", jsp(int_prop("revision from latest desktop_snapshot/desktop_screenshot"))}},
+            {"capture_id", "revision"}),
+        write_contract(),
+        make_verb_handler(client, "desktop_drag", true));
 
     // 6. desktop_type
     add("desktop_type",
@@ -267,14 +297,16 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
         write_contract(),
         make_verb_handler(client, "desktop_key", true));
 
-    // 8. desktop_scroll (freshness-grounded)
+    // 9. desktop_scroll (freshness-grounded; dual screen-absolute or window-relative)
     add("desktop_scroll",
         make_schema(
-            "Scroll inside a window (clicks > 0 down, < 0 up). Requires fresh capture_id and revision from desktop_snapshot plus window_id or title.",
+            "Scroll at screen-absolute (x, y) OR window-relative (window_id|title + optional dx, dy). clicks > 0 down, < 0 up. Requires fresh capture_id and revision.",
             {{"window_id", jsp(int_prop("window id from desktop_snapshot"))},
              {"title", jsp(str_prop("unique window title substring"))},
              {"dx", jsp(int_prop("optional window-relative x offset"))},
              {"dy", jsp(int_prop("optional window-relative y offset"))},
+             {"x", jsp(int_prop("optional screen-absolute x coordinate"))},
+             {"y", jsp(int_prop("optional screen-absolute y coordinate"))},
              {"clicks", jsp(int_prop("scroll notches (>0 down, <0 up)"))},
              {"capture_id", jsp(int_prop("capture_id from latest desktop_snapshot"))},
              {"revision", jsp(int_prop("revision from latest desktop_snapshot"))}},
@@ -302,7 +334,7 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
         write_contract(),
         make_verb_handler(client, "desktop_close", true));
 
-    // 11. desktop_clipboard_set
+    // 12. desktop_clipboard_set
     add("desktop_clipboard_set",
         make_schema(
             "Set CLIPBOARD/PRIMARY inside Ariadne's isolated desktop to the given UTF-8 text (isolated from the host clipboard).",
@@ -310,6 +342,100 @@ std::vector<ToolEntry> make_desktop_tool_entries(desktop::DesktopRuntimeClient& 
             {"text"}),
         write_contract(),
         make_verb_handler(client, "desktop_clipboard_set", true));
+
+    // 13. desktop_screenshot (read-only + multimodal PNG; crop/window + optional coordinate grid)
+    add("desktop_screenshot",
+        make_schema(
+            "High-precision PNG screenshot of a screen region (x, y, width, height), a single window (window_id|title), or full screen, with optional labeled screen-coordinate grid overlay (grid=true, grid_step=100) for exact click/drag targeting. Bumps capture_id.",
+            {{"x", jsp(int_prop("optional crop origin x in screen pixels"))},
+             {"y", jsp(int_prop("optional crop origin y in screen pixels"))},
+             {"width", jsp(int_prop("optional crop width in pixels"))},
+             {"height", jsp(int_prop("optional crop height in pixels"))},
+             {"window_id", jsp(int_prop("optional window id to crop to"))},
+             {"title", jsp(str_prop("optional window title substring to crop to"))},
+             {"grid", jsp(bool_prop("true to draw a labeled screen-coordinate grid overlay"))},
+             {"grid_step", jsp(int_prop("grid spacing in pixels (20..500, default 100)"))}},
+            {}),
+        read_contract(),
+        make_verb_handler(client, "desktop_screenshot", false, true));
+
+    // 14. desktop_detect_change (read-only fast pixel-diff + optional bounded wait + optional PNG)
+    add("desktop_detect_change",
+        make_schema(
+            "Detect visual pixel changes vs the last captured frame (instant when timeout_ms=0, or wait/poll up to timeout_ms <= 30000 for an opponent/UI response). Returns changed, ratio, changed_pixels, tight changed bbox, and optional PNG when include_png=true.",
+            {{"x", jsp(int_prop("optional ROI origin x"))},
+             {"y", jsp(int_prop("optional ROI origin y"))},
+             {"width", jsp(int_prop("optional ROI width"))},
+             {"height", jsp(int_prop("optional ROI height"))},
+             {"window_id", jsp(int_prop("optional window id ROI"))},
+             {"title", jsp(str_prop("optional window title substring ROI"))},
+             {"threshold", jsp(num_prop("fraction of changed pixels required (0.0..1.0, default 0.002)"))},
+             {"pixel_delta", jsp(int_prop("per-channel RGB delta threshold (1..255, default 12)"))},
+             {"timeout_ms", jsp(int_prop("bounded wait in ms (0=instant, max 30000)"))},
+             {"poll_ms", jsp(int_prop("poll interval in ms (30..1000, default 100)"))},
+             {"include_png", jsp(bool_prop("true to attach the new PNG screenshot"))}},
+            {}),
+        read_contract(),
+        make_verb_handler(client, "desktop_detect_change", false, true));
+
+    // 15. desktop_extract (read-only clipboard or OCR region text extraction)
+    add("desktop_extract",
+        make_schema(
+            "Extract text from the isolated desktop's X11 clipboard (mode='clipboard', default) or from a screen region / window via OCR (mode='ocr' + optional x, y, width, height or window_id/title).",
+            {{"mode", jsp(str_prop("'clipboard' (default) or 'ocr'"))},
+             {"x", jsp(int_prop("optional OCR crop origin x"))},
+             {"y", jsp(int_prop("optional OCR crop origin y"))},
+             {"width", jsp(int_prop("optional OCR crop width"))},
+             {"height", jsp(int_prop("optional OCR crop height"))},
+             {"window_id", jsp(int_prop("optional window id to OCR"))},
+             {"title", jsp(str_prop("optional window title substring to OCR"))},
+             {"psm", jsp(int_prop("tesseract page segmentation mode (3..13, default 6)"))},
+             {"timeout_ms", jsp(int_prop("timeout in ms (100..15000)"))}},
+            {}),
+        read_contract(),
+        make_verb_handler(client, "desktop_extract", false));
+
+    // 16. desktop_find (read-only OCR text search or native ARGB hex color-cluster finder)
+    add("desktop_find",
+        make_schema(
+            "Locate UI elements on screen by OCR text substring (query) OR native ARGB hex color cluster (color='#RRGGBB'). Returns screen-coordinate bounding boxes (x, y, width, height) and click centers (center_x, center_y).",
+            {{"query", jsp(str_prop("case-insensitive OCR text substring to locate"))},
+             {"color", jsp(str_prop("hex RGB color '#RRGGBB' to locate via native pixel clustering"))},
+             {"tolerance", jsp(int_prop("per-channel color tolerance (0..255, default 16)"))},
+             {"min_pixels", jsp(int_prop("minimum pixels in a color cluster (default 25)"))},
+             {"max_matches", jsp(int_prop("maximum matches to return (1..64, default 16)"))},
+             {"x", jsp(int_prop("optional search ROI x"))},
+             {"y", jsp(int_prop("optional search ROI y"))},
+             {"width", jsp(int_prop("optional search ROI width"))},
+             {"height", jsp(int_prop("optional search ROI height"))},
+             {"window_id", jsp(int_prop("optional search window id"))},
+             {"title", jsp(str_prop("optional search window title substring"))}},
+            {}),
+        read_contract(),
+        make_verb_handler(client, "desktop_find", false));
+
+    // 17. desktop_wait_for_element (read-only bounded poll for OCR text or color match)
+    add("desktop_wait_for_element",
+        make_schema(
+            "Wait up to timeout_ms (max 30000) for a UI element matching OCR text (query) or hex color (color='#RRGGBB') to appear (gone=false) or disappear (gone=true). Optional include_png=true attaches the matched screenshot.",
+            {{"query", jsp(str_prop("case-insensitive OCR text substring to wait for"))},
+             {"color", jsp(str_prop("hex RGB color '#RRGGBB' to wait for"))},
+             {"tolerance", jsp(int_prop("per-channel color tolerance (0..255, default 16)"))},
+             {"min_pixels", jsp(int_prop("minimum pixels in a color cluster (default 25)"))},
+             {"max_matches", jsp(int_prop("maximum matches to return (1..64, default 16)"))},
+             {"x", jsp(int_prop("optional search ROI x"))},
+             {"y", jsp(int_prop("optional search ROI y"))},
+             {"width", jsp(int_prop("optional search ROI width"))},
+             {"height", jsp(int_prop("optional search ROI height"))},
+             {"window_id", jsp(int_prop("optional search window id"))},
+             {"title", jsp(str_prop("optional search window title substring"))},
+             {"gone", jsp(bool_prop("true to wait until the element disappears"))},
+             {"timeout_ms", jsp(int_prop("bounded wait in ms (100..30000, default 5000)"))},
+             {"poll_ms", jsp(int_prop("poll interval in ms (50..2000, default 250)"))},
+             {"include_png", jsp(bool_prop("true to attach the PNG screenshot when satisfied"))}},
+            {}),
+        read_contract(),
+        make_verb_handler(client, "desktop_wait_for_element", false, true));
 
     return out;
 }

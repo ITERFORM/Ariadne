@@ -16,6 +16,8 @@ static const std::set<std::string> NO_EFFECT_TOOL_NAMES = {
     "web_extract", "web_search", "vision_analyze", "browser_snapshot",
     "browser_get_images", "browser_console", "read_terminal",
     "desktop_status", "desktop_snapshot", "desktop_wait",
+    "desktop_screenshot", "desktop_detect_change", "desktop_extract",
+    "desktop_find", "desktop_wait_for_element",
 };
 
 // Python truthiness of a JSON value.
