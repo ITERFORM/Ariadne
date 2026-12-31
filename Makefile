@@ -657,6 +657,12 @@ tsan: $(TSAN_BINS)
 # prove the whole tree compiles — `install` — depend on this instead of `test`, which also runs.
 # Defined here, after the mk/*.mk fragments have appended their binaries: make expands a rule's
 # prerequisites when it reads the rule, so a definition above TEST_BINS would see an empty list.
+# Guard: if these rules are ever moved above the TEST_BINS assignment or the mk/*.mk includes, the
+# prerequisite list is empty at read time and both targets silently become no-ops. Fail at parse
+# time instead of installing/compiling nothing.
+ifeq ($(strip $(TEST_BINS)),)
+$(error build-tests/test: TEST_BINS is empty at read time — these rules must stay below the TEST_BINS assignment and the mk/*.mk includes)
+endif
 build-tests: $(TEST_BINS)
 
 test: $(TEST_BINS)
