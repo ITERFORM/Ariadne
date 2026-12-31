@@ -1,18 +1,21 @@
-// ariadne-install — a sidegag, not an installer that brings everything.
+// ariadne-install — a sidegag that brings the whole tree.
 //
 // It does one thing worth writing down: it compiles itself, then compiles the harness.
 // This TU is built by a bare `g++` with nothing else in the tree built, then re-execs
 // itself, so the compiler invocation that produces ariadne is the one ariadne's own build runs.
 //
-// Deliberately absent: toolchain probes, a suite gate, a doc audit, skill seeding, an
-// import step, a captured-output pipe. If libcurl or OpenMP is missing `make` says so in
-// the language of the failure that actually matters; a probe that repeats that in advance
-// is a line the installer would only paraphrase. Refusing two bad homes stays, because
-// that is an invariant `make` does not check, not a report.
+// Deliberately absent: toolchain probes, a suite gate, a doc audit, an import step, a
+// captured-output pipe. If libcurl or OpenMP is missing `make` says so in the language of
+// the failure that actually matters; a probe that repeats that in advance is a line the
+// installer would only paraphrase. Refusing two bad homes stays, because that is an
+// invariant `make` does not check, not a report.
 //
 //   build/ariadne-install                            # into $HOME/ariadne
 //   build/ariadne-install --home DIR                 # into DIR — DIR owns config.yaml
-//   build/ariadne-install --home DIR --agent --cli   # also ariadne-agent, also ariadne-skills
+//
+// All three products always land: ariadne, ariadne-agent and ariadne-skills. A home missing
+// the agent or the skill catalogue CLI is a half-install, and the tree that builds it is the
+// same tree either way. --agent and --cli are still accepted, and now do nothing.
 //
 // Exit codes: 0 installed, 2 bad arguments, 3 build or install failed.
 
@@ -26,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-constexpr const char* VERSION = "2";
+constexpr const char* VERSION = "3";
 constexpr int EXIT_OK = 0;
 constexpr int EXIT_USAGE = 2;
 constexpr int EXIT_FAILED = 3;
@@ -53,8 +56,8 @@ void say(const std::string& s) {
 struct Opts {
     fs::path root;      // the repo: holds Makefile and installer/ariadne_install.cpp
     fs::path home;      // the install: owns config.yaml, state/, logs/
-    bool agent = false; // also install ariadne-agent
-    bool cli = false;   // also install ariadne-skills (the skill catalogue CLI)
+    bool agent = false; // accepted, no effect: all three products install now
+    bool cli = false;   // accepted, no effect: all three products install now
     bool booted = false;
     bool self_check = false;
 };
@@ -142,13 +145,12 @@ int main(int argc, char** argv) {
     fs::create_directories(o.home, hc);
     if (!fs::exists(o.home, hc)) { say("cannot create " + o.home.string()); return EXIT_FAILED; }
 
-    // ariadne is always built and installed: it is the harness, and it is the only binary
-    // that can write ariadne's reference config. ariadne's own --init seeds the home — ariadne owns
-    // that config, so an installer holding a second copy of it would drift the moment ariadne
-    // changes one key.
-    std::vector<std::string> targets{"ariadne"};
-    if (o.agent) targets.push_back("ariadne-agent");
-    if (o.cli) targets.push_back("ariadne-skills");
+    // All three products, always: ariadne (the harness, and the only binary that can write
+    // the reference config — its own --init seeds the home, so an installer holding a second
+    // copy of the config would drift the moment ariadne changes one key), ariadne-agent (the
+    // running agent) and ariadne-skills (the skill catalogue CLI, which carries the learn
+    // machinery). The build is the same tree either way; a subset install is a half-install.
+    std::vector<std::string> targets{"ariadne", "ariadne-agent", "ariadne-skills"};
 
     const std::string root = o.root.string();
     for (const auto& t : targets) {

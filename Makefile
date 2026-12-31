@@ -4,7 +4,7 @@ BUILD ?= build
 # CORE/AGENT/KNOW/TOOLS and a bare `make` left ariadne-agent and ariadne-skills stale while printing
 # success. A whole build costs +1-2 min; a stale shipped binary costs a wrong result.
 .DEFAULT_GOAL := all
-.PHONY: all test clean install install-all doc-audit tsan runtime-probe interrupt-probe tune-probe
+.PHONY: all test build-tests clean install install-all doc-audit tsan runtime-probe interrupt-probe tune-probe
 # Every product, not just the TUI: they share CORE/AGENT/KNOW/TOOLS, so a change to a shared source
 # leaves ariadne-agent and ariadne-skills stale if `all` builds one binary and reports success. The
 # cost is two more whole-target links (~1-2 min); a stale shipped binary costs a wrong result.
@@ -200,15 +200,15 @@ $(BUILD)/ariadne-agent: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TO
 $(BUILD)/ariadne-install: installer/ariadne_install.cpp
 	@$(CXX) $(CXXFLAGS) -Wshadow -o $@ $<
 
-# The harness only: ariadne, plus the config its home owns. ariadne is always the target
-# because it is the only binary that can write the reference config, and --init seeds
-# from its own copy rather than one an installer invented.
-install: $(BUILD)/ariadne-install
-	@$< --booted --root . --home $(INSTALL_DIR)
+# The whole tree, installed: every product binary (the sidegag installs all three — ariadne,
+# ariadne-agent, ariadne-skills) and every test binary compiled as a build check. The installer's
+# per-target `make build/X` calls are no-ops once `all` has run; ariadne is still the binary that
+# seeds the home, because it is the only one that can write the reference config.
+install: all build-tests $(BUILD)/ariadne-install
+	@$(BUILD)/ariadne-install --booted --root . --home $(INSTALL_DIR)
 
-# The same sidegag, wider: also ariadne-agent (the running agent) and ariadne-skills (the skill catalogue).
-install-all: $(BUILD)/ariadne-install
-	@$< --booted --root . --home $(INSTALL_DIR) --agent --cli
+# Alias of install, kept for scripts and habits that name it.
+install-all: install
 
 $(BUILD)/ariadne: $(LEARN) $(PATCH) $(FUZZY) $(SERVE) $(GWDEV) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(DELEGATE) $(VISION) $(DESKTOP) $(TOOLLIMITS) $(THINTS) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_tui.cpp
 	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(LEARN) $(CORE) $(COREHOME) $(HOMEINIT) $(KNOWDEP) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(DELEGATE) $(VISION) $(DESKTOP) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(ANSI) $(INTERRUPT) $(AGENT) $(CONFIG) $(MCP) $(MCPSCHEMA) $(TSEARCH) $(NET) $(HTTPLLM) $(CONTEXT) $(LIMBO) $(UI) $(SERVE) $(GWDEV) $(ENV) $(CRON) $(CRON_JOBS) $(CRON_RUNNER) $(CRON_EXEC)) src/dd_tui.cpp -pthread $(CURL_LIBS) $(TLS_LIBS) -o $(BUILD)/ariadne
@@ -652,6 +652,12 @@ tsan: $(TSAN_BINS)
 	@fail=0; for t in $(TSAN_BINS); do \
 		echo "== $$t"; DD_TEST_TMP=$(BUILD)/tmp TSAN_OPTIONS=halt_on_error=1 ./$$t || { echo "TSAN FAILED: $$t"; fail=$$((fail+1)); }; done; \
 		echo "$$fail tsan binary(ies) failed"; [ $$fail -eq 0 ]
+
+# Compile every test binary without running it: the build half of the gate. Targets that must
+# prove the whole tree compiles — `install` — depend on this instead of `test`, which also runs.
+# Defined here, after the mk/*.mk fragments have appended their binaries: make expands a rule's
+# prerequisites when it reads the rule, so a definition above TEST_BINS would see an empty list.
+build-tests: $(TEST_BINS)
 
 test: $(TEST_BINS)
 	@rm -rf $(BUILD)/testlogs $(BUILD)/test_failures; mkdir -p $(BUILD)/tmp $(BUILD)/testlogs; \

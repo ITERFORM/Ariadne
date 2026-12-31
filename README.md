@@ -423,8 +423,8 @@ make build/ariadne          # fast loop: TUI binary only
 make -j$(nproc) test        # build + run all test binaries in parallel
 make tsan                   # ThreadSanitizer twins (TSAN_BINS, halt_on_error=1)
 make doc-audit              # verify product wiring, fence balance, and path:line citations
-make install                # build, install into ~/ariadne, and seed config via --init
-make install-all            # also install ariadne-agent and ariadne-skills
+make install                # build everything (all three binaries + every test binary), install all three into ~/ariadne, seed config via --init
+make install-all            # alias of install
 ```
 
 On compilers not tested in development (e.g., GCC 12 header false positives), pass `make WERROR=`. Isolated build trees use `make BUILD=build-exp ...`.
