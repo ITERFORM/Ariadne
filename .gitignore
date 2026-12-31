@@ -2,6 +2,8 @@ build*/
 src/core/default_config.cpp
 cache/
 learn/
+!include/dd/learn/
+!src/learn/
 logs/
 state/
 bench/__pycache__/

@@ -31,7 +31,8 @@ struct LifecycleParams {
     // Demand: offered often, opened almost never. Its own channel, its own thresholds — it costs a card its
     // cap, never its place. Retirement still needs efficacy draws, so a refused card goes quiet, not gone.
     double refuse_offers = 8;            // decayed offers ...
-    double refuse_floor = 0.15;          // ... with a conversion lower bound under this demotes once
+    double refuse_floor = 0.15;          // ... with a conversion lower bound under this demotes; the demand
+                                         // channel re-fires while the demand stays bad (the efficacy one is once-only)
 };
 
 // A learned skill as the lifecycle sees it: its file and its card (null: no evidence yet).

@@ -3,6 +3,7 @@
 #include <regex>
 
 #include "dd/know/text.hpp"
+#include "dd/learn/vocab.hpp"
 
 namespace dd {
 namespace learn {
@@ -88,6 +89,32 @@ bool under(const std::string& path, const std::string& dir) {
     return !dir.empty() && path.compare(0, dir.size(), dir) == 0 && (path.size() == dir.size() || path[dir.size()] == '/');
 }
 
+// The author's flow names are "flow-<stem>-<6 hex>". Hold a flow card whose stem names nothing but
+// navigation utilities: those cards match every grep/echo turn and convert on nothing (2026-12-31
+// audit: 24% of all offers at 0-5.6% conversion). "" when the name is fine or is not a flow name.
+std::string flow_value_problem(const std::string& name) {
+    if (name.rfind("flow-", 0) != 0) return {};
+    std::string rest = name.substr(5);
+    if (rest.size() > 7 && rest[rest.size() - 7] == '-') {   // strip the trailing id the author appends
+        bool hex = true;
+        for (size_t i = rest.size() - 6; i < rest.size(); ++i)
+            if (!std::isxdigit(static_cast<unsigned char>(rest[i]))) { hex = false; break; }
+        if (hex) rest.erase(rest.size() - 7);
+    }
+    bool any = false;
+    for (size_t i = 0; i <= rest.size();) {
+        const size_t j = rest.find('-', i);
+        const size_t e = j == std::string::npos ? rest.size() : j;
+        if (e > i) {
+            any = true;
+            if (!is_shell_utility(std::string_view(rest.data() + i, e - i))) return {};   // a real topic: fine
+        }
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return any ? "value: command vocabulary only" : "value: nothing to name";
+}
+
 }  // namespace
 
 std::string Reviewer::find_secret(const std::string& text) { return first_match(secret_rules(), text); }
@@ -134,6 +161,8 @@ Verdict Reviewer::review(const Draft& d) const {
     if (const auto p = find_private_path(all); !p.empty()) return no("private path: " + p);
     if (const auto i = find_instruction(all); !i.empty()) return no("instruction: " + i);
     if (const auto c = find_command(all); !c.empty()) return no("command: " + c);
+    if (d.kind == "long")
+        if (const auto v = flow_value_problem(d.name); !v.empty()) return no(v);
 
     if (search_) {
         know::Distiller dist;

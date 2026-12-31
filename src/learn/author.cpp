@@ -8,6 +8,7 @@
 
 #include "dd/core/sha256.hpp"
 #include "dd/know/text.hpp"
+#include "dd/learn/vocab.hpp"
 
 namespace dd {
 namespace learn {
@@ -69,7 +70,8 @@ std::string slugify(const std::vector<std::string>& words, size_t max_words) {
 std::vector<std::string> binaries_by_use(const Episode& ep) {
     std::map<std::string, int> n;
     for (const auto& s : ep.steps)
-        for (const auto& b : s.call.binaries) ++n[b];
+        for (const auto& b : s.call.binaries)
+            if (!is_shell_utility(b)) ++n[b];   // cd/grep/echo are not a tool the work was done with
     std::vector<std::pair<std::string, int>> v(n.begin(), n.end());
     std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     std::vector<std::string> out;
@@ -125,7 +127,9 @@ std::optional<Draft> TemplateAuthor::author(const Detection& d) const {
     for (const auto* s : fix)
         for (const auto& p : s->call.paths) words.push_back(basename_of(p));
     if (!is_fix) {
-        const auto t = know::terms_of(d.signature);
+        std::vector<std::string> t;
+        for (const auto& w : know::terms_of(d.signature))
+            if (!is_shell_utility(w)) t.push_back(w);   // a navigation topic names nothing
         words.insert(words.begin(), t.begin(), t.end());
     }
     std::vector<std::string> tags;
@@ -142,9 +146,11 @@ std::optional<Draft> TemplateAuthor::author(const Detection& d) const {
     out.episode = ep.digest();
     const std::string prefix = is_fix ? "fix" : (d.kind == "long" ? "flow" : "note");
     const std::string stem = slugify(is_fix ? know::terms_of(sig) : words, 3);
+    // a name with no real word in it ("flow-work-…") is junk that converts on nothing: no draft
+    if (stem.empty()) return std::nullopt;
     // the name depends on the problem (signature or topic), not on the fix, so the same problem gets the same skill
     const std::string id = core::sha256_hex(prefix + "|" + (is_fix ? sig : d.signature + "|" + out.category)).substr(0, 6);
-    out.name = prefix + "-" + (stem.empty() ? "work" : stem) + "-" + id;
+    out.name = prefix + "-" + stem + "-" + id;
     out.tags = tags;
     out.tags.push_back("learned");
 

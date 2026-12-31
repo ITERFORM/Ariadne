@@ -201,6 +201,39 @@ static void test_demand_refused(const fs::path& base) {
     for (int i = 0; i < 12; ++i) c2.offered.add(1, now, kHlConversion);
     for (int i = 0; i < 6; ++i) c2.opened.add(1, now, kHlConversion);
     chk(rg2.step(s2, now).empty(), "demand: twelve offers with six opens is demand met, not refused");
+
+    // The stuck hub of the live catalog (2026-12): demoted long ago, brought back from dormancy by one open,
+    // demand still bad. The demand channel is not once-only — it re-fires, or the card strands active for good.
+    const fs::path r4 = fresh(base, "demand_stuck");
+    const auto md4 = make_skill(r4, "ops", "flow-stuck", "state: active\nstate_since: " + std::to_string(T0) + "\ndemoted: 1\n");
+    Rig rig4(r4);
+    Stats st4;
+    auto& c4 = st4.cards[key("flow-stuck")];
+    c4.state = State::Active;
+    c4.last_used = now;
+    for (int i = 0; i < 8; ++i) c4.offered.add(1, now, kHlConversion);
+    auto ch4 = rig4.step(st4, now);
+    chk(ch4.size() == 1 && ch4[0].to == State::Probation && ch4[0].why == std::string("demand refused"),
+        "demand: a reactivated card with bad demand is refused again");
+    chk(file_state(md4) == State::Probation, "demand: the file says probation");
+    auto ch5 = rig4.step(st4, now);
+    chk(ch5.size() == 1 && ch5[0].to == State::Dormant && ch5[0].why == std::string("demand refused in probation"),
+        "demand: the next pass quiets it for good, in place");
+    chk(file_state(md4) == State::Dormant && fs::exists(md4), "demand: dormant, file kept");
+
+    // the efficacy channel stays once-only: a demand demotion must not block it, and a card with no demand
+    // evidence is never touched by the demand channel however old its demotion.
+    const fs::path r5 = fresh(base, "demand_not_effacy");
+    const auto md5 = make_skill(r5, "ops", "flow-effic", "state: active\nstate_since: " + std::to_string(T0) + "\ndemoted: 1\n");
+    Rig rig5(r5);
+    Stats st5;
+    auto& c5 = st5.cards[key("flow-effic")];
+    c5.state = State::Active;
+    c5.last_used = now;
+    c5.helped.add(1, now, kHlEfficacy);
+    c5.failed.add(5, now, kHlEfficacy);   // efficacy 1/6, lcb under the floor — but demoted: 1 blocks the efficacy edge
+    chk(rig5.step(st5, now).empty() && file_state(md5) == State::Active,
+        "demand: no offer evidence, no demand demotion — the efficacy edge stays once-only");
 }
 
 static void test_dormant(const fs::path& base) {

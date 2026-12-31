@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <map>
+#include "dd/learn/vocab.hpp"
 
 namespace dd {
 namespace learn {
@@ -33,9 +34,12 @@ Detection cut(const Episode& ep, size_t first, size_t last, std::string kind, st
 
 bool worked(const Step& s) { return !s.call.failed && !s.call.refused && !s.call.exploring; }
 
-// what a round was about: its most used binary, else the project of its first path
+// what a round was about: its most used binary that is not mere navigation, else the project of its
+// first path. A round of cd/grep/echo has no topic of its own: it rides along with the real work
+// (2026-12-31 audit: utility-named flow cards took 24% of offers at 0-5.6% conversion).
 std::string key_of(const Step& s) {
-    if (!s.call.binaries.empty()) return s.call.binaries.front();
+    for (const auto& b : s.call.binaries)
+        if (!is_shell_utility(b)) return b;
     if (s.call.paths.empty()) return {};
     std::filesystem::path p(s.call.paths.front());
     std::vector<std::string> parts;

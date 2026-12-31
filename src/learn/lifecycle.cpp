@@ -121,7 +121,11 @@ Lifecycle::Lifecycle(fs::path root, LifecycleParams p) : root_(std::move(root)),
          [=](const Subject& s, const LifecycleParams& p) {
              // The offer bar matched its terms and the model never read them. Evidence about the terms that
              // surfaced it, not about the skill: a demotion, with the state's cap, never a retirement.
-             return s.card && !s.demoted && s.card->offered.at(s.now, kHlConversion) >= p.refuse_offers - 1e-9
+             // Unlike the efficacy channel this one is not once-only: a card brought back from dormancy by a
+             // single open, or re-promoted on wins, keeps its bad demand, and "once" would strand it active
+             // for good — the live catalog of 2026-12 held three such hubs at 15% of all offers. While the
+             // demand stays bad the channel fires again; a card that converts is never touched by it.
+             return s.card && s.card->offered.at(s.now, kHlConversion) >= p.refuse_offers - 1e-9
                     && s.card->conversion_lcb(s.now) < p.refuse_floor;
          }},
         {State::Active, State::Dormant, "idle",
