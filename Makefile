@@ -37,7 +37,7 @@ TLS_LIBS ?= -lssl -lcrypto
 $(shell mkdir -p $(BUILD))
 CORE := src/core/path.cpp src/core/yaml.cpp src/core/json.cpp src/core/message.cpp src/core/logbook.cpp src/core/warmth.cpp src/core/history.cpp
 VISION := src/tools/vision_tool.cpp src/core/sha256.cpp   # the digest the tool dedupes on links with it
-DESKTOP := src/desktop/client.cpp src/tools/desktop_tools.cpp src/core/sha256.cpp
+DESKTOP := src/desktop/client.cpp src/desktop/frame_watcher.cpp src/tools/desktop_tools.cpp src/core/sha256.cpp
 SKILLS := src/skills/scanner.cpp src/skills/registry.cpp
 TOOLS := src/tools/registry.cpp src/tools/todo_tool.cpp src/tools/contract.cpp
 EXECUTION := src/execution/graph.cpp src/execution/validate.cpp \
@@ -192,6 +192,11 @@ $(BUILD)/ariadne-skills: $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(
 # the proxied maze tools and the slot probe, so this binary links the machinery those need.
 $(BUILD)/ariadne-agent: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(DESKTOP) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_agent_main.cpp
 	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(DESKTOP) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) src/dd_agent_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-agent
+
+# The atlas Panel: 3D telemetry viewer for limbo. GLFW+OpenGL, polls /v1/telemetry.
+PANEL := src/panel/telemetry_client.cpp src/panel/renderer.cpp
+$(BUILD)/panel: $(PANEL) $(wildcard include/panel/*.hpp) src/panel/main.cpp
+	$(CXX) $(CXXFLAGS) $(sort $(PANEL)) src/panel/main.cpp -lglfw -lGL -lGLU -o $(BUILD)/panel
 
 # The sidegag: built first and built alone — one translation unit, bare $(CXX), no other
 # target in the tree — then it compiles the harness and installs it. `make install`
