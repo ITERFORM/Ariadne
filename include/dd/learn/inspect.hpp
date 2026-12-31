@@ -25,6 +25,7 @@ Result status(const InspectPaths& p, int64_t now);
 Result why(const InspectPaths& p, const std::string& skill, int64_t now);
 Result export_jsonl(const InspectPaths& p, int64_t now);   // one JSON object per card and per association, sorted
 Result forget(const InspectPaths& p, const std::string& skill, int64_t now);
+Result calls(const InspectPaths& p);                        // the call rhythm and the tool cost, read-only
 std::string report_path(const InspectPaths& p);            // <learn>/report.md ("" when none yet)
 
 }  // namespace learn

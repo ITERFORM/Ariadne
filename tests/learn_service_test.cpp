@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include "learn_tmp.hpp"
+#include "dd/learn/ledger.hpp"
 #include "dd/learn/service.hpp"
 
 namespace fs = std::filesystem;
@@ -38,6 +39,8 @@ static know::Event call(uint32_t turn, uint32_t round, bool failed, const std::s
     e.call.exit = failed ? 1 : 0;
     e.call.error = err;
     e.key = err;
+    e.call.duration_ms = 100 + round * 10;   // measured: the rhythm fold needs a duration to ring
+    e.call.bytes = 512 + round;
     return e;
 }
 
@@ -129,6 +132,16 @@ int main() {
         chk(st.ledger.appended > 0 && st.ledger.write_errors == 0, "the ledger journaled without errors");
         svc->stop();
         chk(svc->status().ledger.appended > 0, "stop flushes");
+        // the Calls events were journaled as CallRec: the rhythm fold sees them after a restart
+        {
+            Stats s;
+            Ledger::Health h;
+            std::string lerr;
+            chk(Ledger::load_readonly(root / "learn", s, &h, &lerr), "the ledger loads read-only: " + lerr);
+            const auto it = s.calls.find(std::string("run_terminal\x1fsystemctl"));
+            chk(it != s.calls.end() && it->second.n >= 6 && it->second.failed == 2, "Calls events are journaled and folded");
+            chk(it != s.calls.end() && it->second.dur_n >= 6 && it->second.bytes >= 6 * 512, "measured durations and sizes are folded");
+        }
     }
 
     // ---- restart: the state comes back from the journal ----

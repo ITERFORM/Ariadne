@@ -311,8 +311,10 @@ is refused, not starved, so the curator no longer pushes a hub up while its own 
 
 `LearnService` is the only thing `src/dd_tui.cpp` constructs: it owns the `Ledger`, the thread, the `Curator`, hands out
 `sink()` and `overlay()`, and its destructor stops in the order the refreshers do (declared after the router and the
-catalogues, so it stops first). `/learn` pins the last episode; `ariadne-skills learn status|why <skill>|report|forget <skill>|export`
-for inspection. `forget` writes a tombstone to the journal (the fold honours it) so a deleted learning stays deleted after
+catalogues, so it stops first). `/learn` pins the last episode; `ariadne-skills learn status|why <skill>|report|calls|forget <skill>|export`
+for inspection. `calls` shows the call rhythm (measured durations per tool and command class) and the tool
+cost (mean result bytes and failure share per tool, shell versus native) — the same lines the curator
+report carries. `forget` writes a tombstone to the journal (the fold honours it) so a deleted learning stays deleted after
 replay.
 
 ## 5. Why this holds for months

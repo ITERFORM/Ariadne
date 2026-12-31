@@ -130,30 +130,32 @@ know::Uri get_uri(In& in) {
     return u;
 }
 
-void put_call(Out& o, const know::CallRecord& c) {
+void put_call(Out& o, const know::CallRecord& c, uint8_t version) {
     o.str(c.tool), o.str(c.intent), o.str(c.args), o.str(c.digest);
     o.list(c.paths), o.list(c.binaries);
     o.u8(static_cast<uint8_t>((c.failed ? 1 : 0) | (c.refused ? 2 : 0) | (c.exploring ? 4 : 0) | (c.empty ? 8 : 0)));
     o.svar(c.exit), o.str(c.error), o.var(c.bytes);
+    if (version >= 2) o.svar(c.duration_ms);   // v2: the call's wall time; v1 frames carry none
 }
-know::CallRecord get_call(In& in) {
+know::CallRecord get_call(In& in, uint8_t version) {
     know::CallRecord c;
     c.tool = in.str(), c.intent = in.str(), c.args = in.str(), c.digest = in.str();
     c.paths = in.list(), c.binaries = in.list();
     const uint8_t f = in.u8();
     c.failed = f & 1, c.refused = f & 2, c.exploring = f & 4, c.empty = f & 8;
     c.exit = static_cast<int>(in.svar()), c.error = in.str(), c.bytes = static_cast<size_t>(in.var());
+    if (version >= 2) c.duration_ms = in.svar();
     return c;
 }
 
-void put_event(Out& o, const know::Event& e) {
+void put_event(Out& o, const know::Event& e, uint8_t version) {
     o.u8(static_cast<uint8_t>(e.type)), o.var(e.ts_ns), o.var(e.turn), o.var(e.round), o.var(e.epoch);
     put_uri(o, e.uri);
     o.u8(static_cast<uint8_t>(e.where)), o.str(e.reason), o.str(e.key), o.list(e.terms);
     o.f32(e.score), o.f32(e.mass), o.svar(e.matched);
-    if (e.type == know::Event::Type::Calls) put_call(o, e.call);
+    if (e.type == know::Event::Type::Calls) put_call(o, e.call, version);
 }
-know::Event get_event(In& in) {
+know::Event get_event(In& in, uint8_t version) {
     know::Event e;
     e.type = static_cast<know::Event::Type>(in.enumv(static_cast<uint8_t>(know::Event::Type::Shadow)));
     e.ts_ns = in.var(), e.turn = static_cast<uint32_t>(in.var()), e.round = static_cast<uint32_t>(in.var()), e.epoch = static_cast<uint32_t>(in.var());
@@ -161,7 +163,7 @@ know::Event get_event(In& in) {
     e.where = static_cast<know::Placement>(in.enumv(static_cast<uint8_t>(know::Placement::Anchor)));
     e.reason = in.str(), e.key = in.str(), e.terms = in.list();
     e.score = in.f32(), e.mass = in.f32(), e.matched = static_cast<int>(in.svar());
-    if (e.type == know::Event::Type::Calls) e.call = get_call(in);
+    if (e.type == know::Event::Type::Calls) e.call = get_call(in, version);
     return e;
 }
 
@@ -178,7 +180,7 @@ void encode(const Record& r, std::string& out) {
     Out o(out);
     o.u8(static_cast<uint8_t>(r.index()));
     if (auto* v = std::get_if<EventRec>(&r)) {
-        put_event(o, v->e);
+        put_event(o, v->e, kCodecVersion);
     } else if (auto* v = std::get_if<OutcomeRec>(&r)) {
         put_uri(o, v->uri);
         o.u8(static_cast<uint8_t>(v->outcome)), o.str(v->trigger), o.f32(v->weight), o.list(v->terms), o.var(v->episode), o.svar(v->ts);
@@ -190,6 +192,13 @@ void encode(const Record& r, std::string& out) {
     } else if (auto* v = std::get_if<TombstoneRec>(&r)) {
         put_uri(o, v->uri);
         o.svar(v->ts);
+    } else if (auto* v = std::get_if<CallRec>(&r)) {
+        o.str(v->tool, kMaxKey);
+        o.str(v->cls, kMaxKey);
+        o.var(v->bytes);
+        o.svar(v->duration_ms);
+        o.u8(v->failed ? 1 : 0);
+        o.svar(v->ts);
     }
 }
 
@@ -199,7 +208,7 @@ Decode decode(uint8_t version, std::string_view payload, Record& out) {
     In in(payload);
     const uint8_t tag = in.u8();
     switch (tag) {
-        case 0: out = EventRec{get_event(in)}; break;
+        case 0: out = EventRec{get_event(in, version)}; break;
         case 1: {
             OutcomeRec v;
             v.uri = get_uri(in);
@@ -226,6 +235,16 @@ Decode decode(uint8_t version, std::string_view payload, Record& out) {
         case 4: {
             TombstoneRec v;
             v.uri = get_uri(in);
+            v.ts = in.svar();
+            out = std::move(v);
+            break;
+        }
+        case 5: {
+            CallRec v;
+            v.tool = in.str(kMaxKey), v.cls = in.str(kMaxKey);
+            v.bytes = static_cast<uint32_t>(in.var());
+            v.duration_ms = in.svar();
+            v.failed = in.u8() != 0;
             v.ts = in.svar();
             out = std::move(v);
             break;
@@ -269,6 +288,21 @@ std::string encode_stats(const Stats& s) {
         put_decayed(o, a.weight);
         o.var(a.episodes), o.var(a.last_episode), o.var(a.days), o.svar(a.last_day);
     }
+    // v2: the call-rhythm aggregates. Keys are "tool\x1fclass"; the ring holds the last kDurRing
+    // measured durations so a snapshot stays bounded no matter how long the ledger lives.
+    std::vector<const std::pair<const std::string, CallAgg>*> callrows;
+    callrows.reserve(s.calls.size());
+    for (const auto& kv : s.calls)
+        if (kv.first.size() <= kMaxKey) callrows.push_back(&kv);
+    std::sort(callrows.begin(), callrows.end(), [](auto* a, auto* b) { return a->first < b->first; });
+    o.var(callrows.size());
+    for (auto* kv : callrows) {
+        const CallAgg& a = kv->second;
+        o.str(kv->first, kMaxKey);
+        o.var(a.n), o.var(a.failed), o.var(a.bytes);
+        o.u8(a.dur_n), o.u8(a.dur_pos);
+        for (uint8_t i = 0; i < kDurRing; ++i) o.svar(a.dur[i]);
+    }
     return out;
 }
 
@@ -295,6 +329,18 @@ Decode decode_stats(uint32_t version, std::string_view body, Stats& out) {
         a.episodes = static_cast<uint32_t>(in.var()), a.last_episode = static_cast<uint32_t>(in.var());
         a.days = static_cast<uint16_t>(in.var()), a.last_day = in.svar();
         s.assoc.emplace(std::move(k), a);
+    }
+    if (version >= 2) {
+        n = in.count(1u << 20);
+        for (size_t i = 0; i < n && in.ok(); ++i) {
+            std::string k = in.str(kMaxKey);
+            CallAgg a;
+            a.n = in.var(), a.failed = in.var(), a.bytes = in.var();
+            a.dur_n = in.u8(), a.dur_pos = in.u8();
+            if (a.dur_n > kDurRing || a.dur_pos >= kDurRing) return Decode::Corrupt;
+            for (uint8_t j = 0; j < kDurRing; ++j) a.dur[j] = in.svar();
+            s.calls.emplace(std::move(k), a);
+        }
     }
     if (!in.ok() || !in.done()) return Decode::Corrupt;
     out = std::move(s);

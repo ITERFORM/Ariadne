@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "dd/core/par.hpp"
+#include "dd/learn/guidance.hpp"
 
 namespace dd {
 namespace learn {
@@ -185,6 +186,18 @@ bool Curator::write_report(const Stats& s, int64_t now, const std::filesystem::p
         o << buf;
     }
     if (!shown) o << "- none\n";
+
+    // The call rhythm and the tool cost: only when the fold has something measured to say.
+    const auto rhythm = call_rhythm(s);
+    const auto cost = call_cost(s);
+    if (!rhythm.empty()) {
+        o << "\n## call rhythm\n";
+        for (size_t i = 0; i < rhythm.size() && i < 12; ++i) o << "- " << rhythm[i].text << "\n";
+    }
+    if (!cost.empty()) {
+        o << "\n## tool cost\n";
+        for (size_t i = 0; i < cost.size() && i < 12; ++i) o << "- " << cost[i].text << "\n";
+    }
 
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

@@ -12,6 +12,7 @@
 #include "dd/learn/observer.hpp"
 #include "dd/learn/sink.hpp"
 #include "dd/learn/stats.hpp"
+#include "dd/learn/guidance.hpp"
 
 using namespace dd;
 using namespace dd::learn;
@@ -257,6 +258,16 @@ static std::string dump(const Stats& s) {
         std::snprintf(b, sizeof b, "A %s|%.17g@%lld|%u|%u|%u|%lld\n", k.c_str(), a.weight.v, (long long)a.weight.t, a.episodes, a.last_episode, a.days, (long long)a.last_day);
         o += b;
     }
+    for (const auto& [k, a] : s.calls) {
+        std::snprintf(b, sizeof b, "C %s|%llu|%llu|%llu|%u|%u", k.c_str(), (unsigned long long)a.n, (unsigned long long)a.failed,
+                      (unsigned long long)a.bytes, a.dur_n, a.dur_pos);
+        o += b;
+        for (uint8_t j = 0; j < kDurRing; ++j) {
+            std::snprintf(b, sizeof b, ",%lld", (long long)a.dur[j]);
+            o += b;
+        }
+        o += "\n";
+    }
     std::snprintf(b, sizeof b, "n=%llu now=%lld\n", (unsigned long long)s.records, (long long)s.now_hint);
     return o + b;
 }
@@ -285,6 +296,9 @@ static std::vector<Record> sample_records() {
     v.push_back(EventRec{ev(T::Shadow, 2, 0, "c", 1007)});
     v.push_back(StateRec{skill("b"), State::Active, State::Probation, "new", 1008});
     v.push_back(DraftRec{"s", "learned", "d", "ok", true, 1009});
+    CallRec cr;
+    cr.tool = "run_terminal", cr.cls = "systemctl", cr.bytes = 512, cr.duration_ms = 120, cr.failed = true, cr.ts = 1000;
+    v.push_back(cr);
     return v;
 }
 
@@ -307,6 +321,27 @@ static void test_fold() {
     chk(quad.episodes == 1 && quad.days == 1, "fold: a single sighting is not a confirmation");
     chk(a.assoc.count(std::string("skill://b") + '\x1f' + "x") == 0, "fold: only Helped feeds assoc");
     chk(a.now_hint >= 1009 + 0, "fold: now_hint follows the records");
+
+    {   // the call rhythm fold
+        const auto& ca = a.calls.at(std::string("run_terminal\x1fsystemctl"));
+        chk(ca.n == 1 && ca.failed == 1 && ca.bytes == 512 && ca.dur_n == 1 && ca.dur[0] == 120, "fold: call aggregates");
+        Stats ring;
+        for (int i = 0; i < 200; ++i) {
+            CallRec c;
+            c.tool = "run_terminal", c.cls = "git", c.duration_ms = i + 1, c.ts = 1;
+            ring.apply(c);
+        }
+        const auto& g = ring.calls.at(std::string("run_terminal\x1fgit"));
+        bool in_range = g.dur_n == kDurRing && g.n == 200;
+        for (uint8_t j = 0; j < kDurRing && in_range; ++j) in_range = g.dur[j] >= 137 && g.dur[j] <= 200;
+        chk(in_range, "fold: the ring keeps the last kDurRing measured durations");
+        Stats unmeasured;
+        CallRec z;
+        z.tool = "read_file", z.ts = 1;   // duration_ms = 0: never measured
+        unmeasured.apply(z);
+        // the fold keys every call as tool + '\x1f' + class, class empty included
+        chk(unmeasured.calls.at(std::string("read_file\x1f")).dur_n == 0 && unmeasured.calls.at(std::string("read_file\x1f")).n == 1, "fold: unmeasured calls do not enter the ring");
+    }
 
     {   // Wilson
         CardStats z;
@@ -333,6 +368,62 @@ static void test_fold() {
         chk(d.at(500, kHlConversion) == 1.0, "decayed: negative dt clamped");
         chk(d.at(1000 + int64_t(400 * kDay), kHlConversion) < 0.01 * 1e3, "decayed: a jump is clamped to 30 days");
     }
+}
+
+// ---- call guidance ----
+static void test_guidance() {
+    // rhythm: below the measured threshold, silence
+    Stats s;
+    CallRec c;
+    c.tool = "run_terminal", c.cls = "git", c.duration_ms = 10, c.ts = 1;
+    for (int i = 0; i < 7; ++i) s.apply(c);
+    chk(call_rhythm(s).empty(), "rhythm: 7 measured calls are noise");
+    s.apply(c);   // the 8th
+    const auto rhythm = call_rhythm(s);
+    chk(rhythm.size() == 1 && rhythm[0].key == "run_terminal\x1fgit", "rhythm: speaks at kMinMeasured");
+    chk(rhythm.size() == 1 && rhythm[0].text.find("p50 10ms") != std::string::npos, "rhythm: median of a constant ring");
+
+    // fast-fail: failures dominate and are short
+    Stats b;
+    for (int i = 0; i < 8; ++i) {
+        CallRec f;
+        f.tool = "run_terminal", f.cls = "grep", f.duration_ms = 50, f.failed = true, f.ts = 1;
+        b.apply(f);
+    }
+    const auto fast = call_rhythm(b);
+    chk(fast.size() == 1 && fast[0].text.find("fast-fail") != std::string::npos, "rhythm: fast failures are flagged");
+
+    // bimodal: a long tail over a short median
+    Stats m;
+    for (int i = 0; i < 8; ++i) {
+        CallRec f;
+        f.tool = "run_terminal", f.cls = "make", f.duration_ms = i < 6 ? 100 : 9000, f.ts = 1;
+        m.apply(f);
+    }
+    const auto bim = call_rhythm(m);
+    chk(bim.size() == 1 && bim[0].text.find("bimodal") != std::string::npos, "rhythm: a long tail is flagged bimodal");
+
+    // cost: per-tool lines and the shell-vs-native comparison
+    Stats k;
+    for (int i = 0; i < 20; ++i) {
+        CallRec shell;
+        shell.tool = "run_terminal", shell.cls = "ls", shell.bytes = 10240, shell.ts = 1;
+        k.apply(shell);
+        CallRec nat;
+        nat.tool = "read_file", nat.bytes = 512, nat.ts = 1;
+        k.apply(nat);
+    }
+    const auto cost = call_cost(k);
+    bool has_shell = false, has_native = false, has_cmp = false;
+    for (const auto& adv : cost) {
+        if (adv.key == "run_terminal") has_shell = true;
+        if (adv.key == "read_file") has_native = true;
+        if (adv.key == "shell-vs-native") has_cmp = true;
+    }
+    chk(has_shell && has_native && has_cmp, "cost: per-tool lines and the comparison");
+    for (const auto& adv : cost)
+        if (adv.key == "shell-vs-native")
+            chk(adv.text.find("10.0KB") != std::string::npos && adv.text.find("512B") != std::string::npos, "cost: the means are right");
 }
 
 static void test_tombstone() {
@@ -554,6 +645,7 @@ int main() {
     test_rule_table();
     test_observer();
     test_fold();
+    test_guidance();
     test_tombstone();
     test_assoc_cap();
     test_hubs();

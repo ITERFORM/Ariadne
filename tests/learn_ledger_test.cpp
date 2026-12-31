@@ -52,6 +52,17 @@ void Stats::apply(const Record& r) {
         cards["skill:" + d->slug].first_seen = d->ts;
     } else if (auto* t = std::get_if<TombstoneRec>(&r)) {
         cards.erase(t->uri.str());
+    } else if (auto* c = std::get_if<CallRec>(&r)) {
+        now_hint = std::max(now_hint, c->ts);
+        CallAgg& a = calls[c->tool + '\x1f' + c->cls];
+        ++a.n;
+        if (c->failed) ++a.failed;
+        a.bytes += c->bytes;
+        if (c->duration_ms > 0) {
+            a.dur[a.dur_pos] = c->duration_ms;
+            a.dur_pos = static_cast<uint8_t>((a.dur_pos + 1) % kDurRing);
+            if (a.dur_n < kDurRing) ++a.dur_n;
+        }
     }
 }
 }  // namespace learn
@@ -93,7 +104,7 @@ static know::Uri uri_of(uint64_t i) {
 }
 
 static Record make_record(uint64_t i) {
-    switch (i % 5) {
+    switch (i % 6) {
         case 0: {
             know::Event e;
             e.type = static_cast<know::Event::Type>(i % 10);
@@ -106,6 +117,7 @@ static Record make_record(uint64_t i) {
                 e.call.digest = "run_terminal|systemctl", e.call.paths = {"/a/b", "/c"}, e.call.binaries = {"systemctl"};
                 e.call.failed = i % 2, e.call.refused = i % 3 == 0, e.call.exploring = i % 4 == 0, e.call.empty = i % 5 == 0;
                 e.call.exit = static_cast<int>(i % 3) - 1, e.call.error = "unit not found", e.call.bytes = i * 11;
+                e.call.duration_ms = i % 17 == 0 ? 0 : static_cast<int64_t>(i * 7 + 1);   // some measured, some not
             }
             return EventRec{e};
         }
@@ -117,6 +129,16 @@ static Record make_record(uint64_t i) {
         }
         case 2: return StateRec{uri_of(i), State::Draft, static_cast<State>(i % 6), "evidence", 1700000000 + static_cast<int64_t>(i)};
         case 3: return DraftRec{"slug-" + std::to_string(i), "learned", "abcdef0123", "ok", i % 2 == 0, 1700000000 + static_cast<int64_t>(i)};
+        case 4: {
+            CallRec c;
+            c.tool = i % 2 ? "run_terminal" : "read_file";
+            c.cls = i % 2 ? "systemctl" : "";
+            c.bytes = static_cast<uint32_t>(i * 13);
+            c.duration_ms = i % 5 == 0 ? 0 : static_cast<int64_t>(i * 3 + 2);
+            c.failed = i % 3 == 0;
+            c.ts = 1700000000 + static_cast<int64_t>(i);
+            return c;
+        }
         default: return TombstoneRec{uri_of(i / 3), 1700000000 + static_cast<int64_t>(i)};
     }
 }
@@ -183,6 +205,28 @@ static void test_codec() {
         const know::Event& g = std::get<EventRec>(back).e;
         chk(g.call.tool == "t" && g.call.failed && g.call.exit == -3 && g.call.bytes == 123456789 && g.score == 0.25f && g.uri.id == "1290233" && g.terms[0] == "é", "event fields");
     }
+    // CallRec round trip, and the v1 backward compat: a v1 Calls frame carries no duration
+    {
+        CallRec c;
+        c.tool = "run_terminal", c.cls = "git", c.bytes = 4096, c.duration_ms = 1234567890123LL, c.failed = true, c.ts = 1700000000;
+        Record back;
+        chk(decode(kCodecVersion, enc(Record{c}), back) == Decode::Ok, "CallRec decodes");
+        chk(enc(back) == enc(Record{c}), "CallRec round trip bytes");
+        const CallRec& g = std::get<CallRec>(back);
+        chk(g.tool == "run_terminal" && g.cls == "git" && g.bytes == 4096 && g.duration_ms == 1234567890123LL && g.failed && g.ts == 1700000000, "CallRec fields");
+
+        know::Event cev;
+        cev.type = know::Event::Type::Calls;
+        cev.call.tool = "run_terminal";
+        cev.call.duration_ms = 1;   // zigzag 1 is a single varint byte: the v1 payload is the v2 payload minus its last byte
+        const std::string v2 = enc(EventRec{cev});
+        const std::string v1 = v2.substr(0, v2.size() - 1);
+        Record old;
+        chk(decode(1, v1, old) == Decode::Ok, "a v1 Calls frame decodes");
+        chk(std::get<EventRec>(old).e.call.duration_ms == 0, "a v1 Calls frame has no duration");
+        Record fresh;
+        chk(decode(kCodecVersion, v2, fresh) == Decode::Ok && std::get<EventRec>(fresh).e.call.duration_ms == 1, "a v2 Calls frame carries the duration");
+    }
     // bounds: a long string is cut on a character boundary, a long list is cut
     {
         OutcomeRec o;
@@ -221,13 +265,24 @@ static void test_codec() {
         Stats b;
         chk(decode_stats(kStatsVersion, bytes, b) == Decode::Ok, "stats decode");
         chk(encode_stats(b) == bytes, "stats round trip");
-        chk(b.cards.size() == a.cards.size() && b.assoc.size() == a.assoc.size() && b.records == a.records, "stats sizes");
+        chk(b.cards.size() == a.cards.size() && b.assoc.size() == a.assoc.size() && b.calls.size() == a.calls.size() && b.records == a.records, "stats sizes");
+        chk(!a.calls.empty(), "the fold saw call records");
         Stats d;
         std::vector<std::pair<std::string, CardStats>> items(a.cards.begin(), a.cards.end());
         for (auto it = items.rbegin(); it != items.rend(); ++it) d.cards.emplace(it->first, it->second);
-        d.assoc = a.assoc, d.records = a.records, d.now_hint = a.now_hint;
+        d.assoc = a.assoc, d.calls = a.calls, d.records = a.records, d.now_hint = a.now_hint;
         chk(encode_stats(d) == bytes, "stats bytes do not depend on insertion order");
         chk(decode_stats(kStatsVersion + 1, bytes, b) == Decode::Newer, "stats newer");
+        // v1 stats: no calls section at all; it decodes with an empty calls map
+        {
+            Stats plain;   // nothing folded: the v2 body ends with the single zero count byte of the calls section
+            const std::string v2 = encode_stats(plain);
+            const std::string v1 = v2.substr(0, v2.size() - 1);
+            Stats back;
+            chk(decode_stats(1, v1, back) == Decode::Ok, "v1 stats decode");
+            chk(back.calls.empty(), "v1 stats have no calls");
+            chk(decode_stats(kStatsVersion, v2, back) == Decode::Ok && back.calls.empty(), "v2 stats without calls decode");
+        }
         bool any = false;
         for (size_t n = 0; n < bytes.size(); n += 7) any |= decode_stats(kStatsVersion, std::string_view(bytes).substr(0, n), b) == Decode::Ok;
         chk(!any, "no prefix of stats decodes");

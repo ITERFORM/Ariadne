@@ -40,7 +40,19 @@ struct DraftRec { std::string slug, category, digest, verdict; bool accepted = f
 // `forget`: the fold drops everything about this uri and ignores earlier records for it.
 struct TombstoneRec { know::Uri uri; int64_t ts = 0; };
 
-using Record = std::variant<EventRec, OutcomeRec, StateRec, DraftRec, TombstoneRec>;
+// One tool call, boiled down to the shape the call-rhythm fold uses: which tool ran what kind of
+// command, how long it took, how big the result was, and whether it failed. No arguments, no paths,
+// no error text — the journal keeps the rhythm, not the work.
+struct CallRec {
+    std::string tool;             // run_terminal, read_file, mazemaker_recall, ...
+    std::string cls;              // the bash command class (binaries[0]) when the tool ran a command, else ""
+    uint32_t bytes = 0;           // the result's size: the token proxy
+    int64_t duration_ms = 0;      // wall time; 0 when it was not measured
+    bool failed = false;
+    int64_t ts = 0;               // unix seconds
+};
+
+using Record = std::variant<EventRec, OutcomeRec, StateRec, DraftRec, TombstoneRec, CallRec>;
 
 }  // namespace learn
 }  // namespace dd

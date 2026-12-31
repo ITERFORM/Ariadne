@@ -923,7 +923,9 @@ void TapeEngine::on_tool_results(const std::vector<Message>& results) {
         if (router_)
             for (const auto& c : pending_calls_)
                 if (c.id == r.tool_call_id) {
-                    records_.push_back(know::make_record(c, r.content));
+                    auto rec = know::make_record(c, r.content);
+                    rec.duration_ms = r.duration_ms;   // the agent measured it where the tool ran
+                    records_.push_back(std::move(rec));
                     break;
                 }
     }

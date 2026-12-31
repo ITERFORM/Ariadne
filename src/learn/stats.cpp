@@ -133,6 +133,18 @@ void Stats::apply(const Record& r) {
     } else if (const auto* t = std::get_if<TombstoneRec>(&r)) {
         now_hint = std::max(now_hint, t->ts);
         erase_card(*this, card_key(t->uri));
+    } else if (const auto* c = std::get_if<CallRec>(&r)) {
+        now_hint = std::max(now_hint, c->ts);
+        // The key space is (registry tool names) x (command classes): naturally bounded, no pruning.
+        CallAgg& a = calls[c->tool + '\x1f' + c->cls];
+        ++a.n;
+        if (c->failed) ++a.failed;
+        a.bytes += c->bytes;
+        if (c->duration_ms > 0) {
+            a.dur[a.dur_pos] = c->duration_ms;
+            a.dur_pos = static_cast<uint8_t>((a.dur_pos + 1) % kDurRing);
+            if (a.dur_n < kDurRing) ++a.dur_n;
+        }
     }
 }
 

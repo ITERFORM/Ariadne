@@ -122,6 +122,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
     const std::vector<core::ToolCall>& calls = assistant.tool_calls;
     const size_t n = calls.size();
     std::vector<std::string> results(n);
+    std::vector<int64_t> durs(n, 0);   // wall time per call; 0 where the call never ran (cancelled, vetoed, fabric)
     const auto cancelled = [](const core::ToolCall& tc) {
         return "[Tool execution cancelled — " + tc.name + " was skipped due to user interrupt]";
     };
@@ -228,6 +229,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
     }
 
     const auto run_one = [&](size_t i) {
+        const auto t0 = std::chrono::steady_clock::now();
         bool repaired = false;
         const core::Json args = core::json_parse_args(calls[i].arguments, repaired);
         if (registry && (repaired || args.type != core::Json::Obj))
@@ -235,6 +237,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         else
             results[i] = registry ? registry->dispatch(calls[i].name, args)
                                   : core::json_dump(core::json_obj({{"error", std::make_shared<core::Json>(core::json_str("Unknown tool: " + calls[i].name))}}));
+        durs[i] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     };
 
     if (should_parallelize(calls, registry)) {
@@ -283,6 +286,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         tm.role = "tool";
         tm.content = results[i];
         tm.tool_call_id = calls[i].id;
+        tm.duration_ms = durs[i];
         core::extract_tool_images(tm);
         window.push(tm);
         if (step_hook) step_hook(tm);

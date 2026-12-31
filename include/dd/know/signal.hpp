@@ -46,6 +46,7 @@ struct CallRecord {
     bool exploring = false;       // a look around: list, find, grep, ls, cat of a path
     bool empty = false;           // it found nothing
     size_t bytes = 0;             // the result's size
+    int64_t duration_ms = 0;      // wall time the tool took; 0 when it was not measured (refused, cancelled, older records)
 };
 
 struct CallsFinished {

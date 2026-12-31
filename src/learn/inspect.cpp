@@ -10,6 +10,7 @@
 #include "dd/core/yaml.hpp"
 #include "dd/learn/affinity.hpp"
 #include "dd/learn/curator.hpp"
+#include "dd/learn/guidance.hpp"
 #include "dd/learn/ledger.hpp"
 
 namespace fs = std::filesystem;
@@ -219,6 +220,29 @@ Result export_jsonl(const InspectPaths& p, int64_t now) {
         o << "{\"type\":\"assoc\",\"uri\":\"" << esc(k.substr(0, sep)) << "\",\"term\":\"" << esc(k.substr(sep + 1)) << "\",\"weight\":"
           << d(a.weight, kHlAssoc) << ",\"episodes\":" << a.episodes << ",\"days\":" << a.days << "}\n";
     }
+    r.ok = true;
+    r.text = o.str();
+    return r;
+}
+
+Result calls(const InspectPaths& p) {
+    Result r;
+    Stats s;
+    Ledger::Health h;
+    if (!load(p, s, h, r)) return r;
+    const auto rhythm = call_rhythm(s);
+    const auto cost = call_cost(s);
+    std::ostringstream o;
+    if (rhythm.empty() && cost.empty()) {
+        o << "no call rhythm yet: " << s.calls.size() << " call aggregate(s) folded, none with enough measured calls\n";
+        r.ok = true;
+        r.text = o.str();
+        return r;
+    }
+    o << "call rhythm (" << s.calls.size() << " tool+class aggregate(s) folded)\n";
+    for (const auto& adv : rhythm) o << "  " << adv.text << "\n";
+    o << "\ntool cost\n";
+    for (const auto& adv : cost) o << "  " << adv.text << "\n";
     r.ok = true;
     r.text = o.str();
     return r;

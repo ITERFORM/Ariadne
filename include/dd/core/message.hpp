@@ -43,6 +43,7 @@ struct Message {
     std::string reasoning;            // assistant reasoning trace (optional)
     bool reasoning_cut = false;       // the context dropped it on purpose: the wire says so (reasoning_content ""), so a server
                                       // that remembers its own thinking (limbo) does not put it back
+    int64_t duration_ms = 0;          // tool-result only: wall time the tool took; never on the wire
 
     bool has_tool_calls() const { return !tool_calls.empty(); }
 };

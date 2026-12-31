@@ -16,8 +16,12 @@
 namespace dd {
 namespace learn {
 
-constexpr uint8_t kCodecVersion = 1;
-constexpr uint32_t kStatsVersion = 1;
+// v2 adds CallRecord::duration_ms (a call's wall time) to Calls events. v1 frames still decode:
+// the version rides in the frame, and a v1 CallRecord simply has no duration (0).
+constexpr uint8_t kCodecVersion = 2;
+// v2 adds the call-rhythm aggregates (Stats::calls) to the snapshot. v1 snapshots decode with an
+// empty calls map: the rhythm fold starts from zero on an old ledger, never guesses.
+constexpr uint32_t kStatsVersion = 2;
 constexpr size_t kMaxStr = 1024, kMaxList = 32, kMaxKey = 4096, kMaxPayload = 1u << 20;
 
 enum class Decode { Ok, Newer, Corrupt };

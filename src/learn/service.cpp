@@ -1,5 +1,7 @@
 #include "dd/learn/service.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <ctime>
 
 namespace fs = std::filesystem;
@@ -95,12 +97,24 @@ LearnService::Status LearnService::status() const {
     return s;
 }
 
-// Only what the fold uses is journaled: the calls, turns and rebases feed the recorder and the observer and are not kept.
+// Only what the fold uses is journaled: calls are kept as CallRec (the rhythm fold), while turns
+// and rebases feed the recorder and the observer and are not kept.
 void LearnService::handle(const know::Event& e) {
     using T = know::Event::Type;
     if (opt_.feedback) {
         if (e.type == T::Offered || e.type == T::OpenedByRouter || e.type == T::OpenedByModel || e.type == T::Shadow)
             ledger_->record(Record{EventRec{e}});
+        else if (e.type == T::Calls)
+            // The call rhythm: journaled as a CallRec (tool, command class, size, wall time,
+            // failure) — no arguments, no paths. The fold turns these into the rhythm lines.
+            ledger_->record(Record{CallRec{
+                .tool = e.call.tool,
+                .cls = e.call.binaries.empty() ? std::string() : e.call.binaries[0],
+                .bytes = static_cast<uint32_t>(std::min<size_t>(e.call.bytes, UINT32_MAX)),
+                .duration_ms = e.call.duration_ms,
+                .failed = e.call.failed,
+                .ts = static_cast<int64_t>(e.ts_ns / 1000000000ull),
+            }});
         observer_->feed(e);
     }
     if (opt_.author) {

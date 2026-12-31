@@ -7,7 +7,7 @@
 //   ariadne-skills skills check [--strict]                          the census: bodyless, duplicate, note-like, no-gist cards
 //   ariadne-skills replay FILE [--k N] [--home DIR] [--show]          prompts (jsonl {"text","want":[...]}, or one per line); the catalogue is the home's, so calibration runs against the real one
 //                                                       through the catalogue: offers, hits and misses per threshold
-//   ariadne-skills learn status|why SKILL|report|forget SKILL|export   what the router has learned (read-only, except forget)
+//   ariadne-skills learn status|why SKILL|report|calls|forget SKILL|export   what the router has learned (read-only, except forget)
 //   ariadne-skills import-daedalus [--from DIR] [--skills] [--skins] [--with-config]   copy from the Python Daedalus's home, once
 //   ariadne-skills lab next-id|propose|start|run|gate|status|rollback ...   the architectural evolution laboratory (W11):
 //                                                       propose a hypothesis, cut a candidate worktree, run the corpus,
@@ -442,7 +442,7 @@ int cmd_import(const Args& a) {
 
 // ---- learn: the ledger beside the binary, shown or (forget) edited ----
 int cmd_learn(const Args& a) {
-    const char* usage = "usage: ariadne-skills learn status | why SKILL | report | forget SKILL | export\n";
+    const char* usage = "usage: ariadne-skills learn status | why SKILL | report | calls | forget SKILL | export\n";
     if (a.pos.empty()) { std::cerr << usage; return 1; }
     std::string why;
     const core::Home home = core::resolve_home(a.home, a.config, &why);
@@ -453,6 +453,7 @@ int cmd_learn(const Args& a) {
     learn::Result r;
     if (sub == "status") r = learn::status(p, now);
     else if (sub == "export") r = learn::export_jsonl(p, now);
+    else if (sub == "calls") r = learn::calls(p);
     else if (sub == "why" || sub == "forget") {
         if (a.pos.size() < 2) { std::cerr << usage; return 1; }
         r = sub == "why" ? learn::why(p, a.pos[1], now) : learn::forget(p, a.pos[1], now);

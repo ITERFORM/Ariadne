@@ -36,9 +36,24 @@ struct Assoc {
     int64_t last_day = 0;
 };
 
+// How long the last kDurRing measured calls of one (tool, command class) took. A ring, not a
+// histogram: the fold stays bounded and deterministic, and the guidance only ever asks for
+// percentiles of the recent ring.
+constexpr uint8_t kDurRing = 64;
+
+struct CallAgg {
+    uint64_t n = 0;              // calls folded (measured or not)
+    uint64_t failed = 0;
+    uint64_t bytes = 0;          // sum of result sizes: the token proxy
+    int64_t dur[kDurRing] = {0}; // last kDurRing measured durations (ms), in arrival order
+    uint8_t dur_n = 0;           // how many slots hold a measured duration
+    uint8_t dur_pos = 0;         // next write slot
+};
+
 struct Stats {
     std::unordered_map<std::string, CardStats> cards;      // key: Uri::str()
     std::map<std::string, Assoc> assoc;                    // key: card '\x1f' term (ordered: deterministic serialisation)
+    std::map<std::string, CallAgg> calls;                  // key: tool '\x1f' command class (ordered: deterministic serialisation)
     uint64_t records = 0;                                  // folded so far
     int64_t now_hint = 0;                                  // the newest ts seen: the fold never reads the wall clock
 
