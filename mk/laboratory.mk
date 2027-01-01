@@ -7,4 +7,8 @@
 $(BUILD)/dd_laboratory_tests: $(CORE) $(TOOLS) $(THINTS) $(EXECUTION) $(TOOLRUN) $(LABORATORY) include/dd/laboratory/records.hpp include/dd/laboratory/runner.hpp include/dd/laboratory/gate.hpp tests/laboratory_test.cpp
 	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(THINTS) $(EXECUTION) $(TOOLRUN) $(LABORATORY) tests/laboratory_test.cpp -pthread -o $(BUILD)/dd_laboratory_tests
 
+$(BUILD)/dd_laboratory_hypothesis_tests: $(CORE) $(TOOLS) $(THINTS) $(EXECUTION) $(TOOLRUN) $(LABORATORY) include/dd/laboratory/hypothesis.hpp tests/laboratory_hypothesis_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(THINTS) $(EXECUTION) $(TOOLRUN) $(LABORATORY) tests/laboratory_hypothesis_test.cpp -pthread -o $(BUILD)/dd_laboratory_hypothesis_tests
+
 TEST_BINS += $(BUILD)/dd_laboratory_tests
+TEST_BINS += $(BUILD)/dd_laboratory_hypothesis_tests

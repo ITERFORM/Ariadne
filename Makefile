@@ -47,7 +47,7 @@ EXECUTION := src/execution/graph.cpp src/execution/validate.cpp \
            src/core/sha256.cpp
 # W11 — the architectural evolution laboratory: journal records, the worktree
 # candidate runner, the scorecard fold and the approval gate.
-LABORATORY := src/laboratory/records.cpp src/laboratory/runner.cpp src/laboratory/gate.cpp
+LABORATORY := src/laboratory/records.cpp src/laboratory/runner.cpp src/laboratory/gate.cpp src/laboratory/hypothesis.cpp
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 
 AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp src/agent/tape_window.cpp
