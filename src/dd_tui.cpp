@@ -1994,6 +1994,10 @@ int main(int argc, char** argv) {
         dd::execution::parse_execution_profile(cfg.get_string("execution.fabric.process_profile"));
     agent.fabric_grants = dd::execution::parse_fabric_grants(
         cfg.get_list("execution.fabric.grants"), agent.fabric_workspace);
+    // W17 (Phase 1): the proposal tool is registered iff the fabric is enabled
+    // (A1). register_proposal_tool holds the guard so the two registration sites
+    // cannot drift.
+    dd::execution::register_proposal_tool(reg, agent.fabric_enabled);
 
     // The first line of every run, and the one a later reading needs to make sense of the rest:
     // what this process is, where its home is, which model it speaks to, what it was given to work

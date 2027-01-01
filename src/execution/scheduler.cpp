@@ -154,6 +154,30 @@ bool Scheduler::authorize_node(std::size_t idx) {
     const std::string& nid = graph_.graph.nodes[idx].id;
     const std::uint64_t now = now_ns();
 
+    // W17 (Phase 1): per-node authorization gate. Consulted before every
+    // dispatch, alongside the capability recheck below. A veto blocks the
+    // node (BlockedForOperator is the legal transition from Ready/Blocked —
+    // the same state a capability refusal lands in), journals
+    // AuthorizationRefused, and the node never reaches the executor. The
+    // gate is the ToolGate the top-level path consults per tool call, now
+    // applied per graph node as well (Phase 1 §4.1 step 3).
+    if (opt_.node_gate) {
+        const std::string veto = opt_.node_gate(graph_.graph.nodes[idx]);
+        if (!veto.empty()) {
+            core::Json why = core::json_obj();
+            core::obj_set(why, "reason", core::json_str("node gate veto"));
+            core::obj_set(why, "detail", core::json_str(veto));
+            journal_event(nid, EventType::AuthorizationRefused, why);
+            if (node_transition_ok(states_[idx], NodeState::BlockedForOperator)) {
+                states_[idx] = NodeState::BlockedForOperator;
+            }
+            core::Json err = core::json_obj();
+            core::obj_set(err, "error", core::json_str("authorization refused: " + veto));
+            results_[idx] = err;
+            return false;
+        }
+    }
+
     // Budget recheck: a deadline that has passed stops dispatch.
     if (opt_.deadline_ns > 0 && now > opt_.deadline_ns) {
         core::Json why = core::json_obj();

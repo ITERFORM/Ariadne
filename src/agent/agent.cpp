@@ -32,6 +32,28 @@ std::string bad_args_json(const core::Json& args, bool repaired) {
         return "{\"error\":\"Tool arguments were cut off by the model's output budget. Retry with a smaller payload: write the file in pieces.\"}";
     return "{\"error\":\"Tool arguments are not valid JSON.\"}";
 }
+
+// W17 (Phase 1): render a proposal run's structured verdict as the tool result.
+// Every field is runtime-side truth (task id, final state, per-node verdicts,
+// journal location); nothing here is model authored. `error` non-empty means the
+// proposal was rejected or failed and nothing was executed (I3).
+std::string format_proposal_result(const execution::ProposalOutcome& out) {
+    core::Json j = core::json_obj();
+    if (!out.error.empty()) core::obj_set(j, "error", core::json_str(out.error));
+    if (!out.task_id.empty()) core::obj_set(j, "task_id", core::json_str(out.task_id));
+    if (!out.final_state.empty()) core::obj_set(j, "final_state", core::json_str(out.final_state));
+    if (!out.journal_dir.empty()) core::obj_set(j, "journal_dir", core::json_str(out.journal_dir));
+    core::obj_set(j, "scheduled", core::json_bool(out.scheduled));
+    core::Json verdicts = core::json_arr();
+    for (const auto& nv : out.node_verdicts) {
+        core::Json v = core::json_obj();
+        core::obj_set(v, "node", core::json_str(nv.first));
+        core::obj_set(v, "state", core::json_str(nv.second));
+        core::arr_push(verdicts, v);
+    }
+    core::obj_set(j, "node_verdicts", std::move(verdicts));
+    return core::json_dump(j);
+}
 }  // anon
 
 // ---- should_parallelize (run_agent.py:305) ----
@@ -167,117 +189,220 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
         return;
     }
 
-    // W7/W12/W16: try the execution coordinator first. Propagate workspace,
-    // source_revision, grants, budgets, isolation profile, and cancellation
-    // flags; expose decline and refusal reasons explicitly.
-    last_fabric_decline_reason.clear();
-    last_fabric_refused = false;
-    if (fabric_enabled && registry && n > 0) {
-        if (fabric_grant_usage_.size() != fabric_grants.size())
-            fabric_grant_usage_.assign(fabric_grants.size(), 0);
-        std::string ws = fabric_workspace;
-        if (ws.empty()) {
-            std::error_code ec;
-            ws = std::filesystem::current_path(ec).string();
-        }
-        execution::CoordinatorOptions opt;
-        opt.enabled = true;
-        opt.max_parallel = static_cast<uint32_t>(fabric_max_parallel);
-        opt.workspace = ws;
-        opt.source_revision = fabric_source_revision;
-        opt.grants = fabric_grants;
-        opt.grant_usage = &fabric_grant_usage_;
-        opt.pre_vetoed = vetoed;
-        opt.process_profile = fabric_process_profile;
-        opt.external_cancel = &interrupt_requested;
-        opt.external_cancel2 = external_cancel;
-        opt.external_cancel3 = external_cancel2;
-        // W10: the durable trace and bounded resource-aware scheduling.
-        opt.journal_dir = fabric_journal_dir;
-        opt.artifact_dir = fabric_artifact_dir;
-        opt.gate.enabled = fabric_resource_gate;
-        opt.gate.mem_available_floor_mb = fabric_mem_floor_mb;
-        opt.gate.min_parallel = static_cast<uint32_t>(fabric_min_parallel);
-        execution::ExecutionCoordinator coordinator(registry, opt);
-        auto coord_result = coordinator.run(calls);
-        if (coord_result.handled) {
-            if (coord_result.refused) {
-                last_fabric_refused = true;
-                last_fabric_decline_reason = coord_result.decline_reason;
-                if (fabric_notice_hook) fabric_notice_hook(coord_result.decline_reason, true);
-            }
-            // The coordinator handled (or failed closed on) the batch.
-            for (size_t i = 0; i < n; ++i) {
-                core::Message tm;
-                tm.role = "tool";
-                tm.content = coord_result.results[i];
-                tm.tool_call_id = calls[i].id;
-                core::extract_tool_images(tm);
-                window.push(tm);
-                if (step_hook) step_hook(tm);
-            }
-            return;
-        }
-        // Only unclassified tools decline here; expose the reason explicitly.
-        last_fabric_decline_reason = coord_result.decline_reason;
-        core::logbook::emit(core::logbook::Level::Info, "execution", "fabric.declined",
-                            {{"reason", core::logbook::S(coord_result.decline_reason)},
-                             {"workspace", core::logbook::S(ws)},
-                             {"source_revision", core::logbook::S(fabric_source_revision)},
-                             {"calls", core::logbook::N(static_cast<double>(n))}});
-        if (fabric_notice_hook) fabric_notice_hook(coord_result.decline_reason, false);
+    // W17 (Phase 1): the proposal tool is intercepted here, before registry
+    // dispatch. It carries a full execution graph and is routed to
+    // ExecutionCoordinator::run_proposal; it is never dispatched through the
+    // registry and never falls back to legacy execution (I3). Calls that are
+    // not proposals keep the exact W7/W12/W16 fabric-then-legacy behaviour
+    // below, extracted into run_batch so the proposal path can exclude its own
+    // calls from it.
+    const bool can_intercept = fabric_enabled && registry;
+    std::vector<size_t> proposal_idx, other_idx;
+    for (size_t i = 0; i < n; ++i) {
+        if (can_intercept && calls[i].name == execution::kProposalToolName)
+            proposal_idx.push_back(i);
+        else
+            other_idx.push_back(i);
     }
 
-    const auto run_one = [&](size_t i) {
-        const auto t0 = std::chrono::steady_clock::now();
-        bool repaired = false;
-        const core::Json args = core::json_parse_args(calls[i].arguments, repaired);
-        if (registry && (repaired || args.type != core::Json::Obj))
-            results[i] = bad_args_json(args, repaired);
-        else
-            results[i] = registry ? registry->dispatch(calls[i].name, args)
-                                  : core::json_dump(core::json_obj({{"error", std::make_shared<core::Json>(core::json_str("Unknown tool: " + calls[i].name))}}));
-        durs[i] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    last_fabric_decline_reason.clear();
+    last_fabric_refused = false;
+
+    // The normal path: process a batch of calls through the execution fabric
+    // (when enabled) or the legacy dispatcher. Fills `out` and `out_durs`
+    // (parallel to `in_calls`/`in_vetoed`). This is the original fabric/legacy
+    // logic, extracted verbatim so behaviour is unchanged for non-proposal
+    // batches.
+    auto run_batch = [&](const std::vector<core::ToolCall>& in_calls,
+                         const std::vector<std::optional<std::string>>& in_vetoed,
+                         std::vector<std::string>& out, std::vector<int64_t>& out_durs) {
+        const size_t m = in_calls.size();
+        if (m == 0) return;
+
+        // W7/W12/W16: try the execution coordinator first. Propagate workspace,
+        // source_revision, grants, budgets, isolation profile, and cancellation
+        // flags; expose decline and refusal reasons explicitly.
+        if (fabric_enabled && registry) {
+            if (fabric_grant_usage_.size() != fabric_grants.size())
+                fabric_grant_usage_.assign(fabric_grants.size(), 0);
+            std::string ws = fabric_workspace;
+            if (ws.empty()) {
+                std::error_code ec;
+                ws = std::filesystem::current_path(ec).string();
+            }
+            execution::CoordinatorOptions opt;
+            opt.enabled = true;
+            opt.max_parallel = static_cast<uint32_t>(fabric_max_parallel);
+            opt.workspace = ws;
+            opt.source_revision = fabric_source_revision;
+            opt.grants = fabric_grants;
+            opt.grant_usage = &fabric_grant_usage_;
+            opt.pre_vetoed = in_vetoed;
+            opt.process_profile = fabric_process_profile;
+            opt.external_cancel = &interrupt_requested;
+            opt.external_cancel2 = external_cancel;
+            opt.external_cancel3 = external_cancel2;
+            // W10: the durable trace and bounded resource-aware scheduling.
+            opt.journal_dir = fabric_journal_dir;
+            opt.artifact_dir = fabric_artifact_dir;
+            opt.gate.enabled = fabric_resource_gate;
+            opt.gate.mem_available_floor_mb = fabric_mem_floor_mb;
+            opt.gate.min_parallel = static_cast<uint32_t>(fabric_min_parallel);
+            execution::ExecutionCoordinator coordinator(registry, opt);
+            auto coord_result = coordinator.run(in_calls);
+            if (coord_result.handled) {
+                if (coord_result.refused) {
+                    last_fabric_refused = true;
+                    last_fabric_decline_reason = coord_result.decline_reason;
+                    if (fabric_notice_hook) fabric_notice_hook(coord_result.decline_reason, true);
+                }
+                // The coordinator handled (or failed closed on) the batch.
+                for (size_t i = 0; i < m; ++i) out[i] = coord_result.results[i];
+                return;
+            }
+            // Only unclassified tools decline here; expose the reason explicitly.
+            last_fabric_decline_reason = coord_result.decline_reason;
+            core::logbook::emit(core::logbook::Level::Info, "execution", "fabric.declined",
+                                {{"reason", core::logbook::S(coord_result.decline_reason)},
+                                 {"workspace", core::logbook::S(ws)},
+                                 {"source_revision", core::logbook::S(fabric_source_revision)},
+                                 {"calls", core::logbook::N(static_cast<double>(m))}});
+            if (fabric_notice_hook) fabric_notice_hook(coord_result.decline_reason, false);
+        }
+
+        const auto run_one = [&](size_t i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            bool repaired = false;
+            const core::Json args = core::json_parse_args(in_calls[i].arguments, repaired);
+            if (registry && (repaired || args.type != core::Json::Obj))
+                out[i] = bad_args_json(args, repaired);
+            else
+                out[i] = registry ? registry->dispatch(in_calls[i].name, args)
+                                  : core::json_dump(core::json_obj({{"error", std::make_shared<core::Json>(core::json_str("Unknown tool: " + in_calls[i].name))}}));
+            out_durs[i] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        };
+
+        if (should_parallelize(in_calls, registry)) {
+            for (size_t i = 0; i < m;) {
+                const size_t batch = std::min<size_t>(MAX_TOOL_WORKERS, m - i);
+                std::vector<std::thread> workers;
+                for (size_t k = 0; k < batch; ++k) {
+                    const size_t idx = i + k;
+                    if (is_cancelled()) {
+                        out[idx] = cancelled(in_calls[idx]);
+                        continue;
+                    }
+                    if (in_vetoed[idx]) {
+                        out[idx] = *in_vetoed[idx];
+                        continue;
+                    }
+                    workers.emplace_back([&, idx] {
+                        if (is_cancelled()) out[idx] = cancelled(in_calls[idx]);
+                        else run_one(idx);
+                    });
+                }
+                for (auto& t : workers) t.join();
+                i += batch;
+            }
+        } else {
+            for (size_t i = 0; i < m; ++i) {
+                if (is_cancelled()) {
+                    out[i] = cancelled(in_calls[i]);
+                    continue;
+                }
+                if (in_vetoed[i]) {
+                    out[i] = *in_vetoed[i];
+                    continue;
+                }
+                run_one(i);
+                if (tool_delay > 0 && i + 1 < m) {   // slices, so an interrupt ends the wait within one
+                    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(tool_delay);
+                    while (!is_cancelled() && std::chrono::steady_clock::now() < end)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+        }
     };
 
-    if (should_parallelize(calls, registry)) {
-        for (size_t i = 0; i < n;) {
-            const size_t batch = std::min<size_t>(MAX_TOOL_WORKERS, n - i);
-            std::vector<std::thread> workers;
-            for (size_t k = 0; k < batch; ++k) {
-                const size_t idx = i + k;
-                if (is_cancelled()) {
-                    results[idx] = cancelled(calls[idx]);
-                    continue;
-                }
-                if (vetoed[idx]) {
-                    results[idx] = *vetoed[idx];
-                    continue;
-                }
-                workers.emplace_back([&, idx] {
-                    if (is_cancelled()) results[idx] = cancelled(calls[idx]);
-                    else run_one(idx);
-                });
+    // W17 (Phase 1): run the proposal calls. Each gets exactly one result
+    // carrying the original call_id (I1); none is dispatched through the
+    // registry and none falls back to legacy (I3). The per-node gate adapts the
+    // agent's ToolGate to graph nodes (Phase 1 §4.1 step 3); the batch path
+    // gates every call top-level, so it never sets node_gate.
+    if (!proposal_idx.empty()) {
+        if (fabric_grant_usage_.size() != fabric_grants.size())
+            fabric_grant_usage_.assign(fabric_grants.size(), 0);
+        execution::CoordinatorOptions popt;
+        popt.enabled = true;
+        popt.max_parallel = static_cast<uint32_t>(fabric_max_parallel);
+        {
+            std::string ws = fabric_workspace;
+            if (ws.empty()) {
+                std::error_code ec;
+                ws = std::filesystem::current_path(ec).string();
             }
-            for (auto& t : workers) t.join();
-            i += batch;
+            popt.workspace = ws;
         }
-    } else {
-        for (size_t i = 0; i < n; ++i) {
+        popt.source_revision = fabric_source_revision;
+        popt.grants = fabric_grants;
+        popt.grant_usage = &fabric_grant_usage_;
+        popt.process_profile = fabric_process_profile;
+        popt.external_cancel = &interrupt_requested;
+        popt.external_cancel2 = external_cancel;
+        popt.external_cancel3 = external_cancel2;
+        popt.journal_dir = fabric_journal_dir;
+        popt.artifact_dir = fabric_artifact_dir;
+        popt.gate.enabled = fabric_resource_gate;
+        popt.gate.mem_available_floor_mb = fabric_mem_floor_mb;
+        popt.gate.min_parallel = static_cast<uint32_t>(fabric_min_parallel);
+        if (gate) {
+            popt.node_gate = [this](const execution::NodeSpec& node) -> std::string {
+                core::ToolCall tc;
+                tc.name = node.operation.tool;
+                tc.arguments = core::json_dump(node.operation.arguments);
+                if (auto v = gate->veto(tc)) return *v;
+                return {};
+            };
+        }
+        execution::ExecutionCoordinator coordinator(registry, popt);
+        for (size_t idx : proposal_idx) {
             if (is_cancelled()) {
-                results[i] = cancelled(calls[i]);
+                results[idx] = cancelled(calls[idx]);
                 continue;
             }
-            if (vetoed[i]) {
-                results[i] = *vetoed[i];
+            if (vetoed[idx]) {
+                results[idx] = *vetoed[idx];
                 continue;
             }
-            run_one(i);
-            if (tool_delay > 0 && i + 1 < n) {   // slices, so an interrupt ends the wait within one
-                const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(tool_delay);
-                while (!is_cancelled() && std::chrono::steady_clock::now() < end)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            bool repaired = false;
+            const core::Json args = core::json_parse_args(calls[idx].arguments, repaired);
+            if (repaired || args.type != core::Json::Obj) {
+                results[idx] = bad_args_json(args, repaired);
+                continue;
             }
+            const auto t0 = std::chrono::steady_clock::now();
+            execution::ProposalOutcome out = coordinator.run_proposal(args);
+            durs[idx] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            results[idx] = format_proposal_result(out);
+        }
+    }
+
+    // The remaining (non-proposal) calls run through the normal path.
+    if (!other_idx.empty()) {
+        std::vector<core::ToolCall> other_calls;
+        std::vector<std::optional<std::string>> other_vetoed;
+        other_calls.reserve(other_idx.size());
+        other_vetoed.reserve(other_idx.size());
+        for (size_t idx : other_idx) {
+            other_calls.push_back(calls[idx]);
+            other_vetoed.push_back(vetoed[idx]);
+        }
+        std::vector<std::string> other_results(other_calls.size());
+        std::vector<int64_t> other_durs(other_calls.size(), 0);
+        run_batch(other_calls, other_vetoed, other_results, other_durs);
+        for (size_t k = 0; k < other_idx.size(); ++k) {
+            results[other_idx[k]] = other_results[k];
+            durs[other_idx[k]] = other_durs[k];
         }
     }
 

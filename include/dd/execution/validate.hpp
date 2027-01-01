@@ -50,6 +50,19 @@ struct Acceptance {
 // default graph and at least one error.
 ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::string>& errors);
 
+// W17 (Phase 1): the canonical set of proposal keys parse_proposal accepts.
+// The proposal tool's schema (proposal_tool_entry) is built to match this set
+// and the schema-parity test asserts the two agree, so the tool schema and the
+// parser cannot drift. `task.grants` is deliberately absent: the parser
+// REJECTS it (trusted grants are attached runtime-side, I2), so it is not a
+// proposal field. Keep in sync with parse_proposal() in validate.cpp.
+struct ProposalKeys {
+    std::vector<std::string> top_level;  // keys at the proposal root
+    std::vector<std::string> task;       // keys under "task"
+    std::vector<std::string> node;       // keys under each "nodes[]" element
+};
+ProposalKeys proposal_accepted_keys();
+
 // Accept a parsed graph. Checks, in order: task identity and acceptance
 // criteria; trusted grant issuers and non-empty scopes; node count, unique
 // bounded ids, dependency edges (no self-edges, no unknown dependencies, no

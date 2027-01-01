@@ -376,9 +376,18 @@ ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::strin
         }
     }
 
-    // W12: a model proposal can NEVER author capability grants (masterplan
-    // §0.2, §6.1). Even if the JSON carries a `task.grants` array, ignore it:
-    // trusted grants must be attached by the policy authority after parsing.
+    // W12/W17: a model proposal can NEVER author capability grants (masterplan
+    // §0.2, §6.1). A proposal carrying `task.grants` is a validation error:
+    // trusted grants are attached by the policy authority after parsing, never
+    // by the model. (W12 stripped the field silently; W17 rejects it outright so
+    // the tool schema and the parser agree that grants are not a proposal
+    // field — a model that tries to mint its own authority is told so.)
+    if (obj_get(*task_v, "grants")) {
+        errors.push_back(
+            "task.grants: proposals may not carry grants; trusted grants are "
+            "attached runtime-side");
+        return g;
+    }
 
     const core::Json* nodes_v = obj_get(proposal, "nodes");
     if (!nodes_v || nodes_v->type != core::Json::Arr) {
@@ -447,6 +456,18 @@ ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::strin
         g.revision = s;
     }
     return g;
+}
+
+ProposalKeys proposal_accepted_keys() {
+    // The canonical key set parse_proposal() accepts, kept in sync with the
+    // parser above. task.grants is absent on purpose: the parser rejects it
+    // (W17, I2 — trusted grants are attached runtime-side, never proposed).
+    ProposalKeys k;
+    k.top_level = {"task", "nodes", "revision"};
+    k.task = {"id", "workspace", "requested_outcome", "source_revision", "constraints",
+              "acceptance_criteria", "inputs", "budget"};
+    k.node = {"id", "depends_on", "tool", "arguments", "inputs", "acceptance_checks", "budget"};
+    return k;
 }
 
 Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& registry,

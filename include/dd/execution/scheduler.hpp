@@ -76,6 +76,13 @@ struct ScheduleOptions {
     const std::atomic<bool>* external_cancel = nullptr;
     const std::atomic<bool>* external_cancel2 = nullptr;
     const std::atomic<bool>* external_cancel3 = nullptr;
+    // W17 (Phase 1): per-node authorization gate. Consulted in authorize_node
+    // before every dispatch, alongside the capability recheck. Returning a
+    // non-empty string vetoes that node with the reason: the node is blocked
+    // (BlockedForOperator), AuthorizationRefused is journaled, and the node
+    // never reaches the executor. Empty means no gate (the batch path, which
+    // already gates every call top-level, is unaffected).
+    std::function<std::string(const NodeSpec&)> node_gate;
 };
 
 // W14: explicit separation between transport/dispatch success, tool-level

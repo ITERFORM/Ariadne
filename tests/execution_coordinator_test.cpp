@@ -22,11 +22,13 @@
 #include "dd/tools/tool.hpp"
 
 #include <atomic>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -721,6 +723,298 @@ static void test_w16_runtime_helpers_and_narrowing() {
     CHECK(c_both2[1].budget == 1);
 }
 
+// ---- W17 (Phase 1): the proposal tool ariadne_submit_execution_graph ----
+
+// Build a proposal JSON in the shape parse_proposal() accepts. The model may
+// supply task.id / task.workspace / task.source_revision (all overwritten
+// runtime-side, I2) and, when `with_grants`, a task.grants array (which must
+// be rejected). The single node runs `tool` with a "path" argument.
+static core::Json make_proposal(const std::string& tool,
+                                const std::string& path,
+                                bool with_grants = false,
+                                const std::string& model_tid = "model-task-id",
+                                const std::string& model_ws = "model-ws",
+                                const std::string& model_rev = "model-rev") {
+    core::Json task = core::json_obj();
+    core::obj_set(task, "id", core::json_str(model_tid));
+    core::obj_set(task, "requested_outcome", core::json_str("test outcome"));
+    core::Json crit = core::json_arr();
+    core::arr_push(crit, core::json_str("result:ok"));
+    core::obj_set(task, "acceptance_criteria", crit);
+    core::obj_set(task, "workspace", core::json_str(model_ws));
+    core::obj_set(task, "source_revision", core::json_str(model_rev));
+    if (with_grants) {
+        core::Json grants = core::json_arr();
+        core::Json g = core::json_obj();
+        core::obj_set(g, "capability", core::json_str("files.write"));
+        core::obj_set(g, "resource_scope", core::json_str("*"));
+        core::obj_set(g, "issuer", core::json_str("operator"));
+        core::arr_push(grants, g);
+        core::obj_set(task, "grants", grants);
+    }
+
+    core::Json node = core::json_obj();
+    core::obj_set(node, "id", core::json_str("n0"));
+    core::obj_set(node, "tool", core::json_str(tool));
+    core::Json args = core::json_obj();
+    core::obj_set(args, "path", core::json_str(path));
+    core::obj_set(node, "arguments", args);
+    core::Json checks = core::json_arr();
+    core::arr_push(checks, core::json_str("result:ok"));
+    core::obj_set(node, "acceptance_checks", checks);
+    core::Json nodes = core::json_arr();
+    core::arr_push(nodes, node);
+
+    core::Json proposal = core::json_obj();
+    core::obj_set(proposal, "task", task);
+    core::obj_set(proposal, "nodes", nodes);
+    return proposal;
+}
+
+// A1: the proposal tool is absent from the registry when the fabric is off,
+// present when on. register_proposal_tool holds the guard.
+static void test_a1_proposal_tool_registration() {
+    ToolRegistry reg_off;
+    register_proposal_tool(reg_off, false);
+    auto names_off = reg_off.get_all_tool_names();
+    CHECK(std::find(names_off.begin(), names_off.end(), kProposalToolName) == names_off.end());
+
+    ToolRegistry reg_on;
+    register_proposal_tool(reg_on, true);
+    auto names_on = reg_on.get_all_tool_names();
+    CHECK(std::find(names_on.begin(), names_on.end(), kProposalToolName) != names_on.end());
+}
+
+// A2 (grants): a proposal carrying task.grants is a validation error; nothing
+// is scheduled. Trusted grants are attached runtime-side, never proposed (I2).
+static void test_a2_grants_rejected() {
+    const std::string ws = fresh_dir("ws_a2g");
+    int called = 0;
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&called](const core::Json&) { ++called; return std::string("{\"ok\":true}"); };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    auto out = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt", /*with_grants=*/true));
+    CHECK(!out.error.empty());
+    CHECK(out.error.find("grants") != std::string::npos);
+    CHECK(!out.scheduled);
+    CHECK(called == 0);
+}
+
+// A2 (id/workspace/source_revision): model-supplied trusted fields are
+// overwritten runtime-side. task.id is runtime-assigned; workspace and
+// source_revision come from the coordinator options, proven via the journal.
+static void test_a2_trusted_fields_overwritten() {
+    const std::string ws = fresh_dir("ws_a2tf");
+    const std::string jroot = fresh_dir("jr_a2tf");
+    ToolRegistry reg;
+    register_fx_write(reg, false);
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.source_revision = "runtime-rev-123";
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    auto out = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
+    CHECK(out.error.empty());
+    CHECK(out.scheduled);
+    // task.id is runtime-assigned (proposal- prefix), never the model's.
+    CHECK(out.task_id.rfind("proposal-", 0) == 0);
+    CHECK(out.task_id != "model-task-id");
+
+    // workspace and source_revision are the runtime values, not the model's.
+    std::vector<std::string> task_dirs;
+    for (const auto& e : std::filesystem::directory_iterator(jroot))
+        if (e.is_directory()) task_dirs.push_back(e.path().filename());
+    CHECK(task_dirs.size() == 1);
+    if (task_dirs.size() == 1) {
+        const TraceReport tr = correlate(jroot + "/" + task_dirs[0], task_dirs[0]);
+        CHECK(tr.found && tr.operations.size() == 1);
+        CHECK(tr.operations[0].workspace == ws);
+        CHECK(tr.operations[0].source_revision == "runtime-rev-123");
+    }
+}
+
+// A3: a proposal naming an unknown tool is rejected with a violation; zero
+// nodes execute.
+static void test_a3_unknown_tool_rejected() {
+    const std::string ws = fresh_dir("ws_a3");
+    int called = 0;
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&called](const core::Json&) { ++called; return std::string("{\"ok\":true}"); };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    auto out = coord.run_proposal(make_proposal("no_such_tool", ws + "/a.txt"));
+    CHECK(!out.error.empty());
+    CHECK(!out.scheduled);
+    CHECK(called == 0);
+}
+
+// A5: an invalid proposal returns an error verdict; zero nodes execute and no
+// legacy dispatch happens (the proposal path never falls back, I3).
+static void test_a5_invalid_proposal_no_dispatch() {
+    const std::string ws = fresh_dir("ws_a5");
+    int called = 0;
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&called](const core::Json&) { ++called; return std::string("{\"ok\":true}"); };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    // A proposal with no nodes is malformed.
+    core::Json task = core::json_obj();
+    core::obj_set(task, "id", core::json_str("t"));
+    core::Json crit = core::json_arr();
+    core::arr_push(crit, core::json_str("result:ok"));
+    core::obj_set(task, "acceptance_criteria", crit);
+    core::Json proposal = core::json_obj();
+    core::obj_set(proposal, "task", task);
+    core::Json nodes = core::json_arr();  // empty
+    core::obj_set(proposal, "nodes", nodes);
+
+    auto out = coord.run_proposal(proposal);
+    CHECK(!out.error.empty());
+    CHECK(!out.scheduled);
+    CHECK(called == 0);
+}
+
+// A6: a ToolGate veto on a node fails that node; the task is not Succeeded;
+// AuthorizationRefused is journaled.
+static void test_a6_node_gate_veto() {
+    const std::string ws = fresh_dir("ws_a6");
+    const std::string jroot = fresh_dir("jr_a6");
+    int called = 0;
+    ToolRegistry reg;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&called](const core::Json&) { ++called; return std::string("{\"ok\":true}"); };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    // The per-node gate vetoes every node.
+    int gate_calls = 0;
+    opt.node_gate = [&gate_calls](const NodeSpec&) { ++gate_calls; return std::string("tripwire: blocked by gate"); };
+    ExecutionCoordinator coord(&reg, opt);
+
+    auto out = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
+    CHECK(out.scheduled);
+    CHECK(called == 0);  // the vetoed node never reached the executor
+    CHECK(out.final_state != "Succeeded");
+    CHECK(gate_calls >= 1);  // the per-node gate was consulted
+    // The veto is journaled as AuthorizationRefused.
+    std::vector<std::string> task_dirs;
+    for (const auto& e : std::filesystem::directory_iterator(jroot))
+        if (e.is_directory()) task_dirs.push_back(e.path().filename());
+    CHECK(task_dirs.size() == 1);
+    if (task_dirs.size() == 1) {
+        const std::string jpath = jroot + "/" + task_dirs[0];
+        // Scan every journal segment for the AuthorizationRefused event.
+        bool found = false;
+        for (const auto& f : std::filesystem::directory_iterator(jpath)) {
+            if (f.is_regular_file() && f.path().extension() == ".jnl") {
+                std::ifstream in(f.path(), std::ios::binary);
+                const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+                if (bytes.find("authorization_refused") != std::string::npos) found = true;
+            }
+        }
+        CHECK(found);
+    }
+}
+
+// Schema parity: every key the proposal tool schema exposes is a key
+// parse_proposal() accepts, and vice versa, so the two cannot drift.
+static void test_schema_parity() {
+    const auto accepted = proposal_accepted_keys();
+    const ToolEntry entry = proposal_tool_entry();
+    const core::Json* params = core::json_get(entry.schema, "parameters");
+    CHECK(params && params->type == core::Json::Obj);
+    const core::Json* top_props = core::json_get(*params, "properties");
+    CHECK(top_props && top_props->type == core::Json::Obj);
+
+    std::set<std::string> top_keys;
+    for (const auto& kv : top_props->obj) top_keys.insert(kv.first);
+    CHECK(top_keys == std::set<std::string>(accepted.top_level.begin(), accepted.top_level.end()));
+
+    const core::Json* task = core::json_get(*top_props, "task");
+    CHECK(task && task->type == core::Json::Obj);
+    const core::Json* task_props = core::json_get(*task, "properties");
+    CHECK(task_props && task_props->type == core::Json::Obj);
+    std::set<std::string> task_keys;
+    for (const auto& kv : task_props->obj) task_keys.insert(kv.first);
+    CHECK(task_keys == std::set<std::string>(accepted.task.begin(), accepted.task.end()));
+
+    const core::Json* nodes = core::json_get(*top_props, "nodes");
+    CHECK(nodes && nodes->type == core::Json::Obj);
+    const core::Json* items = core::json_get(*nodes, "items");
+    CHECK(items && items->type == core::Json::Obj);
+    const core::Json* node_props = core::json_get(*items, "properties");
+    CHECK(node_props && node_props->type == core::Json::Obj);
+    std::set<std::string> node_keys;
+    for (const auto& kv : node_props->obj) node_keys.insert(kv.first);
+    CHECK(node_keys == std::set<std::string>(accepted.node.begin(), accepted.node.end()));
+}
+
+// A7: parse_proposal has a caller — run_proposal drives it. (The grep half of
+// this criterion is `grep -rn parse_proposal src/` showing the coordinator.)
+static void test_a7_parse_proposal_has_caller() {
+    const std::string ws = fresh_dir("ws_a7");
+    ToolRegistry reg;
+    register_fx_write(reg, false);
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    // A well-formed proposal parses and schedules; a malformed one is rejected.
+    // Both paths go through parse_proposal (the only entry point).
+    auto good = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
+    CHECK(good.error.empty());
+    CHECK(good.scheduled);
+
+    core::Json bad = core::json_obj();  // not even a task
+    auto rejected = coord.run_proposal(bad);
+    CHECK(!rejected.error.empty());
+    CHECK(!rejected.scheduled);
+}
+
 int main() {
     test_disabled_declines();
     test_unclassified_declines();
@@ -736,6 +1030,14 @@ int main() {
     test_w15_sandboxed_grant_enforced_and_fails_closed();
     test_w16_external_cancel_stops_between_nodes();
     test_w16_runtime_helpers_and_narrowing();
+    test_a1_proposal_tool_registration();
+    test_a2_grants_rejected();
+    test_a2_trusted_fields_overwritten();
+    test_a3_unknown_tool_rejected();
+    test_a5_invalid_proposal_no_dispatch();
+    test_a6_node_gate_veto();
+    test_schema_parity();
+    test_a7_parse_proposal_has_caller();
 
     if (failures == 0) {
         std::cout << "execution_coordinator_test: all checks passed\n";

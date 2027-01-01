@@ -347,17 +347,14 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     // W10/W12: open the durable trace. Persistence failure FAILS CLOSED:
     // never execute unpersisted and never fall back to the legacy path.
     std::unique_ptr<Journal> journal;
-    Journal* journal_ptr = nullptr;
-    if (!opt_.journal_dir.empty()) {
-        const std::filesystem::path jdir =
-            std::filesystem::path(opt_.journal_dir) / vg.graph.task.id;
+    {
         std::string err;
-        journal = Journal::open(jdir, {}, &err);
-        if (!journal) {
+        journal = open_journal(vg.graph.task.id, err);
+        if (!opt_.journal_dir.empty() && !journal) {
             return fail_closed("execution journal could not be opened: " + err);
         }
-        journal_ptr = journal.get();
     }
+    Journal* journal_ptr = journal.get();
 
     // The artifact store is enrichment, not a gate: when it cannot be opened,
     // results still flow through the journal with their byte counts.
@@ -381,12 +378,55 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
     opt.external_cancel = opt_.external_cancel;
     opt.external_cancel2 = opt_.external_cancel2;
     opt.external_cancel3 = opt_.external_cancel3;
+    // The batch path gates every call top-level (pre_vetoed / veto_fn above),
+    // so it does not consult the per-node gate; only the proposal path does.
 
+    OperationExecutor exec = make_run_executor(vg, journal_ptr, store.get());
+
+    Scheduler sched(vg, journal_ptr, exec, opt);
+    sched.run();
+
+    // W12/W16: map the fabric results back to the call order. Cancelled nodes
+    // receive the exact legacy cancellation envelope so tape semantics match.
+    const auto& sched_results = sched.results();
+    const auto& sched_states = sched.node_states();
+    for (std::size_t i = 0; i < fabric_calls.size(); ++i) {
+        const std::size_t call_idx = allowed_idx[i];
+        if (i < sched_states.size() && sched_states[i] == NodeState::Cancelled) {
+            result.results[call_idx] = "[Tool execution cancelled — " + fabric_calls[i].name +
+                                       " was skipped due to user interrupt]";
+        } else if (i < sched_results.size() && sched_results[i].type == core::Json::Obj) {
+            // Check if there's a __raw__ field.
+            if (const auto* raw = core::json_get(sched_results[i], "__raw__"); raw && raw->type == core::Json::Str) {
+                result.results[call_idx] = raw->str;
+            } else {
+                result.results[call_idx] = core::json_dump(sched_results[i]);
+            }
+        } else {
+            // The node did not produce a result.
+            result.results[call_idx] = "{\"error\":\"node did not complete\"}";
+        }
+    }
+
+    result.handled = true;
+    return result;
+}
+
+// ---- W17 (Phase 1): shared run machinery + the proposal path ----
+
+std::unique_ptr<Journal> ExecutionCoordinator::open_journal(const std::string& task_id,
+                                                            std::string& err) const {
+    if (opt_.journal_dir.empty()) return nullptr;  // unpersisted mode
+    const std::filesystem::path jdir = std::filesystem::path(opt_.journal_dir) / task_id;
+    return Journal::open(jdir, {}, &err);
+}
+
+OperationExecutor ExecutionCoordinator::make_run_executor(ValidatedGraph& vg, Journal* journal_ptr,
+                                                          ArtifactStore* store) const {
     const ExecutionProfile proc_profile =
         required_process_profile(vg.graph.task.grants, opt_.process_profile);
-
-    OperationExecutor exec = [this, &store, &vg, journal_ptr,
-                              proc_profile](const OperationSpec& op) -> OperationOutcome {
+    return [this, store, &vg, journal_ptr,
+            proc_profile](const OperationSpec& op) -> OperationOutcome {
         OperationOutcome out;
         std::string raw;
 
@@ -460,34 +500,109 @@ CoordinationResult ExecutionCoordinator::run(const std::vector<core::ToolCall>& 
         }
         return out;
     };
+}
 
-    Scheduler sched(vg, journal_ptr, exec, opt);
-    sched.run();
+ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
+    ProposalOutcome out;
 
-    // W12/W16: map the fabric results back to the call order. Cancelled nodes
-    // receive the exact legacy cancellation envelope so tape semantics match.
-    const auto& sched_results = sched.results();
-    const auto& sched_states = sched.node_states();
-    for (std::size_t i = 0; i < fabric_calls.size(); ++i) {
-        const std::size_t call_idx = allowed_idx[i];
-        if (i < sched_states.size() && sched_states[i] == NodeState::Cancelled) {
-            result.results[call_idx] = "[Tool execution cancelled — " + fabric_calls[i].name +
-                                       " was skipped due to user interrupt]";
-        } else if (i < sched_results.size() && sched_results[i].type == core::Json::Obj) {
-            // Check if there's a __raw__ field.
-            if (const auto* raw = core::json_get(sched_results[i], "__raw__"); raw && raw->type == core::Json::Str) {
-                result.results[call_idx] = raw->str;
-            } else {
-                result.results[call_idx] = core::json_dump(sched_results[i]);
-            }
-        } else {
-            // The node did not produce a result.
-            result.results[call_idx] = "{\"error\":\"node did not complete\"}";
+    if (!opt_.enabled) {
+        out.error = "fabric disabled";
+        return out;
+    }
+    if (!registry_) {
+        out.error = "no registry";
+        return out;
+    }
+
+    // Step 1: parse the proposal. On any error nothing executes (I3: the
+    // proposal path never falls back to legacy execution).
+    std::vector<std::string> parse_errors;
+    ExecutionGraph graph = parse_proposal(proposal, parse_errors);
+    if (!parse_errors.empty()) {
+        std::string joined;
+        for (std::size_t i = 0; i < parse_errors.size(); ++i) {
+            if (i) joined += "; ";
+            joined += parse_errors[i];
+        }
+        out.error = "proposal rejected: " + joined;
+        core::logbook::emit(core::logbook::Level::Warn, "execution", "proposal.rejected",
+                            {{"why", core::logbook::S(joined)}});
+        return out;
+    }
+
+    // Step 2: overwrite the trusted fields runtime-side (I2). A model-supplied
+    // value is ignored; grants were already rejected by parse_proposal, so the
+    // task carries only the operator-configured grants.
+    graph.task.id = make_task_id("proposal");
+    graph.task.workspace = opt_.workspace;
+    graph.task.source_revision = opt_.source_revision;
+    graph.task.grants = opt_.grants;
+
+    // Step 3: validate. accept_graph resolves tools, scopes, grants, budgets.
+    // Failure fails closed: nothing executes.
+    Acceptance acc = accept_graph(graph, *registry_, now_ns(), opt_.grant_usage);
+    if (!acc.ok) {
+        out.error = "validation failed: " + acc.violations[0].code + ": " +
+                    acc.violations[0].message;
+        core::logbook::emit(core::logbook::Level::Warn, "execution", "proposal.rejected",
+                            {{"why", core::logbook::S(out.error)}});
+        return out;
+    }
+    ValidatedGraph vg = *acc.graph;
+    if (vg.graph.revision.empty()) vg.graph.revision = vg.digest;
+
+    // Step 4: open the durable trace. Persistence failure fails closed.
+    std::unique_ptr<Journal> journal;
+    {
+        std::string err;
+        journal = open_journal(vg.graph.task.id, err);
+        if (!opt_.journal_dir.empty() && !journal) {
+            out.error = "execution journal could not be opened: " + err;
+            return out;
+        }
+    }
+    Journal* journal_ptr = journal.get();
+    out.task_id = vg.graph.task.id;
+    if (!opt_.journal_dir.empty())
+        out.journal_dir = (std::filesystem::path(opt_.journal_dir) / vg.graph.task.id).string();
+
+    // The artifact store is enrichment, not a gate.
+    std::unique_ptr<ArtifactStore> store;
+    if (!opt_.artifact_dir.empty()) {
+        std::string err;
+        store = ArtifactStore::open(opt_.artifact_dir, &err);
+        if (!store) {
+            core::logbook::emit(core::logbook::Level::Warn, "execution", "artifact.open_failed",
+                                {{"why", core::logbook::S(err)}});
         }
     }
 
-    result.handled = true;
-    return result;
+    // Step 5: run the existing Scheduler. The per-node gate (the agent's
+    // ToolGate adapted to graph nodes) is consulted in authorize_node before
+    // every dispatch (Phase 1 §4.1 step 3).
+    ScheduleOptions opt;
+    opt.max_parallel = opt_.max_parallel;
+    opt.registry_generation = registry_->generation();
+    opt.gate = opt_.gate;
+    opt.grant_usage = opt_.grant_usage;
+    opt.external_cancel = opt_.external_cancel;
+    opt.external_cancel2 = opt_.external_cancel2;
+    opt.external_cancel3 = opt_.external_cancel3;
+    opt.node_gate = opt_.node_gate;
+
+    OperationExecutor exec = make_run_executor(vg, journal_ptr, store.get());
+
+    Scheduler sched(vg, journal_ptr, exec, opt);
+    const TaskState final_state = sched.run();
+
+    // Step 6: the structured verdict. Every field is runtime-side truth.
+    out.scheduled = true;
+    out.final_state = task_state_name(final_state);
+    const auto& states = sched.node_states();
+    for (std::size_t i = 0; i < states.size() && i < vg.graph.nodes.size(); ++i) {
+        out.node_verdicts.emplace_back(vg.graph.nodes[i].id, node_state_name(states[i]));
+    }
+    return out;
 }
 
 // ---- W16: shared runtime integration helpers ----
@@ -667,6 +782,132 @@ std::vector<CapabilityGrant> narrow_child_grants(
         child.push_back(std::move(cg));
     }
     return child;
+}
+
+// ---- W17 (Phase 1): the proposal tool ----
+
+tools::ToolEntry proposal_tool_entry() {
+    using dd::core::Json;
+    using dd::core::arr_push;
+    using dd::core::json_arr;
+    using dd::core::json_obj;
+    using dd::core::json_str;
+    using dd::core::obj_set;
+
+    // Parameter-schema helpers. The key set below is exactly
+    // proposal_accepted_keys() (validate.cpp); the schema-parity test asserts
+    // the two agree so the tool schema and parse_proposal cannot drift.
+    auto str_param = [](const std::string& desc) {
+        Json p = json_obj();
+        obj_set(p, "type", json_str("string"));
+        obj_set(p, "description", json_str(desc));
+        return p;
+    };
+    auto str_array_param = [](const std::string& desc) {
+        Json p = json_obj();
+        obj_set(p, "type", json_str("array"));
+        Json items = json_obj();
+        obj_set(items, "type", json_str("string"));
+        obj_set(p, "items", items);
+        obj_set(p, "description", json_str(desc));
+        return p;
+    };
+    auto budget_obj = []() {
+        Json b = json_obj();
+        obj_set(b, "type", json_str("object"));
+        Json props = json_obj();
+        for (const char* k : {"wall_ms", "max_output_bytes", "max_parallel", "max_retries"}) {
+            Json ip = json_obj();
+            obj_set(ip, "type", json_str("integer"));
+            obj_set(ip, "description", json_str(std::string("budget: ") + k));
+            obj_set(props, k, ip);
+        }
+        obj_set(b, "properties", props);
+        return b;
+    };
+
+    // task object (grants deliberately absent: rejected, I2)
+    Json task_props = json_obj();
+    obj_set(task_props, "id", str_param("task id; overwritten runtime-side (I2), any value ignored"));
+    obj_set(task_props, "workspace", str_param("workspace; overwritten runtime-side (I2)"));
+    obj_set(task_props, "requested_outcome", str_param("what success looks like"));
+    obj_set(task_props, "source_revision", str_param("source revision; overwritten runtime-side (I2)"));
+    obj_set(task_props, "constraints", str_array_param("constraints on the run"));
+    obj_set(task_props, "acceptance_criteria", str_array_param("task-level acceptance criteria (grammar-checked)"));
+    obj_set(task_props, "inputs", str_array_param("task inputs"));
+    obj_set(task_props, "budget", budget_obj());
+    Json task = json_obj();
+    obj_set(task, "type", json_str("object"));
+    obj_set(task, "properties", task_props);
+    Json task_req = json_arr();
+    arr_push(task_req, json_str("id"));
+    obj_set(task, "required", task_req);
+
+    // node object
+    Json node_props = json_obj();
+    obj_set(node_props, "id", str_param("node id"));
+    obj_set(node_props, "depends_on", str_array_param("node ids this depends on"));
+    obj_set(node_props, "tool", str_param("registered tool name"));
+    Json arguments = json_obj();
+    obj_set(arguments, "description", json_str("tool arguments (JSON object)"));
+    obj_set(node_props, "arguments", arguments);
+    obj_set(node_props, "inputs", str_array_param("node inputs"));
+    obj_set(node_props, "acceptance_checks", str_array_param("node-level acceptance checks"));
+    obj_set(node_props, "budget", budget_obj());
+    Json node = json_obj();
+    obj_set(node, "type", json_str("object"));
+    obj_set(node, "properties", node_props);
+    Json node_req = json_arr();
+    arr_push(node_req, json_str("id"));
+    arr_push(node_req, json_str("tool"));
+    obj_set(node, "required", node_req);
+
+    Json nodes = json_obj();
+    obj_set(nodes, "type", json_str("array"));
+    obj_set(nodes, "items", node);
+    obj_set(nodes, "description", json_str("the execution graph nodes"));
+
+    Json props = json_obj();
+    obj_set(props, "task", task);
+    obj_set(props, "nodes", nodes);
+    obj_set(props, "revision", str_param("graph revision (optional)"));
+
+    Json required = json_arr();
+    arr_push(required, json_str("task"));
+    arr_push(required, json_str("nodes"));
+
+    Json parameters = json_obj();
+    obj_set(parameters, "type", json_str("object"));
+    obj_set(parameters, "properties", props);
+    obj_set(parameters, "required", required);
+
+    Json schema = json_obj();
+    obj_set(schema, "description", json_str(
+        "Submit an execution graph to the execution fabric. The graph is validated, "
+        "authorized against the operator's grants, and run through the scheduler; the "
+        "result is a structured verdict (task id, final state, per-node verdicts). "
+        "Trusted fields (task.id, workspace, source_revision, grants) are set "
+        "runtime-side and any model-supplied value is ignored or rejected."));
+    obj_set(schema, "parameters", parameters);
+
+    tools::ToolEntry e;
+    e.name = kProposalToolName;
+    e.description = "Submit an execution graph to the execution fabric (internal).";
+    e.schema = schema;
+    // Defensive stub: the agent intercepts the call by name before registry
+    // dispatch (Agent::execute_tool_calls), so this handler never runs in
+    // production. It exists so the entry is well-formed.
+    e.handler = [](const Json&) {
+        return R"({"error":"internal: the proposal tool is intercepted before registry dispatch"})";
+    };
+    return e;
+}
+
+void register_proposal_tool(tools::ToolRegistry& reg, bool fabric_enabled) {
+    // A1: the tool is absent from the registry when the fabric is off, present
+    // when on. Both registration sites call this so the guard cannot drift.
+    if (!fabric_enabled) return;
+    reg.register_tool(proposal_tool_entry());
 }
 
 }  // namespace execution

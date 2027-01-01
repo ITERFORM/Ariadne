@@ -191,6 +191,10 @@ int main(int argc, char** argv) {
         dd::execution::parse_execution_profile(cfg.get_string("execution.fabric.process_profile"));
     agent.fabric_grants = dd::execution::parse_fabric_grants(
         cfg.get_list("execution.fabric.grants"), agent.fabric_workspace);
+    // W17 (Phase 1): the proposal tool is registered iff the fabric is enabled
+    // (A1). register_proposal_tool holds the guard so the two registration sites
+    // cannot drift.
+    dd::execution::register_proposal_tool(reg, agent.fabric_enabled);
 
     // the same ledger the TUI keeps: the plan rides the ephemeral prompt, not the tape
     dd::tools::TodoStore todos;

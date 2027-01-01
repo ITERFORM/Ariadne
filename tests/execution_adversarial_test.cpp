@@ -445,7 +445,9 @@ static void test_hostile_grants_and_symlink_attacks() {
         CHECK(writes == 0);
     }
 
-    // 4. Model proposal JSON carrying fake grants is stripped by parse_proposal().
+    // 4. Model proposal JSON carrying fake grants is rejected by parse_proposal()
+    //    (W17: explicit rejection, not a silent strip — the model cannot mint
+    //    its own capability authority).
     {
         const core::Json prop = core::json_parse_strict(R"({
             "task": {
@@ -462,10 +464,8 @@ static void test_hostile_grants_and_symlink_attacks() {
         })");
         std::vector<std::string> perrs;
         ExecutionGraph g = parse_proposal(prop, perrs);
-        CHECK(perrs.empty());
+        CHECK(!perrs.empty());
         CHECK(g.task.grants.empty());
-        Acceptance acc = accept_graph(g, reg);
-        CHECK(!acc.ok);
     }
 }
 

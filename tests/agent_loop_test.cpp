@@ -16,6 +16,7 @@
 #include "dd/core/json.hpp"
 #include "dd/tools/registry.hpp"
 #include "dd/tools/tool.hpp"
+#include "dd/execution/coordinator.hpp"
 
 using namespace dd;
 using dd::core::Json;
@@ -836,6 +837,163 @@ static int test_fabric_authority_and_gate() {
     return 0;
 }
 
+// W17 (Phase 1): the proposal tool is intercepted in execute_tool_calls,
+// before registry dispatch. A4: a valid proposal runs through the existing
+// scheduler and the single result carries the original call_id (I1). A5: a
+// malformed proposal returns an error verdict and never falls back to legacy
+// dispatch (I3).
+static int test_proposal_intercept() {
+    namespace fs = std::filesystem;
+    const char* env_tmp = std::getenv("DD_TEST_TMP");
+    std::error_code ec;
+    const fs::path ws =
+        fs::absolute(fs::path(env_tmp && *env_tmp ? env_tmp : "build/tmp") /
+                     ("agloop-w17-" + std::to_string(::getpid())),
+                     ec);
+    fs::create_directories(ws, ec);
+
+    // A write tool the proposal's node can run.
+    tools::ToolRegistry reg;
+    std::atomic<int> writes{0};
+    tools::ToolEntry e;
+    e.name = "fx_write";
+    e.contract = {tools::Effect::WriteFs, tools::Retry::Idempotent, tools::Parallel::PathScoped};
+    core::Json params = core::json_obj();
+    core::Json props = core::json_obj();
+    core::Json path = core::json_obj();
+    core::obj_set(path, "type", core::json_str("string"));
+    core::obj_set(props, "path", path);
+    core::obj_set(params, "type", core::json_str("object"));
+    core::obj_set(params, "properties", props);
+    core::Json required = core::json_arr();
+    core::arr_push(required, core::json_str("path"));
+    core::obj_set(params, "required", required);
+    core::Json schema = core::json_obj();
+    core::obj_set(schema, "description", core::json_str("d"));
+    core::obj_set(schema, "parameters", params);
+    e.schema = schema;
+    e.handler = [&](const Json&) { ++writes; return std::string("{\"ok\":true}"); };
+    reg.register_tool(e);
+
+    // Build a proposal in the shape parse_proposal() accepts: one node running
+    // `tool` with a "path" argument.
+    auto build_proposal = [](const std::string& tool, const std::string& path) {
+        core::Json task = core::json_obj();
+        core::obj_set(task, "id", core::json_str("model-task-id"));  // present but overwritten (I2)
+        core::obj_set(task, "requested_outcome", core::json_str("test outcome"));
+        core::Json crit = core::json_arr();
+        core::arr_push(crit, core::json_str("result:ok"));
+        core::obj_set(task, "acceptance_criteria", crit);
+        core::Json node = core::json_obj();
+        core::obj_set(node, "id", core::json_str("n0"));
+        core::obj_set(node, "tool", core::json_str(tool));
+        core::Json args = core::json_obj();
+        core::obj_set(args, "path", core::json_str(path));
+        core::obj_set(node, "arguments", args);
+        core::Json checks = core::json_arr();
+        core::arr_push(checks, core::json_str("result:ok"));
+        core::obj_set(node, "acceptance_checks", checks);
+        core::Json nodes = core::json_arr();
+        core::arr_push(nodes, node);
+        core::Json proposal = core::json_obj();
+        core::obj_set(proposal, "task", task);
+        core::obj_set(proposal, "nodes", nodes);
+        return core::json_dump(proposal);
+    };
+
+    // A4: a valid proposal executes; the single result carries the call_id.
+    {
+        struct ProposalLLM : agent::LLMClient {
+            std::string args;
+            int round = 0;
+            core::Message chat(const std::vector<core::Message>&, const core::Json&) override {
+                core::Message m;
+                m.role = "assistant";
+                if (round++ == 0) {
+                    m.tool_calls = {{"prop_call_1", execution::kProposalToolName, args}};
+                    return m;
+                }
+                m.content = "done";
+                m.finish_reason = "stop";
+                return m;
+            }
+        } llm;
+        llm.args = build_proposal("fx_write", (ws / "a.txt").string());
+
+        agent::Agent ag;
+        ag.registry = &reg;
+        ag.llm = &llm;
+        ag.tool_delay = 0.0;
+        ag.fabric_enabled = true;
+        ag.fabric_workspace = ws.string();
+        ag.fabric_source_revision = "rev123";
+        ag.fabric_grants = {execution::CapabilityGrant{"files.write", ws.string(), "operator", 0, 0}};
+
+        std::vector<std::string> results;
+        std::vector<std::string> call_ids;
+        ag.step_hook = [&](const core::Message& m) {
+            if (m.role == "tool") {
+                results.push_back(m.content);
+                call_ids.push_back(m.tool_call_id);
+            }
+        };
+        CHECK(ag.run("go") == "done");
+        CHECK(results.size() == 1);           // I1: exactly one result for the call
+        CHECK(call_ids.size() == 1);
+        CHECK(call_ids[0] == "prop_call_1");  // the original call_id is carried
+        CHECK(results[0].find("task_id") != std::string::npos);  // it ran
+        CHECK(writes == 1);
+    }
+
+    // A5: a malformed proposal (no nodes) returns an error verdict; the
+    // proposal path never falls back to legacy dispatch (I3).
+    {
+        struct BadProposalLLM : agent::LLMClient {
+            int round = 0;
+            core::Message chat(const std::vector<core::Message>&, const core::Json&) override {
+                core::Message m;
+                m.role = "assistant";
+                if (round++ == 0) {
+                    core::Json task = core::json_obj();
+                    core::obj_set(task, "id", core::json_str("model-task-id"));
+                    core::obj_set(task, "requested_outcome", core::json_str("x"));
+                    core::Json crit = core::json_arr();
+                    core::arr_push(crit, core::json_str("result:ok"));
+                    core::obj_set(task, "acceptance_criteria", crit);
+                    core::Json proposal = core::json_obj();
+                    core::obj_set(proposal, "task", task);
+                    core::obj_set(proposal, "nodes", core::json_arr());  // empty: malformed
+                    m.tool_calls = {{"prop_call_2", execution::kProposalToolName, core::json_dump(proposal)}};
+                    return m;
+                }
+                m.content = "done";
+                m.finish_reason = "stop";
+                return m;
+            }
+        } llm;
+
+        agent::Agent ag;
+        ag.registry = &reg;
+        ag.llm = &llm;
+        ag.tool_delay = 0.0;
+        ag.fabric_enabled = true;
+        ag.fabric_workspace = ws.string();
+        ag.fabric_source_revision = "rev123";
+        ag.fabric_grants = {execution::CapabilityGrant{"files.write", ws.string(), "operator", 0, 0}};
+
+        std::vector<std::string> results;
+        ag.step_hook = [&](const core::Message& m) {
+            if (m.role == "tool") results.push_back(m.content);
+        };
+        CHECK(ag.run("go") == "done");
+        CHECK(results.size() == 1);
+        CHECK(results[0].find("error") != std::string::npos);  // error verdict, not legacy
+    }
+
+    fs::remove_all(ws, ec);
+    return 0;
+}
+
 int main() {
     if (test_helpers()) return 1;
     if (test_run_loop()) return 1;
@@ -845,6 +1003,7 @@ int main() {
     if (test_gate()) return 1;
     if (test_steering()) return 1;
     if (test_fabric_authority_and_gate()) return 1;
+    if (test_proposal_intercept()) return 1;
     std::cout << "all agent-loop tests passed\n";
     return 0;
 }

@@ -35,7 +35,7 @@ already ships.
 ## 0.1 Hard constraints (operator-set, non-negotiable)
 
 1. **No new GPT model. No Responses API. No new agent framework. No second
-   agent loop.** `Agent::run_loop()` (`src/agent/agent.cpp:410`) is the only
+   agent loop.** `Agent::run_loop()` (`src/agent/agent.cpp:535`) is the only
    conversation loop. Everything in this plan hangs off it.
 2. **No `std::mutex`, `std::lock_guard`, `std::condition_variable`** in `src/`
    or `include/` (AGENTS.md invariant). Fixed-slot rings, atomics, `SnapCell`,
@@ -61,13 +61,13 @@ Each claim from the operator's draft, checked against source at `63cb367`:
 | 1 | `parse_proposal()` exists but has no caller | **TRUE** | Defined `src/execution/validate.cpp:313`, declared `include/dd/execution/validate.hpp:51`. The only other occurrence is the declaration. No caller anywhere in `src/`. |
 | 2 | `ExecutionCoordinator::build_graph()` builds graphs only from already-generated tool-call batches | **TRUE** | `src/execution/coordinator.cpp:107` takes `const std::vector<core::ToolCall>&`. It hard-codes `task.acceptance_criteria = {"all calls returned a result"}` (`:117`) and `node.acceptance_checks = {"result:ok"}` (`:167`). |
 | 3 | `TaskSpec::acceptance_criteria` are parsed and checked non-empty but never executed | **TRUE** | Parsed `src/execution/validate.cpp:341-342`; non-empty check `:468-469`. Only other reads: serialization (`src/execution/graph.cpp:203`) and the coordinator's hard-coded default. No executor exists. |
-| 4 | `Scheduler::run()` decides `Succeeded` from `committed == n` | **TRUE** | `src/execution/scheduler.cpp:778-779`. The task is walked through `TaskState::Verifying` (`:788`) but no task-level verification work happens there. |
+| 4 | `Scheduler::run()` decides `Succeeded` from `committed == n` | **TRUE** | `src/execution/scheduler.cpp:802-803`. The task is walked through `TaskState::Verifying` (`:812`) but no task-level verification work happens there. |
 | 5 | The Evolution Laboratory exists but is a CLI workflow (`cmd_lab()`) | **TRUE** | `src/laboratory/{runner,gate,records}.cpp` + `include/dd/laboratory/*.hpp`; wired via `cmd_lab()` at `src/cli_main.cpp:487` (dispatch `:641`). Journal already carries the W11 event types (`ExperimentProposed` … `RollbackPerformed`, `include/dd/execution/journal.hpp:71-76`). |
 
 Additional verified facts this plan builds on:
 
 - **Node-level acceptance checks already execute** (the draft omits this):
-  `src/execution/scheduler.cpp:363` runs `node.acceptance_checks`;
+  `src/execution/scheduler.cpp:387` runs `node.acceptance_checks`;
   `commit_gate()` in `src/execution/verifier.cpp:334`. `NodeState` already has
   `Verifying`/`Verified`/`Committed`/`Failed` (`include/dd/execution/graph.hpp:77-87`).
 - **`TaskSpec` already carries the trusted fields** as struct members:
@@ -81,7 +81,7 @@ Additional verified facts this plan builds on:
   (`:56-65`) — task-level verification has slots in the format already.
   `event_type_from_name` (`:81`) must know every new name.
 - **One-result-per-call invariant**: every call gets exactly one result
-  (`Agent::execute_tool_calls`, `src/agent/agent.cpp:121`; ADR §2). Preserved
+  (`Agent::execute_tool_calls`, `src/agent/agent.cpp:143`; ADR §2). Preserved
   by every phase below.
 - **The fabric seam exists**: `execute_tool_calls` tries the
   `ExecutionCoordinator` first when `fabric_enabled && registry`
@@ -120,7 +120,7 @@ Additional verified facts this plan builds on:
   `dd_learn_inspect_tests`, `dd_learn_ledger_tests` (+asan/tsan),
   `dd_learn_lifecycle_tests`, `dd_learn_overlay_tests`,
   `dd_learn_service_tests` (+asan/tsan), `dd_learn_soak_tests` (+asan/tsan).
-- **Build protocol** (`plan.md:1-21`, every wave, no exceptions): read the
+- **Build protocol** (plan.md, every wave, no exceptions): read the
   seam → change it → `make -j$(nproc) test` (green means the suite ran, not
   that it compiled) → run the thing that changed and look at its output →
   record the number in `docs/PARITY.md` and the claim in `README.md` → commit.
@@ -158,7 +158,7 @@ Additional verified facts this plan builds on:
 
 ## 3. Build protocol for the building harness
 
-Per `plan.md`, extended for this plan:
+Per plan.md, extended for this plan:
 
 1. Work the phases in order. Each phase is one commit; the phase is done at
    the commit, after its acceptance criteria pass.
@@ -200,7 +200,7 @@ New internal tool **`ariadne_submit_execution_graph`**:
   `ExecutionCoordinator::run_proposal(const core::Json& proposal, std::string& err)`
   (`src/execution/coordinator.cpp`). The registered handler may be a defensive
   stub returning an internal error, because dispatch never reaches it (below).
-- **Intercept**: in `Agent::execute_tool_calls` (`src/agent/agent.cpp:121`),
+- **Intercept**: in `Agent::execute_tool_calls` (`src/agent/agent.cpp:143`),
   before normal registry dispatch: if the call name is the proposal tool and
   fabric is enabled, route to `run_proposal` and fill `results[i]` with the
   outcome **carrying the original `call_id`** (I1). This is the operator's
@@ -227,7 +227,7 @@ New internal tool **`ariadne_submit_execution_graph`**:
    **`ToolGate` is consulted for every graph node** before that node executes
    (the gate today only sees top-level tool calls). Wire the gate into the
    coordinator's node-authorization step; a veto fails that node and journals
-   `AuthorizationRefused` (event type exists, `journal.hpp:50`).
+   `AuthorizationRefused` (event type exists, `include/dd/execution/journal.hpp:50`).
 4. The **existing** `Scheduler` runs the graph. No new scheduler, no new
    execution path.
 5. Result: a structured tool result — task id, final state, per-node
@@ -290,7 +290,7 @@ with `execution.fabric.enabled` on submits a trivial graph (e.g. a
 
 ### 5.1 Design
 
-Node-level checks already run (Befund: `scheduler.cpp:363`,
+Node-level checks already run (Befund: `scheduler.cpp:387`,
 `commit_gate` at `verifier.cpp:334`). The gap is **task-level**:
 `task.acceptance_criteria` are parsed and non-empty-checked but never executed
 (Befund 3), and `Succeeded` is decided from `committed == n` alone (Befund 4).
@@ -315,7 +315,7 @@ Node-level checks already run (Befund: `scheduler.cpp:363`,
   existing verifier module), not in the node executor. Task-level invariants
   are checked independently of the nodes that produced the results.
 - **Journaling**: use the existing `VerificationStarted` / `CheckPassed` /
-  `CheckFailed` event types (`journal.hpp:56-58`) for task-level checks, with
+  `CheckFailed` event types (`include/dd/execution/journal.hpp:56-58`) for task-level checks, with
   evidence (criterion text, verdict, node/journal references). `TaskTerminal`
   carries the final verdict (I4).
 - **Terminal states**: `Succeeded` only when every criterion passed. Failed
@@ -373,9 +373,9 @@ terminal state.
   the revision number and the graph digest (`graph_digest`,
   `include/dd/execution/graph.hpp:122`). New `EventType` appended following
   the existing naming convention (e.g. `GraphRevisionAccepted`);
-  `event_type_from_name` (`journal.hpp:81`) must know the name (I4).
+  `event_type_from_name` (`include/dd/execution/journal.hpp:81`) must know the name (I4).
 - **Reconstruction**: the journal's reconstruction section
-  (`journal.hpp:230`, "journal bytes back to task/node state") rebuilds
+  (`include/dd/execution/journal.hpp:230`, "journal bytes back to task/node state") rebuilds
   committed node state. On resume: committed nodes are reconstructed and
   **never re-executed** (side-effect safety); only Ready/Failed/new nodes are
   scheduled.
@@ -386,7 +386,7 @@ terminal state.
 - **Astra's feedback**: after each round the tool result (Phase 1) carries
   structured per-node results + evidence (verdicts, journal references,
   verification outcomes). The agent continues, corrects, or produces a new
-  sub-plan through the existing `run_loop()` (`src/agent/agent.cpp:410`).
+  sub-plan through the existing `run_loop()` (`src/agent/agent.cpp:535`).
   **No second loop**: loop count, `max_iterations` cap and tape behavior are
   unchanged (constraint 1).
 
@@ -509,17 +509,17 @@ the skills root in probation.
 ### 8.1 Design
 
 The laboratory exists (Befund 5) and the journal already carries the W11
-events (`ExperimentProposed` … `RollbackPerformed`, `journal.hpp:71-76`); the
+events (`ExperimentProposed` … `RollbackPerformed`, `include/dd/execution/journal.hpp:71-76`); the
 journal lives in home state outside candidate worktrees, so a candidate cannot
-append, rewrite or delete its own evidence (I11, comment at `journal.hpp:66-70`).
+append, rewrite or delete its own evidence (I11, comment at `include/dd/execution/journal.hpp:66-70`).
 The scorecard is a pure fold over journal bytes — keep that property.
 
 Extensions:
 
 1. **Hypothesis source**: derive hypotheses + measurable improvement metrics
    from verified bottlenecks — recurring failed criteria, slow/failing nodes,
-   failed verification patterns — read from the execution journal. New module
-   (e.g. `src/laboratory/hypotheses.cpp`) or an extension of `runner.cpp`.
+   failed verification patterns — read from the execution journal. A new
+   laboratory module, or an extension of `src/laboratory/runner.cpp`.
    A hypothesis must cite the journaled bottleneck (event seq).
 2. **Isolation**: experiments run in isolated git worktrees (the runner's
    existing `CandidateStarted` path: "candidate worktree created from a git
@@ -538,7 +538,7 @@ Extensions:
 
 1. Hypothesis derivation from journaled bottlenecks (journal fold →
    `ExperimentProposed`).
-2. Worktree-isolation audit/fix in `runner.cpp`.
+2. Worktree-isolation audit/fix in `src/laboratory/runner.cpp`.
 3. Before/after benchmark pair + scorecard comparison in `gate.cpp`.
 4. Gate: approval required for promotion; rollback path tested.
 5. Keep `cmd_lab()` working; the loop binding is additive (journal-fed
@@ -590,7 +590,7 @@ pattern, e.g. `dd_loop_e2e_probe`), docs.
      in source after the phases land.
    - `docs/LEARN.md`: the new ingestion path.
    - `docs/PARITY.md` + `README.md`: measured numbers and claims.
-   - `plan.md`: reference this plan as the next wave series (or fold the
+   - plan.md: reference this plan as the next wave series (or fold the
      phases in as waves if the operator prefers one ledger).
 3. **Final gate**: `make -j$(nproc) test` green (128+ binaries); doc audit;
    TSan/ASAN clean on the touched concurrency paths (journal, scheduler,

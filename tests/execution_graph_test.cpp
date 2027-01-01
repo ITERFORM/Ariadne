@@ -488,18 +488,15 @@ static void test_digest_determinism() {
 
 static void test_proposal_cannot_override() {
     ToolRegistry reg = make_registry();
-    // The proposal carries effect/retry/parallel/capability AND grants fields.
-    // The parser ignores all of them: a model cannot author contract metadata
-    // OR mint itself capability grants.
+    // The proposal carries effect/retry/parallel/capability fields. The parser
+    // ignores all of them: a model cannot author contract metadata. (Grants are
+    // a separate, stricter case — a proposal carrying task.grants is rejected
+    // outright; see the block below.)
     const core::Json proposal = mk_obj(
         {{"task",
           mk_obj({{"id", core::json_str("t1")},
                   {"acceptance_criteria", mk_arr({core::json_str("the thing is done")})},
                   {"capabilities", mk_arr({core::json_str("files.read")})},
-                  {"grants",
-                   mk_arr({mk_obj({{"capability", core::json_str("files.write")},
-                                   {"resource_scope", core::json_str("/home/alca/proj")},
-                                   {"issuer", core::json_str("operator")}})})},
                   {"budget",
                    mk_obj({{"wall_ms", core::json_num(60000)},
                            {"max_output_bytes", core::json_num(1048576)},
@@ -522,8 +519,8 @@ static void test_proposal_cannot_override() {
     ExecutionGraph g = parse_proposal(proposal, errors);
     CHECK(errors.empty());
     CHECK(g.nodes.size() == 1);
-    // W12: grants in the proposal JSON were stripped, so acceptance fails closed
-    // until a trusted policy authority attaches real grants.
+    // W12/W17: the proposal carried no grants, so acceptance fails closed until
+    // a trusted policy authority attaches real grants.
     CHECK(g.task.grants.empty());
     Acceptance ungranted = accept_graph(g, reg);
     CHECK(!ungranted.ok);
@@ -537,6 +534,29 @@ static void test_proposal_cannot_override() {
     CHECK(acc.graph->nodes[0].contract.retry == Retry::Idempotent);
     CHECK(acc.graph->nodes[0].required_capabilities.size() == 1);
     CHECK(acc.graph->nodes[0].required_capabilities[0] == "files.write");
+
+    // W17: a proposal that carries task.grants is rejected outright — the model
+    // cannot mint its own capability authority, and the rejection is explicit
+    // rather than a silent strip.
+    {
+        const core::Json with_grants = mk_obj(
+            {{"task",
+              mk_obj({{"id", core::json_str("t2")},
+                      {"acceptance_criteria", mk_arr({core::json_str("done")})},
+                      {"grants",
+                       mk_arr({mk_obj({{"capability", core::json_str("files.write")},
+                                       {"resource_scope", core::json_str("*")},
+                                       {"issuer", core::json_str("operator")}})})}})},
+             {"nodes",
+              mk_arr({mk_obj({{"id", core::json_str("n1")},
+                              {"tool", core::json_str("fx_write")},
+                              {"arguments", mk_obj({{"path", core::json_str("/x")}})},
+                              {"acceptance_checks", mk_arr({core::json_str("result:ok")})}})})}});
+        std::vector<std::string> gerr;
+        ExecutionGraph gg = parse_proposal(with_grants, gerr);
+        CHECK(!gerr.empty());
+        CHECK(gg.task.grants.empty());
+    }
 }
 
 static void test_parse_proposal_malformed() {
