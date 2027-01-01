@@ -6,6 +6,7 @@
 // side: priors and learned terms a catalogue folds in while it builds its next snapshot.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,11 @@ struct Event {
         Tripwire,         // a rule held a call (`uri` = rule://name)
         Stall,            // the stall trigger fired (`reason` = identical|blind)
         Shadow,           // a hit with matched >= 2 that missed the offer bar: the counterfactual
+        // W17 (Phase 4): verified task outcomes from the execution fabric.
+        // These carry a verification reference (journal seq + graph digest) and
+        // are the only task outcomes that may enter the learn pipeline.
+        TaskVerifiedSuccess,  // task reached Succeeded with all criteria passed
+        TaskVerifiedFailure,  // task reached a non-success terminal state
     };
     Type type = Type::Offered;
     uint64_t ts_ns = 0;                 // wall clock; ordering is by the sink's sequence, not this
@@ -40,6 +46,17 @@ struct Event {
     float score = 0, mass = 0;
     int matched = 0;
     CallRecord call;                    // Type::Calls
+    // W17 (Phase 4): task-verified outcome fields. Populated only for
+    // TaskVerifiedSuccess / TaskVerifiedFailure events.
+    struct TaskOutcome {
+        std::string task_id;            // the runtime task id
+        std::string journal_seq;        // the TaskTerminal event's seq
+        std::string graph_digest;       // the graph digest from the same event
+        std::vector<std::string> criteria;  // the acceptance criteria that were evaluated
+        bool all_passed = false;        // whether every criterion passed
+        std::string final_state;        // the terminal state name (Succeeded, Partial, Failed, ...)
+    };
+    std::optional<TaskOutcome> task;    // Type::TaskVerifiedSuccess / TaskVerifiedFailure
 };
 
 class EventSink {

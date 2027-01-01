@@ -131,6 +131,11 @@ void Observer::feed(const know::Event& e) {
         }
         case T::Rebase:
         case T::Shadow: break;   // the fold counts shadows; a rebase does not end a window
+        // W17 (Phase 4): task-verified outcomes do not create Exposures (they
+        // are not about cards being offered); the ingestion gate in the service
+        // records them as OutcomeRec with verification references.
+        case T::TaskVerifiedSuccess:
+        case T::TaskVerifiedFailure: break;
     }
 }
 

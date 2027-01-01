@@ -2,6 +2,7 @@
 // dd/learn/record.hpp — what the journal holds. The journal is the truth: every aggregate is a fold over these.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -13,6 +14,17 @@ namespace learn {
 
 enum class Outcome : uint8_t { Ignored, Opened, Helped, Failed, Vetoed };
 const char* outcome_name(Outcome o);
+
+// W17 (Phase 4): a verification reference ties a learned record to the durable
+// execution journal that proved the outcome. A record without one is rejected
+// at ingestion (constraint 6: unverified model claims never enter). The
+// reference is the journal seq + graph digest of the TaskTerminal event that
+// carries the verdict.
+struct VerificationRef {
+    std::string journal_seq;    // the TaskTerminal event's seq (or a digest of it)
+    std::string graph_digest;   // the graph digest from the same event
+    bool valid() const { return !journal_seq.empty() && !graph_digest.empty(); }
+};
 
 enum class State : uint8_t { Draft, Probation, Active, Dormant, Retired, Rejected };
 const char* state_name(State s);
@@ -29,6 +41,9 @@ struct OutcomeRec {
     std::vector<std::string> terms;      // the query terms of the exposure (Affinity candidates)
     uint32_t episode = 0;                // distinct-episode counter for the affinity promotion rule
     int64_t ts = 0;                      // unix seconds
+    // W17 (Phase 4): the verification reference for task-verified outcomes.
+    // Empty for legacy outcomes (router exposures); required for task outcomes.
+    std::optional<VerificationRef> verification;
 };
 
 // A lifecycle step for a learned skill.

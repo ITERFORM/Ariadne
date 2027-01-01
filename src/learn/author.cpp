@@ -100,6 +100,45 @@ std::string category_for(const std::vector<std::string>& bins) {
 
 std::optional<Draft> TemplateAuthor::author(const Detection& d) const {
     const Episode& ep = d.slice;
+    // W17 (Phase 4): task-verified outcomes produce failure-cause or strategy
+    // skills. The task_pattern detector fires when recurring task-verified
+    // outcome patterns are found in the ledger. The signature is the task URI
+    // (task:<task_id>), which identifies the pattern.
+    if (d.kind == "task_pattern") {
+        // The signature is the task URI. Extract the task id and create a
+        // skill draft that references the verified outcome.
+        const std::string task_uri = d.signature;
+        std::string task_id = task_uri;
+        if (task_uri.find("task:") == 0) task_id = task_uri.substr(5);
+
+        Draft out;
+        out.kind = "task_pattern";
+        out.category = "learned";  // task-verified skills go in the learned category
+        out.episode = ep.empty() ? std::string() : ep.digest();
+
+        // The skill name: "task-<task_id>-<hash>"
+        const std::string stem = slugify(know::terms_of(task_id), 2);
+        if (stem.empty()) return std::nullopt;
+        const std::string id = core::sha256_hex("task|" + task_uri).substr(0, 6);
+        out.name = "task-" + stem + "-" + id;
+        out.tags = {"task-verified", "learned"};
+
+        // The gist: a one-line summary of the verified outcome.
+        out.gist = know::utf8_head("Task-verified pattern: " + normalise(task_id, home_, 120), 200);
+
+        // The body: reference the verified outcome and the criteria.
+        std::string b = "# " + out.name + "\n\n";
+        b += "## Verified Outcome\n\n";
+        b += "Task `" + normalise(task_id, home_, 80) + "` produced a verified outcome.\n\n";
+        b += "## Evidence\n\n";
+        b += "This skill was distilled from task-verified outcomes in the execution journal.\n";
+        b += "The verification reference ties this skill to the durable trace that proved it.\n\n";
+        b += "_Distilled from verified task outcomes; check it still applies before relying on it._\n";
+        out.body = b;
+        out.digest = core::sha256_hex(out.name + "\n" + out.body).substr(0, 16);
+        return out;
+    }
+
     if (ep.steps.empty()) return std::nullopt;
     const auto bins = binaries_by_use(ep);
 

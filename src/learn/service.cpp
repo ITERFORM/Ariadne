@@ -1,5 +1,7 @@
 #include "dd/learn/service.hpp"
 
+#include "dd/learn/task_detector.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <ctime>
@@ -46,6 +48,10 @@ std::unique_ptr<LearnService> LearnService::start(ServiceOptions opt, std::strin
     auto pin = std::make_unique<Pinned>();
     s->pinned_ = pin.get();
     s->detectors_.push_back(std::move(pin));
+    // W17 (Phase 4): task-level detection. Looks for recurring task-verified
+    // outcome patterns in the ledger (recurring criterion failures or
+    // recurring verified-success patterns).
+    s->detectors_.push_back(std::make_unique<TaskPatternDetector>(s->ledger_.get()));
     Reviewer::Options ro;
     ro.home_dir = s->opt_.home_dir;
     ro.project_dir = s->opt_.project_dir;
@@ -115,6 +121,29 @@ void LearnService::handle(const know::Event& e) {
                 .failed = e.call.failed,
                 .ts = static_cast<int64_t>(e.ts_ns / 1000000000ull),
             }});
+        // W17 (Phase 4): task-verified outcomes enter the learn pipeline only
+        // with a verification reference (journal seq + graph digest). A record
+        // without one is rejected at ingestion (constraint 6: unverified model
+        // claims never enter). The reference ties the learned outcome to the
+        // durable execution journal that proved it.
+        else if (e.type == T::TaskVerifiedSuccess || e.type == T::TaskVerifiedFailure) {
+            if (!e.task || !e.task->journal_seq.empty() == false || e.task->graph_digest.empty()) {
+                // Rejected: no verification reference. Count it but do not record.
+                ++rejected_;
+            } else {
+                // Accepted: record as an OutcomeRec with the verification reference.
+                OutcomeRec rec;
+                rec.uri.kind = know::Kind::Skill;
+                rec.uri.id = "task:" + e.task->task_id;
+                rec.outcome = (e.type == T::TaskVerifiedSuccess) ? Outcome::Helped : Outcome::Failed;
+                rec.trigger = "task_verified";
+                rec.terms = e.task->criteria;
+                rec.ts = static_cast<int64_t>(e.ts_ns / 1000000000ull);
+                rec.verification = VerificationRef{e.task->journal_seq, e.task->graph_digest};
+                ledger_->record(Record{std::move(rec)});
+                ++outcomes_;
+            }
+        }
         observer_->feed(e);
     }
     if (opt_.author) {
