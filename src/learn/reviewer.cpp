@@ -161,6 +161,13 @@ Verdict Reviewer::review(const Draft& d) const {
     if (const auto p = find_private_path(all); !p.empty()) return no("private path: " + p);
     if (const auto i = find_instruction(all); !i.empty()) return no("instruction: " + i);
     if (const auto c = find_command(all); !c.empty()) return no("command: " + c);
+    if (d.kind == "task_failure" || d.kind == "task_strategy") {
+        for (const char* section : {"Prerequisites", "Decision rules", "Counterexamples",
+                                    "Recovery", "Regression tests"}) {
+            if (d.body.find(std::string("## ") + section + "\n\n") == std::string::npos)
+                return no(std::string("missing section: ") + section);
+        }
+    }
     if (d.kind == "long")
         if (const auto v = flow_value_problem(d.name); !v.empty()) return no(v);
 

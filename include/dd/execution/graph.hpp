@@ -61,6 +61,8 @@ struct NodeSpec {
     OperationSpec operation;
     ResourceBudget budget;
     std::vector<std::string> acceptance_checks;
+    bool verification = false;
+    std::string replaces;
 };
 
 struct ExecutionGraph {
@@ -72,6 +74,7 @@ struct ExecutionGraph {
     // journal under this id and skips them, so a committed side effect is
     // never re-run. Empty means a fresh run.
     std::string resume_task_id;
+    bool model_proposal = false;
 };
 
 // ---- states (masterplan §6.3) ----
@@ -125,6 +128,7 @@ bool task_transition_ok(TaskState from, TaskState to);
 std::string canonical_json(const ExecutionGraph& g);
 // The graph's stable identity: SHA-256 over the canonical bytes.
 std::string graph_digest(const ExecutionGraph& g);
+std::string node_digest(const NodeSpec& node);
 
 }  // namespace execution
 }  // namespace dd

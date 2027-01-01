@@ -37,19 +37,22 @@ bool tool_result_has_error(const core::Json& payload, std::string* why = nullptr
 // build_verifier: runs a build command in `workspace`, captures bounded
 // stdout/stderr, and checks exit code == 0.
 VerifyResult build_verifier(const std::string& workspace,
-                            const std::string& build_command);
+                            const std::string& build_command,
+                            ExecutionProfile profile = ExecutionProfile::Full);
 
 // test_verifier: runs a test command in `workspace`, captures bounded
 // stdout/stderr, and checks exit code == 0.
 VerifyResult test_verifier(const std::string& workspace,
-                           const std::string& test_command);
+                           const std::string& test_command,
+                            ExecutionProfile profile = ExecutionProfile::Full);
 
 // runtime_verifier: runs a runtime command in `workspace`, captures bounded
 // stdout/stderr, checks exit code == 0, and — when expected_pattern is
 // non-empty — requires captured output to contain expected_pattern.
 VerifyResult runtime_verifier(const std::string& workspace,
                               const std::string& runtime_command,
-                              const std::string& expected_pattern = "");
+                              const std::string& expected_pattern = "",
+                              ExecutionProfile profile = ExecutionProfile::Full);
 
 // invariant_verifier: evaluates a concrete postcondition predicate:
 //   - "file_exists:<path>" (relative paths resolve against workspace)
@@ -57,7 +60,8 @@ VerifyResult runtime_verifier(const std::string& workspace,
 //   - "value_in_range:<min>:<max>:<actual>"
 //   - "command_succeeds:<cmd>" (runs in workspace with captured output)
 VerifyResult invariant_verifier(const std::string& invariant,
-                                const std::string& workspace = "");
+                                const std::string& workspace = "",
+                                ExecutionProfile profile = ExecutionProfile::Full);
 
 // result_verifier: verifies structured tool result predicates:
 //   - "ok" (tool result exists and carries no error/ok=false/isError/non-zero exit)
@@ -80,7 +84,9 @@ VerifyResult result_verifier(const std::string& predicate,
 bool commit_gate(const std::vector<std::string>& acceptance_checks,
                 std::vector<std::string>& evidence,
                 const std::string& workspace = "",
-                const core::Json* tool_result = nullptr);
+                const core::Json* tool_result = nullptr,
+                ExecutionProfile profile = ExecutionProfile::Full,
+                bool proposal_checks = false);
 
 // ---- task-level acceptance criteria (W17 Phase 2) ----
 
@@ -103,7 +109,6 @@ struct TaskCriterion {
 //   "result:<node_id>:ok"
 //   "invariant:file_exists:<path>"
 //   "invariant:file_contains:<path>||<needle>"
-//   "invariant:value_in_range:<min>:<max>:<val>"
 // Anything else — build:/test:/runtime: commands, invariant:command_succeeds:,
 // or free prose — is rejected.
 bool parse_task_criterion(const std::string& criterion, TaskCriterion& out);

@@ -792,6 +792,35 @@ static void test_w13_crash_after_intent_reconstructs_needs_recovery() {
     CHECK(reopened != nullptr);
 }
 
+static void test_terminal_sync_failure_does_not_leave_success() {
+    const auto dir = fresh_dir("terminal-sync-failure");
+    JournalOptions options;
+    bool reject_sync = false;
+    options.sync_fn = [&](int fd) { return reject_sync ? EIO : (::fdatasync(fd) == 0 ? 0 : errno); };
+    auto journal = Journal::open(dir, options);
+    CHECK(journal != nullptr);
+    if (!journal) return;
+
+    JournalEvent event;
+    event.task_id = "terminal-fault";
+    event.type = EventType::TaskCreated;
+    event.payload = core::json_obj();
+    CHECK(journal->append_with(event, Durability::Sync).durable);
+    reject_sync = true;
+    event.type = EventType::TaskTerminal;
+    core::obj_set(event.payload, "state", core::json_str("succeeded"));
+    const auto write = journal->append_with(event, Durability::Sync);
+    CHECK(!write.durable);
+    CHECK(!write.appended);
+    CHECK(journal->last_seq() == 1);
+    bool terminal = false;
+    Journal::replay(dir, [&](const JournalEvent& replay) {
+        terminal = terminal || replay.type == EventType::TaskTerminal;
+    });
+    CHECK(!terminal);
+    reject_sync = false;
+}
+
 int main() {
     test_roundtrip();
     test_event_type_name_roundtrip();
@@ -803,6 +832,7 @@ int main() {
     test_chain_tamper_reorder();
     test_crc_fault_every_boundary();
     test_fsync_policy();
+    test_terminal_sync_failure_does_not_leave_success();
     test_rotation();
     test_reconstruct_states();
     test_artifact_store();

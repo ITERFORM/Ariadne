@@ -40,13 +40,24 @@ std::string bad_args_json(const core::Json& args, bool repaired) {
 std::string format_proposal_result(const execution::ProposalOutcome& out) {
     core::Json j = core::json_obj();
     if (!out.error.empty()) core::obj_set(j, "error", core::json_str(out.error));
+    else if (out.scheduled && out.final_state != "succeeded")
+        core::obj_set(j, "error", core::json_str("execution graph ended " + out.final_state));
+    core::obj_set(j, "ok", core::json_bool(out.final_state == "succeeded" && out.error.empty()));
     if (!out.task_id.empty()) core::obj_set(j, "task_id", core::json_str(out.task_id));
     if (!out.final_state.empty()) core::obj_set(j, "final_state", core::json_str(out.final_state));
     if (!out.journal_dir.empty()) core::obj_set(j, "journal_dir", core::json_str(out.journal_dir));
     core::obj_set(j, "scheduled", core::json_bool(out.scheduled));
+    if (out.terminal_seq)
+        core::obj_set(j, "terminal_seq", core::json_str(std::to_string(out.terminal_seq)));
+    if (!out.graph_digest.empty()) core::obj_set(j, "graph_digest", core::json_str(out.graph_digest));
     core::Json verdicts = core::json_arr();
-    for (const auto& nv : out.node_verdicts) {
+    for (std::size_t i = 0; i < out.node_verdicts.size(); ++i) {
+        const auto& nv = out.node_verdicts[i];
         core::Json v = core::json_obj();
+        if (out.node_sequences[i])
+            core::obj_set(v, "journal_seq", core::json_str(std::to_string(out.node_sequences[i])));
+        if (out.node_results[i].type != core::Json::Null)
+            core::obj_set(v, "result", out.node_results[i]);
         core::obj_set(v, "node", core::json_str(nv.first));
         core::obj_set(v, "state", core::json_str(nv.second));
         core::arr_push(verdicts, v);
@@ -395,6 +406,23 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
             execution::ProposalOutcome out = coordinator.run_proposal(args);
             durs[idx] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             results[idx] = format_proposal_result(out);
+            if (fabric_outcomes && out.terminal_seq && out.error.empty() &&
+                !out.task_verification.empty()) {
+                know::Event event;
+                const bool success = out.final_state == "succeeded";
+                event.type = success ? know::Event::Type::TaskVerifiedSuccess
+                                     : know::Event::Type::TaskVerifiedFailure;
+                event.ts_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                event.task.emplace();
+                event.task->task_id = out.task_id;
+                event.task->journal_dir = out.journal_dir;
+                event.task->journal_seq = std::to_string(out.terminal_seq);
+                event.task->graph_digest = out.graph_digest;
+                event.task->all_passed = success;
+                event.task->final_state = out.final_state;
+                fabric_outcomes->emit(std::move(event));
+            }
         }
     }
 

@@ -93,6 +93,14 @@ void Stats::apply(const Record& r) {
             default: break;
         }
     } else if (const auto* o = std::get_if<OutcomeRec>(&r)) {
+        if (o->trigger == "task_verified") {
+            if (o->verification && o->verification->valid()) {
+                auto& pattern = verified_patterns[o->uri.id];
+                pattern.task_ids.insert(o->verification->task_id);
+                if (pattern.facts.empty()) pattern.facts = o->terms;
+            }
+            return;
+        }
         now_hint = std::max(now_hint, o->ts);
         auto& c = card(*this, card_key(o->uri), o->ts);
         const double w = o->weight;

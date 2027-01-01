@@ -22,6 +22,7 @@
 #include "dd/laboratory/gate.hpp"
 #include "dd/laboratory/records.hpp"
 #include "dd/laboratory/runner.hpp"
+#include "dd/execution/sandbox.hpp"
 #include "dd/execution/artifact.hpp"
 #include "dd/execution/journal.hpp"
 #include "dd/tools/shell.hpp"
@@ -331,25 +332,32 @@ static void test_compare_verdicts() {
 }
 
 static void test_approval_gate() {
-    // Promotes: verdict within, acceptance check passes.
+    // A passing paired scorecard still needs separate explicit approval.
     {
-        const std::string root = journal_with_outcome(fresh_dir("gate-ok"), "exp-1", 10.0, true);
+        const std::string root = fresh_dir("gate-ok");
+        const auto candidate = fresh_dir("gate-candidate");
         std::string err;
         auto j = open_experiment_journal(root, "exp-1", &err);
         CHECK(j != nullptr);
         if (!j) return;
-        Corpus c = make_corpus(100.0, 3);
-        c.acceptance_checks = {"invariant:command_succeeds:true"};
-        auto g = approval_gate(*j, "exp-1", c, &err);
-        CHECK(err.empty());
-        CHECK(g.verdict == "within");
-        CHECK(g.promote_ok);
+        const Corpus corpus = make_corpus(100.0, 3);
+        CHECK(record_candidate_started(*j, "exp-1", {candidate, "HEAD", "commit"}, &err));
+        CommandOutcomeRecord observed;
+        observed.name = "b1";
+        observed.ok = true;
+        observed.wall_ms = 10.0;
+        CandidateFinishedRecord paired{"exp-1", {observed}, {observed}, corpus_digest(corpus)};
+        CHECK(record_candidate_finished(*j, "exp-1", paired, &err));
+        const auto held = approval_gate(*j, "exp-1", corpus, &err);
+        CHECK(held.verdict == "within");
+        CHECK(!held.promote_ok);
+        const auto approved = approval_gate(*j, "exp-1", corpus, &err, true);
+        CHECK(approved.promote_ok);
         ExperimentHistory h;
         CHECK(fold_experiment(root, "exp-1", h, &err));
-        CHECK(h.scored && h.scorecard_verdict == "within");
-        CHECK(h.promotion_decided && h.promoted && h.promotion_why.empty());
+        CHECK(h.promotion_decided && h.promoted);
     }
-    // Refused on a failing acceptance check, even though the scorecard is within.
+    // Refused without a matching paired measurement, even when an older scorecard is within.
     {
         const std::string root = journal_with_outcome(fresh_dir("gate-bad"), "exp-1", 10.0, true);
         std::string err;
@@ -363,7 +371,8 @@ static void test_approval_gate() {
         CHECK(g.verdict == "within");
         ExperimentHistory h;
         CHECK(fold_experiment(root, "exp-1", h, &err));
-        CHECK(h.promotion_decided && !h.promoted && h.promotion_why == "acceptance checks failed");
+        CHECK(h.promotion_decided && !h.promoted &&
+              h.promotion_why == "an isolated candidate and matching before/after measurements are required");
     }
     // Refused when the scorecard itself is not within: the checks never run.
     {
@@ -465,15 +474,16 @@ static void test_worktree_lifecycle() {
     CandidateRun cr;
     CHECK(runner.run_benchmarks("exp-lab1", c, cr, &err));
     CHECK(err.empty());
-    CHECK(cr.all_ok);
+    const bool sandbox_available = dd::execution::probe_host_isolation().supports(dd::execution::ExecutionProfile::Sandboxed);
+    CHECK(cr.all_ok == sandbox_available);
     CHECK(cr.outcomes.size() == 1);
     if (cr.outcomes.size() != 1) {
         std::cerr << "no outcome recorded — cannot continue lifecycle test\n";
         return;
     }
     CHECK(cr.outcomes[0].name == "echo");
-    CHECK(cr.outcomes[0].ok);
-    CHECK(cr.outcomes[0].exit_code == 0);
+    CHECK(cr.outcomes[0].ok == sandbox_available);
+    CHECK(cr.outcomes[0].refused == !sandbox_available);
     CHECK(cr.outcomes[0].wall_ms > 0.0);
     // The captured output lives in the artifact store; the record carries the hash.
     CHECK(ArtifactStore::valid_id(cr.outcomes[0].artifact_id));
@@ -482,7 +492,11 @@ static void test_worktree_lifecycle() {
     CHECK(fold_experiment(journals, "exp-lab1", h, &err));
     CHECK(h.started && h.finished);
     CHECK(h.git_ref == "HEAD");
-    CHECK(h.outcomes.size() == 1 && h.outcomes[0].name == "echo" && h.outcomes[0].ok);
+    CHECK(h.outcomes.size() == 1 && h.outcomes[0].name == "echo");
+    CHECK(h.baseline.size() == 1 && h.baseline[0].ok == sandbox_available);
+    CHECK(h.corpus_digest == corpus_digest(c));
+    std::ifstream original(repo + "/seed.txt");
+    CHECK(std::string((std::istreambuf_iterator<char>(original)), {}) == "seed\n");
     CHECK(h.outcomes[0].artifact_id == cr.outcomes[0].artifact_id);
     // The artifact reads back: the hash in the record is a proof of integrity.
     {
@@ -491,7 +505,8 @@ static void test_worktree_lifecycle() {
         if (store) {
             std::string got;
             CHECK(store->get(cr.outcomes[0].artifact_id, got));
-            CHECK(got == "hi");
+            if (sandbox_available) CHECK(got == "hi");
+            else CHECK(!got.empty());
         }
     }
 

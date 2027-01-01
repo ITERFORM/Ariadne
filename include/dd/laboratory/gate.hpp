@@ -18,7 +18,8 @@
 namespace dd::laboratory {
 
 struct GateResult {
-    bool promote_ok = false;              // true only when the approval gate passed
+    bool promote_ok = false;
+    bool rollback_required = false;              // true only when the approval gate passed
     std::string verdict;                  // "within" | "exceeded" | "no data" | "incomplete"
     std::vector<std::string> evidence;    // per-benchmark comparison lines
 };
@@ -40,12 +41,12 @@ GateResult compare_candidate(const std::filesystem::path& journal_root,
 // The approval gate: compares, journals ScorecardComputed, and — only when
 // the verdict is "within" — runs the corpus's acceptance checks through the
 // commit gate and journals the decision (PromotionDecided) with the evidence.
-// promote_ok is true only when every check passed. The caller (the lab CLI)
-// owns rollback: a failed gate leaves the candidate for inspection. The
-// experiment's journal is the open one the caller holds.
+// promote_ok requires passed checks and explicit approval. The caller acts on
+// rollback_required after releasing the experiment journal.
 GateResult approval_gate(dd::execution::Journal& journal,
                          const std::string& exp_id,
                          const Corpus& corpus,
-                         std::string* err);
+                         std::string* err,
+                         bool operator_approved = false);
 
 }  // namespace dd::laboratory

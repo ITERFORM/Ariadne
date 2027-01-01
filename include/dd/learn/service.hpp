@@ -48,6 +48,8 @@ struct ServiceOptions {
     Reviewer::SearchFn search;           // the catalogue, for the duplicate check
     std::function<void()> on_skill;      // a skill was written: ask the catalogue to refresh
     LedgerOptions ledger;
+    std::filesystem::path execution_journal_root;
+    std::filesystem::path lab_journal_root;
     std::function<int64_t()> clock;      // unix seconds; null: the wall clock (tests walk months)
     LifecycleParams lifecycle;
     std::shared_ptr<LearnOverlay> overlay;   // made before the catalogues' first refresh; null: the service makes one

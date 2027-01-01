@@ -1,10 +1,13 @@
 #include "dd/laboratory/runner.hpp"
 
 #include <cstddef>
+#include <algorithm>
 #include <string>
 #include <vector>
 
 #include "dd/core/json.hpp"
+#include "dd/core/sha256.hpp"
+#include "dd/execution/sandbox.hpp"
 #include "dd/execution/artifact.hpp"
 #include "dd/execution/telemetry.hpp"
 #include "dd/laboratory/records.hpp"
@@ -23,17 +26,64 @@ namespace {
 // runs under. Nothing here widens what the supervisor allows.
 constexpr std::size_t kLabMaxOutput = 4u * 1024u * 1024u;
 
-// An experiment id and a git ref both travel inside shell commands and
-// filesystem paths, so both are restricted to characters that cannot end a
-// quote or start a new word: letters, digits, dot, underscore, dash, slash.
-bool safe_component(const std::string& s) {
-    if (s.empty()) return false;
-    for (char c : s) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                        c == '.' || c == '_' || c == '-' || c == '/';
-        if (!ok) return false;
+namespace fs = std::filesystem;
+
+bool within(const fs::path& path, const fs::path& root) {
+    const auto mismatch = std::mismatch(root.begin(), root.end(), path.begin(), path.end());
+    return mismatch.first == root.end();
+}
+
+std::string quote(const std::string& value) {
+    std::string out = "'";
+    for (const char c : value) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out += "'";
+    return out;
+}
+
+bool git_command(const std::string& repo, const std::string& arguments, std::string* err,
+                 std::string* output = nullptr) {
+    const auto run = run_scoped(repo, "git " + arguments, 120000);
+    if (!run.ok) {
+        if (err) *err = "git: " + run.output;
+        return false;
+    }
+    if (output) {
+        *output = run.output;
+        while (!output->empty() && (output->back() == '\n' || output->back() == '\r'))
+            output->pop_back();
     }
     return true;
+}
+
+bool add_worktree(const std::string& repo, const fs::path& tree, const std::string& commit,
+                  std::string* err) {
+    if (!git_command(repo, "worktree add --detach --no-checkout -- " + quote(tree.string()) +
+                     " " + quote(commit), err))
+        return false;
+    if (git_command(tree.string(), "read-tree --reset -u HEAD", err)) return true;
+    git_command(repo, "worktree remove --force -- " + quote(tree.string()), nullptr);
+    return false;
+}
+
+bool isolated_layout(const fs::path& candidate, const fs::path& journals,
+                     const fs::path& repo, std::string* err) {
+    std::error_code ec;
+    const auto wc = fs::weakly_canonical(candidate, ec);
+    if (!ec) {
+        std::string top_level;
+        if (!git_command(repo.string(), "rev-parse --show-toplevel", err, &top_level)) return false;
+        const auto source = fs::canonical(top_level, ec);
+        if (!ec) {
+            const auto journal = fs::weakly_canonical(journals, ec);
+            if (!ec && !within(wc, source) && !within(source, wc) &&
+                !within(wc, journal) && !within(journal, wc)) return true;
+        }
+    }
+    if (err) *err = "worktree must be separate from the source repository and journal";
+    return false;
 }
 
 }  // namespace
@@ -140,7 +190,7 @@ ShellOutcome run_scoped(const std::string& dir, const std::string& command, long
         out.output = "run_scoped: dir and command must be non-empty";
         return out;
     }
-    std::string wrapped = "cd '" + dir + "' && " + command;
+    std::string wrapped = "cd " + quote(dir) + " && " + command;
     // The guard first, so a refusal is a refusal and not a failed run: the
     // candidate gets exactly the denylist a tool command gets, no widening.
     const std::string why = dd::tools::shell_danger(wrapped);
@@ -191,119 +241,122 @@ ShellOutcome run_scoped(const std::string& dir, const std::string& command, long
     return out;
 }
 
-bool WorktreeRunner::start_candidate(const std::string& exp_id, const std::string& git_ref, std::string* err) {
-    if (!safe_component(exp_id)) {
-        if (err) *err = "start_candidate: exp_id must be non-empty and free of shell-unsafe characters";
+std::string corpus_digest(const Corpus& corpus) {
+    Json data = core::json_arr();
+    core::arr_push(data, core::json_num(corpus.exceed_ratio));
+    for (const auto& bench : corpus.benchmarks) {
+        core::arr_push(data, core::json_str(bench.name));
+        core::arr_push(data, core::json_str(bench.command));
+    }
+    for (const auto& check : corpus.acceptance_checks) core::arr_push(data, core::json_str(check));
+    return core::sha256_hex(core::json_dump(data));
+}
+
+bool WorktreeRunner::start_candidate(const std::string& exp_id, const std::string& git_ref,
+                                     std::string* err) {
+    if (git_ref.empty()) {
+        if (err) *err = "a Git reference is required";
         return false;
     }
-    if (!safe_component(git_ref)) {
-        if (err) *err = "start_candidate: git_ref must be non-empty and free of shell-unsafe characters";
+    auto journal = open_experiment_journal(journal_root_, exp_id, err);
+    if (!journal) return false;
+    const auto wt = fs::absolute(worktrees_root_ / exp_id);
+    if (!isolated_layout(wt, journal_root_, repo_root_, err)) return false;
+    std::string commit;
+    if (!git_command(repo_root_, "rev-parse --verify --end-of-options " + quote(git_ref + "^{commit}"),
+                     err, &commit))
         return false;
-    }
-    std::error_code ec;
-    std::filesystem::create_directories(worktrees_root_, ec);
-    if (ec) {
-        if (err) *err = "worktrees_root create failed: " + ec.message();
-        return false;
-    }
-    std::filesystem::path wt = worktrees_root_ / exp_id;
-    if (std::filesystem::exists(wt, ec)) {
-        if (err) *err = "worktree already exists: " + wt.string();
-        return false;
-    }
-    // The worktree is cut detached, under the home state, outside the repo:
-    // the candidate never holds a handle on the journal or on main's tree.
-    ShellOutcome so = run_scoped(repo_root_, "git worktree add --detach '" + wt.string() + "' '" + git_ref + "'",
-                                 120000);
-    if (!so.ok) {
-        if (err) *err = "git worktree add failed: " + (so.output.empty() ? std::string("unknown") : so.output);
-        return false;
-    }
-    // Journal the candidate start — into the experiment's journal, outside the
-    // candidate's reach.
-    auto j = open_experiment_journal(journal_root_, exp_id, err);
-    if (!j) return false;
-    CandidateStartedRecord rec;
-    rec.worktree = wt.string();
-    rec.git_ref = git_ref;
-    if (!record_candidate_started(*j, exp_id, rec, err)) return false;
-    return true;
+    if (!add_worktree(repo_root_, wt, commit, err)) return false;
+    CandidateStartedRecord started{wt.string(), git_ref, commit};
+    if (record_candidate_started(*journal, exp_id, started, err)) return true;
+    git_command(repo_root_, "worktree remove --force -- " + quote(wt.string()), nullptr);
+    return false;
 }
 
 bool WorktreeRunner::run_benchmarks(const std::string& exp_id, const Corpus& corpus, CandidateRun& out,
                                     std::string* err) {
-    if (exp_id.empty()) {
-        if (err) *err = "run_benchmarks: exp_id is empty";
+    auto journal = open_experiment_journal(journal_root_, exp_id, err);
+    if (!journal) return false;
+    ExperimentHistory history;
+    if (!fold_experiment(journal_root_, exp_id, history, err)) return false;
+    const auto candidate = fs::absolute(worktrees_root_ / exp_id);
+    if (!history.started || history.rolled_back || fs::path(history.worktree) != candidate ||
+        !fs::is_directory(fs::symlink_status(candidate)) || corpus.benchmarks.empty()) {
+        if (err) *err = "benchmarks require a recorded candidate worktree and a nonempty corpus";
         return false;
     }
-    if (corpus.benchmarks.empty()) {
-        if (err) *err = "run_benchmarks: corpus has no benchmarks";
+    std::string baseline_commit = history.baseline_commit;
+    if (baseline_commit.empty() &&
+        !git_command(repo_root_, "rev-parse --verify --end-of-options " +
+                     quote(history.git_ref + "^{commit}"), err, &baseline_commit))
         return false;
-    }
-    std::filesystem::path wt = worktrees_root_ / exp_id;
-    if (!std::filesystem::is_directory(wt)) {
-        if (err) *err = "candidate worktree missing: " + wt.string();
+    const auto baseline = fs::absolute(worktrees_root_ / ".baseline" / exp_id);
+    if (!isolated_layout(candidate, journal_root_, repo_root_, err) ||
+        !isolated_layout(baseline, journal_root_, repo_root_, err)) return false;
+    if (fs::exists(baseline) &&
+        !git_command(repo_root_, "worktree remove --force -- " + quote(baseline.string()), err))
         return false;
-    }
-    auto j = open_experiment_journal(journal_root_, exp_id, err);
-    if (!j) return false;
-    // Captured outputs go to the artifact store, next to the journals, so a
-    // record carries only a hash reference (masterplan §7.4).
     auto store = ArtifactStore::open(journal_root_.parent_path() / "artifacts", err);
     if (!store) return false;
-    out = CandidateRun{};
-    out.exp_id = exp_id;
-    bool all_ok = true;
-    for (const auto& bench : corpus.benchmarks) {
-        ShellOutcome so = run_scoped(wt.string(), bench.command, 60000);
+    if (!add_worktree(repo_root_, baseline, baseline_commit, err)) return false;
+
+    const auto measure = [&](const fs::path& tree, const BenchmarkSpec& bench) {
+        execution::SandboxOptions options;
+        options.timeout_ms = 60000;
+        options.max_output_bytes = kLabMaxOutput;
+        const auto start = execution::mono_ns();
+        const auto run = execution::run_sandboxed(tree.string(), bench.command,
+                                                 execution::ExecutionProfile::Sandboxed, options);
         CommandOutcomeRecord rec;
         rec.name = bench.name;
-        rec.ok = so.ok;
-        rec.exit_code = so.exit_code;
-        rec.refused = so.refused;
-        rec.wall_ms = so.wall_ms;
-        rec.bytes = so.total_bytes;
+        rec.ok = run.ok && !run.output_truncated;
+        rec.refused = run.refused;
+        rec.exit_code = run.exit_code;
+        rec.wall_ms = static_cast<double>(execution::mono_ns() - start) / 1e6;
+        rec.bytes = run.output.size();
         ArtifactMeta meta;
         meta.media_type = "text/plain";
         meta.task_id = exp_id;
-        meta.locator = wt.string();
+        meta.locator = tree.string();
         meta.retention = "experiment";
-        ArtifactRecord arec;
-        if (store->put(so.output, meta, arec)) rec.artifact_id = arec.id;
-        // A store failure leaves the artifact id empty; the record still
-        // carries the exit status and the byte count, so the fold stays honest.
-        out.outcomes.push_back(rec);
-        if (!so.ok) all_ok = false;
+        ArtifactRecord artifact;
+        const std::string& evidence = run.error.empty() ? run.output : run.error;
+        if (store->put(evidence, meta, artifact)) rec.artifact_id = artifact.id;
+        return rec;
+    };
+
+    out = {};
+    out.exp_id = exp_id;
+    out.all_ok = true;
+    CandidateFinishedRecord finished;
+    finished.exp_id = exp_id;
+    finished.corpus_digest = corpus_digest(corpus);
+    for (const auto& benchmark : corpus.benchmarks) {
+        finished.baseline.push_back(measure(baseline, benchmark));
+        out.outcomes.push_back(measure(candidate, benchmark));
+        out.all_ok = out.all_ok && finished.baseline.back().ok && out.outcomes.back().ok;
     }
-    out.all_ok = all_ok;
-    CandidateFinishedRecord fin;
-    fin.exp_id = exp_id;
-    fin.outcomes = out.outcomes;
-    if (!record_candidate_finished(*j, exp_id, fin, err)) return false;
-    return true;
+    finished.outcomes = out.outcomes;
+    const bool journaled = record_candidate_finished(*journal, exp_id, finished, err);
+    const bool removed = git_command(repo_root_, "worktree remove --force -- " + quote(baseline.string()),
+                                     journaled ? err : nullptr);
+    return journaled && removed;
 }
 
 bool WorktreeRunner::remove_candidate(const std::string& exp_id, std::string* err) {
-    if (!safe_component(exp_id)) {
-        if (err) *err = "remove_candidate: exp_id must be non-empty and free of shell-unsafe characters";
-        return false;
-    }
-    std::filesystem::path wt = worktrees_root_ / exp_id;
-    if (std::filesystem::exists(wt)) {
-        ShellOutcome so = run_scoped(repo_root_, "git worktree remove --force '" + wt.string() + "'", 60000);
-        if (!so.ok) {
-            if (err) *err = "git worktree remove failed: " + (so.output.empty() ? std::string("unknown") : so.output);
+    auto journal = open_experiment_journal(journal_root_, exp_id, err);
+    if (!journal) return false;
+    const auto candidate = fs::absolute(worktrees_root_ / exp_id);
+    const auto baseline = fs::absolute(worktrees_root_ / ".baseline" / exp_id);
+    if (!isolated_layout(candidate, journal_root_, repo_root_, err) ||
+        !isolated_layout(baseline, journal_root_, repo_root_, err)) return false;
+    for (const auto& tree : {candidate, baseline}) {
+        if (fs::exists(tree) &&
+            !git_command(repo_root_, "worktree remove --force -- " + quote(tree.string()), err))
             return false;
-        }
     }
-    // The rollback is journaled even when the worktree was already gone: the
-    // record says the operation happened, and the journal is append-only.
-    auto j = open_experiment_journal(journal_root_, exp_id, err);
-    if (!j) return false;
-    RollbackPerformedRecord rec;
-    rec.worktree = wt.string();
-    if (!record_rollback_performed(*j, exp_id, rec, err)) return false;
-    return true;
+    RollbackPerformedRecord rollback{exp_id, candidate.string()};
+    return record_rollback_performed(*journal, exp_id, rollback, err);
 }
 
 }  // namespace dd::laboratory

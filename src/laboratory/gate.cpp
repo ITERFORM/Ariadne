@@ -1,6 +1,7 @@
 #include "dd/laboratory/gate.hpp"
 
 #include <cstdio>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,11 @@ GateResult compare_candidate(const std::filesystem::path& journal_root,
         res.verdict = "incomplete";
         return res;
     }
+    if (h.rolled_back || (!h.corpus_digest.empty() && h.corpus_digest != corpus_digest(corpus))) {
+        res.verdict = "incomplete";
+        res.evidence.push_back("candidate was rolled back or the corpus changed since measurement");
+        return res;
+    }
     bool any_missing = false, any_exceeded = false, any_nodata = false;
     for (const auto& bench : corpus.benchmarks) {
         const CommandOutcomeRecord* found = nullptr;
@@ -54,7 +60,24 @@ GateResult compare_candidate(const std::filesystem::path& journal_root,
                                    (found->refused ? ", refused" : "") + ")");
             continue;
         }
-        if (bench.baseline.samples == 0) {
+        auto baseline = bench.baseline;  // historical comparisons can still be displayed
+        if (!h.corpus_digest.empty()) {
+            const auto prior = std::find_if(h.baseline.begin(), h.baseline.end(),
+                [&](const CommandOutcomeRecord& row) { return row.name == bench.name; });
+            if (prior == h.baseline.end() || prior->refused || prior->wall_ms <= 0) {
+                any_nodata = true;
+                res.evidence.push_back(bench.name + ": missing or refused baseline measurement");
+                continue;
+            }
+            if (!prior->ok) {
+                res.evidence.push_back(bench.name + ": baseline failed and candidate passed");
+                continue;
+            }
+            baseline.p95_wall_ms = prior->wall_ms;
+            baseline.mean_result_bytes = static_cast<double>(prior->bytes);
+            baseline.samples = 1;
+        }
+        if (baseline.samples == 0) {
             any_nodata = true;
             res.evidence.push_back(bench.name + ": baseline has no samples");
             continue;
@@ -62,7 +85,7 @@ GateResult compare_candidate(const std::filesystem::path& journal_root,
         // CPU time is not measured by the supervisor's shell, so the cpu
         // dimension of the baseline is unused; wall time and result size are
         // the measured metrics.
-        auto cmp = dd::execution::compare_baseline(bench.baseline, found->wall_ms, 0.0,
+        auto cmp = dd::execution::compare_baseline(baseline, found->wall_ms, 0.0,
                                                    static_cast<double>(found->bytes), corpus.exceed_ratio);
         res.evidence.push_back(bench.name + ": wall_ratio=" + fmt_ratio(cmp.wall_ratio) +
                                " bytes_ratio=" + fmt_ratio(cmp.bytes_ratio) + " -> " + cmp.verdict);
@@ -78,7 +101,7 @@ GateResult compare_candidate(const std::filesystem::path& journal_root,
 GateResult approval_gate(dd::execution::Journal& journal,
                          const std::string& exp_id,
                          const Corpus& corpus,
-                         std::string* err) {
+                         std::string* err, bool operator_approved) {
     // The journal the caller holds is the experiment's own: open_experiment_
     // journal created it at <journal_root>/<exp_id>, so its parent is the root
     // the pure comparison folds from.
@@ -97,26 +120,38 @@ GateResult approval_gate(dd::execution::Journal& journal,
         return res;
     }
 
-    bool promote = (res.verdict == "within");
+    bool promote = false;
     std::vector<std::string> gate_evidence = res.evidence;
     std::string why;
-    if (promote) {
-        // The commit gate runs the corpus's acceptance checks in the main
-        // repo — independent evidence, the same adapters W8 built. An empty
-        // check list passes vacuously: the scorecard alone grounds the verdict.
-        std::vector<std::string> checks_ev;
-        if (!dd::execution::commit_gate(corpus.acceptance_checks, checks_ev)) {
-            promote = false;
-            why = "acceptance checks failed";
-        }
-        for (const auto& e : checks_ev) gate_evidence.push_back(e);
-    } else {
+    if (res.verdict != "within") {
         why = "scorecard verdict: " + res.verdict;
+        res.rollback_required = res.verdict == "exceeded";
+    } else {
+        ExperimentHistory history;
+        if (!fold_experiment(journal_root, exp_id, history, err) ||
+            history.corpus_digest != corpus_digest(corpus) || !history.started ||
+            !std::filesystem::is_directory(std::filesystem::symlink_status(history.worktree))) {
+            why = "an isolated candidate and matching before/after measurements are required";
+        } else {
+            std::vector<std::string> checks_ev;
+            const bool checks_passed = dd::execution::commit_gate(
+                corpus.acceptance_checks, checks_ev, history.worktree, nullptr,
+                dd::execution::ExecutionProfile::Sandboxed);
+            promote = checks_passed && operator_approved;
+            if (!checks_passed) {
+                res.rollback_required = true;
+                why = "acceptance checks failed";
+            } else if (!operator_approved) {
+                why = "explicit operator approval required";
+            }
+            for (const auto& e : checks_ev) gate_evidence.push_back(e);
+        }
     }
 
     PromotionDecidedRecord pd;
     pd.exp_id = exp_id;
     pd.promote = promote;
+    pd.operator_approved = operator_approved;
     pd.evidence = gate_evidence;
     pd.why = why;
     if (!record_promotion_decided(journal, exp_id, pd, err)) {
@@ -124,6 +159,8 @@ GateResult approval_gate(dd::execution::Journal& journal,
         return res;
     }
     res.promote_ok = promote;
+    res.evidence = std::move(gate_evidence);
+    if (!why.empty()) res.evidence.push_back(why);
     return res;
 }
 

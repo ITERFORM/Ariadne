@@ -10,6 +10,11 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <fcntl.h>
+#include <linux/openat2.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace dd {
 namespace execution {
@@ -41,6 +46,57 @@ std::filesystem::path resolve_against_workspace(const std::string& path_str,
     std::filesystem::path p(path_str);
     if (p.is_relative() && !workspace.empty()) return std::filesystem::path(workspace) / p;
     return p;
+}
+
+VerifyResult workspace_file_invariant(const std::string& invariant, const std::string& workspace) {
+    namespace fs = std::filesystem;
+    const auto kind_end = invariant.find(':');
+    if (kind_end == std::string::npos) return {false, "malformed invariant", "malformed invariant"};
+    const bool contains = invariant.starts_with("file_contains:");
+    const auto separator = contains ? invariant.find("||", kind_end + 1) : std::string::npos;
+    const auto fail = [](const std::string& why) { return VerifyResult{false, why, why}; };
+    if ((contains && (separator == std::string::npos || separator + 2 == invariant.size())) ||
+        (!contains && !invariant.starts_with("file_exists:")))
+        return fail("malformed file invariant");
+    fs::path path(invariant.substr(kind_end + 1, separator == std::string::npos
+                                                     ? separator : separator - kind_end - 1));
+    std::error_code ec;
+    const auto root = fs::absolute(workspace.empty() ? "." : workspace, ec).lexically_normal();
+    if (ec) return fail("workspace unavailable");
+    if (path.is_absolute()) path = path.lexically_relative(root);
+    if (path.empty() || path.native().find('\0') != std::string::npos)
+        return fail("invalid workspace file");
+    const int root_fd = ::open(root.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (root_fd < 0) return fail("workspace unavailable");
+    struct open_how how {};
+    how.flags = O_CLOEXEC | (contains ? O_RDONLY | O_NONBLOCK : O_PATH);
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+    const int fd = static_cast<int>(::syscall(SYS_openat2, root_fd, path.c_str(), &how, sizeof(how)));
+    ::close(root_fd);
+    if (fd < 0) return fail("workspace file missing or inaccessible: " + path.string());
+    struct stat status {};
+    if (::fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
+        ::close(fd);
+        return fail("verification requires a regular workspace file");
+    }
+
+    bool matched = !contains;
+    if (contains) {
+        const std::string needle = invariant.substr(separator + 2);
+        constexpr std::size_t limit = 4u << 20;
+        std::string buffer;
+        for (char chunk[4096]; buffer.size() < limit;) {
+            const auto count = ::read(fd, chunk, std::min(sizeof(chunk), limit - buffer.size()));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            const auto start = buffer.size() > needle.size() ? buffer.size() - needle.size() : 0;
+            buffer.append(chunk, static_cast<std::size_t>(count));
+            if (buffer.find(needle, start) != std::string::npos) { matched = true; break; }
+        }
+    }
+    ::close(fd);
+    if (matched) return {true, "verified workspace file: " + path.string(), {}};
+    return fail("pattern absent from first 4 MiB of workspace file: " + path.string());
 }
 
 bool parse_finite_double(const std::string& s, double& out) {
@@ -90,9 +146,9 @@ bool tool_result_has_error(const core::Json& payload, std::string* why) {
 }
 
 VerifyResult build_verifier(const std::string& workspace,
-                            const std::string& build_command) {
+                            const std::string& build_command, ExecutionProfile profile) {
     VerifyResult r;
-    const SandboxResult c = run_verifier_cmd(workspace, build_command);
+    const SandboxResult c = run_verifier_cmd(workspace, build_command, profile);
     if (!c.spawned) {
         r.reason = "build could not run: " + c.error;
         r.evidence = r.reason;
@@ -116,9 +172,9 @@ VerifyResult build_verifier(const std::string& workspace,
 }
 
 VerifyResult test_verifier(const std::string& workspace,
-                           const std::string& test_command) {
+                           const std::string& test_command, ExecutionProfile profile) {
     VerifyResult r;
-    const SandboxResult c = run_verifier_cmd(workspace, test_command);
+    const SandboxResult c = run_verifier_cmd(workspace, test_command, profile);
     if (!c.spawned) {
         r.reason = "test could not run: " + c.error;
         r.evidence = r.reason;
@@ -143,9 +199,9 @@ VerifyResult test_verifier(const std::string& workspace,
 
 VerifyResult runtime_verifier(const std::string& workspace,
                               const std::string& runtime_command,
-                              const std::string& expected_pattern) {
+                              const std::string& expected_pattern, ExecutionProfile profile) {
     VerifyResult r;
-    const SandboxResult c = run_verifier_cmd(workspace, runtime_command);
+    const SandboxResult c = run_verifier_cmd(workspace, runtime_command, profile);
     if (!c.spawned) {
         r.reason = "runtime command could not run: " + c.error;
         r.evidence = r.reason;
@@ -176,7 +232,8 @@ VerifyResult runtime_verifier(const std::string& workspace,
     return r;
 }
 
-VerifyResult invariant_verifier(const std::string& invariant, const std::string& workspace) {
+VerifyResult invariant_verifier(const std::string& invariant, const std::string& workspace,
+                                ExecutionProfile profile) {
     VerifyResult r;
 
     const auto colon = invariant.find(':');
@@ -233,7 +290,7 @@ VerifyResult invariant_verifier(const std::string& invariant, const std::string&
         r.evidence = r.ok ? ("value in range: " + arg) : ("value out of range: " + arg);
         if (!r.ok) r.reason = r.evidence;
     } else if (kind == "command_succeeds") {
-        const SandboxResult c = run_verifier_cmd(workspace, arg);
+        const SandboxResult c = run_verifier_cmd(workspace, arg, profile);
         if (!c.spawned) {
             r.reason = "command could not run: " + c.error;
             r.evidence = r.reason;
@@ -334,7 +391,7 @@ VerifyResult result_verifier(const std::string& predicate, const core::Json* too
 bool commit_gate(const std::vector<std::string>& acceptance_checks,
                  std::vector<std::string>& evidence,
                  const std::string& workspace,
-                 const core::Json* tool_result) {
+                 const core::Json* tool_result, ExecutionProfile profile, bool proposal_checks) {
     for (const auto& check : acceptance_checks) {
         const auto colon = check.find(':');
         if (colon == std::string::npos) {
@@ -346,19 +403,25 @@ bool commit_gate(const std::vector<std::string>& acceptance_checks,
         const std::string args = check.substr(colon + 1);
 
         VerifyResult r;
+        if (proposal_checks && adapter != "invariant" && !(adapter == "result" && args == "ok")) {
+            evidence.push_back("proposal acceptance check requires a shell-free predicate");
+            return false;
+        }
         if (adapter == "build") {
-            r = build_verifier(workspace, args);
+            r = build_verifier(workspace, args, profile);
         } else if (adapter == "test") {
-            r = test_verifier(workspace, args);
+            r = test_verifier(workspace, args, profile);
         } else if (adapter == "runtime") {
             const auto sep = args.find("||");
             if (sep != std::string::npos) {
-                r = runtime_verifier(workspace, args.substr(0, sep), args.substr(sep + 2));
+                r = runtime_verifier(workspace, args.substr(0, sep), args.substr(sep + 2), profile);
             } else {
-                r = runtime_verifier(workspace, args);
+                r = runtime_verifier(workspace, args, "", profile);
             }
         } else if (adapter == "invariant") {
-            r = invariant_verifier(args, workspace);
+            if (proposal_checks || (profile != ExecutionProfile::Full && args.starts_with("file_")))
+                r = workspace_file_invariant(args, workspace);
+            else r = invariant_verifier(args, workspace, profile);
         } else if (adapter == "result") {
             r = result_verifier(args, tool_result);
         } else {
@@ -399,8 +462,11 @@ bool parse_task_criterion(const std::string& criterion, TaskCriterion& out) {
     // runs a command and is therefore not a task criterion.
     if (criterion.rfind("invariant:", 0) == 0) {
         const std::string expr = criterion.substr(10);  // strlen("invariant:")
-        if (expr.rfind("file_exists:", 0) == 0 || expr.rfind("file_contains:", 0) == 0 ||
-            expr.rfind("value_in_range:", 0) == 0) {
+        const bool exists = expr.rfind("file_exists:", 0) == 0 && expr.size() > 12;
+        const auto sep = expr.find("||");
+        const bool contains = expr.rfind("file_contains:", 0) == 0 &&
+                              sep != std::string::npos && sep > 14 && sep + 2 < expr.size();
+        if (exists || contains) {
             out.kind = TaskCriterion::Kind::Invariant;
             out.invariant = expr;
             return true;
@@ -463,7 +529,7 @@ std::vector<TaskCriterionResult> verify_task_criteria(
                 break;
             }
             case TaskCriterion::Kind::Invariant: {
-                const VerifyResult r = invariant_verifier(c.invariant, workspace);
+                const VerifyResult r = workspace_file_invariant(c.invariant, workspace);
                 results.push_back(TaskCriterionResult{r.ok, r.evidence});
                 break;
             }

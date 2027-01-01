@@ -23,7 +23,10 @@ const char* outcome_name(Outcome o);
 struct VerificationRef {
     std::string journal_seq;    // the TaskTerminal event's seq (or a digest of it)
     std::string graph_digest;   // the graph digest from the same event
-    bool valid() const { return !journal_seq.empty() && !graph_digest.empty(); }
+    std::string task_id;
+    bool valid() const {
+        return !journal_seq.empty() && !graph_digest.empty() && !task_id.empty();
+    }
 };
 
 enum class State : uint8_t { Draft, Probation, Active, Dormant, Retired, Rejected };

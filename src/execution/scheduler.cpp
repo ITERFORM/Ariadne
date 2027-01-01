@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "dd/core/logbook.hpp"
+#include "dd/core/sha256.hpp"
 #include "dd/execution/graph.hpp"
 #include "dd/execution/telemetry.hpp"
 
@@ -116,7 +117,7 @@ bool Scheduler::deps_committed(std::size_t idx) const {
 
 bool Scheduler::journal_event(const std::string& node_id, EventType type,
                               const core::Json& payload, Durability durability,
-                              std::string* err) {
+                              std::string* err, std::uint64_t* seq) {
     if (!journal_) return true;
     JournalEvent ev;
     ev.task_id = graph_.graph.task.id;
@@ -139,7 +140,9 @@ bool Scheduler::journal_event(const std::string& node_id, EventType type,
                              {"durable", core::logbook::B(res.durable)},
                              {"why", core::logbook::S(why)}});
         if (err) *err = why;
+        if (persistence_error_.empty()) persistence_error_ = why;
     }
+    if (ok && seq) *seq = res.seq;
     return ok;
 }
 
@@ -345,6 +348,14 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
     if (!out.error.empty()) {
         core::obj_set(result_ev, "error", core::json_str(out.error));
     }
+    if (graph_.graph.model_proposal) {
+        core::Json summary = core::json_obj();
+        core::obj_set(summary, "ok", core::json_bool(tool_ok));
+        if (!out.error.empty()) core::obj_set(summary, "error", core::json_str(out.error));
+        if (!out.artifact_id.empty())
+            core::obj_set(summary, "artifact_id", core::json_str(out.artifact_id));
+        core::obj_set(result_ev, "result", summary);
+    }
     std::string jerr;
     if (!journal_event(nid, EventType::OperationResult, result_ev, dur, &jerr)) {
         mark_needs_recovery("operation_result", jerr);
@@ -421,7 +432,7 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
             }
         } else {
             vr.ok = commit_gate(node.acceptance_checks, ev_lines, graph_.graph.task.workspace,
-                                &out.result);
+                                &out.result, ExecutionProfile::Full, graph_.graph.model_proposal);
             if (!vr.ok) {
                 vr.reason = ev_lines.empty() ? "acceptance check failed" : ev_lines.back();
             }
@@ -453,7 +464,12 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
             core::obj_set(fail, "error", core::json_str("verification failed: " + vr.reason));
             core::obj_set(fail, "operation_id", core::json_str(oid));
             core::obj_set(fail, "verification_id", core::json_str(verification_id));
-            journal_event(nid, EventType::NodeFailed, fail, dur);
+            if (graph_.graph.model_proposal && out.dispatch == DispatchStatus::Failed &&
+            graph_.nodes[idx].contract.mutates()) {
+            core::obj_set(fail, "effect_uncertain", core::json_bool(true));
+            states_[idx] = NodeState::NeedsRecovery;
+        }
+        journal_event(nid, EventType::NodeFailed, fail, dur);
             core::Json err = core::json_obj();
             core::obj_set(err, "error", core::json_str("verification failed: " + vr.reason));
             if (out.result.type == core::Json::Obj) {
@@ -502,6 +518,11 @@ void Scheduler::advance_node(std::size_t idx, const OperationOutcome& out) {
                       core::json_str(dispatch_status_name(out.dispatch)));
         core::obj_set(fail, "tool_status",
                       core::json_str(tool_status_name(out.tool)));
+        if (graph_.graph.model_proposal && out.dispatch == DispatchStatus::Failed &&
+            graph_.nodes[idx].contract.mutates()) {
+            core::obj_set(fail, "effect_uncertain", core::json_bool(true));
+            states_[idx] = NodeState::NeedsRecovery;
+        }
         journal_event(nid, EventType::NodeFailed, fail, dur);
         if (out.result.type == core::Json::Obj) {
             results_[idx] = out.result;
@@ -666,6 +687,9 @@ TaskState Scheduler::run() {
         // is never re-run and dependents unblock immediately.
         if (opt_.pre_committed.count(graph_.graph.nodes[i].id)) {
             states_[i] = NodeState::Committed;
+            if (const auto it = opt_.prior_results.find(graph_.graph.nodes[i].id);
+                it != opt_.prior_results.end())
+                results_[i] = it->second;
         } else {
             states_[i] = graph_.graph.nodes[i].depends_on.empty() ? NodeState::Ready
                                                                   : NodeState::Blocked;
@@ -698,6 +722,24 @@ TaskState Scheduler::run() {
             core::arr_push(grants, g);
         }
         core::obj_set(gv, "grants", grants);
+        if (graph_.graph.model_proposal) {
+            core::obj_set(gv, "requested_outcome", core::json_str(graph_.graph.task.requested_outcome));
+            core::Json criteria = core::json_arr();
+            for (const auto& criterion : graph_.graph.task.acceptance_criteria)
+                core::arr_push(criteria, core::json_str(criterion));
+            core::obj_set(gv, "criteria", criteria);
+            core::Json definitions = core::json_obj();
+            for (const auto& node : graph_.graph.nodes) {
+                core::Json definition = core::json_obj();
+                core::obj_set(definition, "digest", core::json_str(node_digest(node)));
+                core::obj_set(definition, "ready", core::json_bool(node.depends_on.empty()));
+                core::obj_set(definition, "verification", core::json_bool(node.verification));
+                if (!node.replaces.empty())
+                    core::obj_set(definition, "replaces", core::json_str(node.replaces));
+                core::obj_set(definitions, node.id, definition);
+            }
+            core::obj_set(gv, "node_definitions", definitions);
+        }
         init_ok = journal_event("", EventType::GraphValidated, gv, Durability::Buffered, &init_err);
     }
     if (!init_ok) {
@@ -815,12 +857,27 @@ TaskState Scheduler::run() {
 
         std::vector<std::pair<std::string, bool>> node_commitment;
         node_commitment.reserve(n);
+        const auto replay = journal_ && graph_.graph.model_proposal ? reconstruct(journal_->dir())
+                                                                   : Reconstruction{};
+        const auto recorded = replay.tasks.find(graph_.graph.task.id);
         for (std::size_t i = 0; i < n; ++i) {
-            node_commitment.emplace_back(graph_.graph.nodes[i].id,
-                                         states_[i] == NodeState::Committed);
+            const auto& id = graph_.graph.nodes[i].id;
+            bool committed = states_[i] == NodeState::Committed;
+            if (journal_ && graph_.graph.model_proposal) {
+                if (!replay.clean || recorded == replay.tasks.end()) {
+                    all_criteria_passed = false;
+                    committed = false;
+                } else {
+                    const auto entry = recorded->second.nodes.find(id);
+                    committed = entry != recorded->second.nodes.end() &&
+                                entry->second.state == NodeState::Committed;
+                    if (committed != (states_[i] == NodeState::Committed)) all_criteria_passed = false;
+                }
+            }
+            node_commitment.emplace_back(id, committed);
         }
 
-        const std::string verification_id = graph_.graph.task.id + ":task-v";
+        const std::string verification_id = graph_.digest + ":task-v";
         core::Json vs = core::json_obj();
         core::obj_set(vs, "verification_id", core::json_str(verification_id));
         core::Json checks = core::json_arr();
@@ -854,16 +911,17 @@ TaskState Scheduler::run() {
             core::obj_set(outcome, "evidence", core::json_str(v.evidence));
             core::obj_set(outcome, "verifier", core::json_str("task_criteria"));
             core::obj_set(outcome, "ok", core::json_bool(v.ok));
-            task_verification_.push_back(outcome);
             const EventType type = v.ok ? EventType::CheckPassed : EventType::CheckFailed;
-            std::string eerr;
-            journal_event("", type, payload, Durability::Buffered, &eerr);
-            if (!v.ok) all_criteria_passed = false;
+            std::uint64_t seq = 0;
+            const bool recorded = journal_event("", type, payload, Durability::Buffered, nullptr, &seq);
+            if (seq) core::obj_set(outcome, "journal_seq", core::json_str(std::to_string(seq)));
+            task_verification_.push_back(std::move(outcome));
+            if (!v.ok || !recorded) all_criteria_passed = false;
         }
     }
 
     TaskState final_state;
-    if (needs_recovery > 0) {
+    if (needs_recovery > 0 || (!persistence_error_.empty() && committed > 0)) {
         final_state = TaskState::NeedsRecovery;
     } else if (cancel_requested()) {
         final_state = TaskState::Cancelled;
@@ -895,7 +953,32 @@ TaskState Scheduler::run() {
         core::arr_push(reasons, core::json_str(reason));
     }
     core::obj_set(terminal, "throttle_reasons", reasons);
-    journal_event("", EventType::TaskTerminal, terminal, Durability::Sync);
+    core::obj_set(terminal, "graph_digest", core::json_str(graph_.digest));
+    if (graph_.graph.model_proposal) {
+        core::Json shape = core::json_arr();
+        core::Json tools = core::json_arr();
+        std::map<std::string, std::size_t> positions;
+        for (std::size_t i = 0; i < n; ++i) positions.emplace(graph_.graph.nodes[i].id, i);
+        for (const auto& node : graph_.graph.nodes) {
+            core::Json step = core::json_obj();
+            core::obj_set(step, "tool", core::json_str(node.operation.tool));
+            core::obj_set(step, "verification", core::json_bool(node.verification));
+            std::vector<std::size_t> dependencies;
+            for (const auto& dependency : node.depends_on) dependencies.push_back(positions.at(dependency));
+            std::sort(dependencies.begin(), dependencies.end());
+            core::Json edges = core::json_arr();
+            for (const auto index : dependencies) core::arr_push(edges, core::json_num(index));
+            core::obj_set(step, "dependencies", edges);
+            core::arr_push(shape, step);
+            core::arr_push(tools, core::json_str(node.operation.tool));
+        }
+        core::obj_set(terminal, "task_shape", core::json_str(core::sha256_hex(core::json_dump(shape))));
+        core::obj_set(terminal, "tools", tools);
+    }
+    if (!journal_event("", EventType::TaskTerminal, terminal, Durability::Sync, nullptr,
+                       &terminal_seq_)) {
+        return task == TaskState::BlockedForOperator ? task : TaskState::NeedsRecovery;
+    }
 
     return task;
 }

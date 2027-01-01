@@ -151,9 +151,10 @@ std::string PromptComposer::harness_contract(const Harness& h) {
     if (h.autonomous_loop)
         s += "- Autonomous loop: you can participate in a closed plan→execute→verify→learn→laboratory loop through the execution fabric. "
              "Propose graphs with ariadne_submit_execution_graph; the fabric checks per-node capabilities and budgets, executes, "
-             "verifies task-level acceptance criteria, journals evidence, and ingests verified outcomes into the learning pipeline. "
-             "Journaled bottlenecks (CheckFailed, NodeFailed, non-Succeeded TaskTerminal) can be turned into falsifiable hypotheses "
-             "via dd::laboratory::hypothesis. The loop closes around what already ships — no new conversational machinery.\n";
+             "verifies task-level acceptance criteria and journals evidence. After a partial verdict, use the returned task ID "
+             "as resume_task_id and preserve committed nodes and the original acceptance criteria. "
+             "With learning enabled, verified outcomes can create probation skills and journaled lab hypotheses. "
+             "Lab promotion requires an operator decision.\n";
     s += "- The tape compresses the middle of a long conversation and keeps the plan when it rebases: a "
          "fact that must survive belongs in the plan (todo) or in memory, not in a sentence you hope is "
          "still there.\n";

@@ -313,6 +313,7 @@ bool grant_authorizes(const CapabilityGrant& grant, const std::string& capabilit
 
 ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::string>& errors) {
     ExecutionGraph g;
+    g.model_proposal = true;
     if (proposal.type != core::Json::Obj) {
         errors.push_back("proposal: root is not an object");
         return g;
@@ -323,8 +324,9 @@ ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::strin
         return g;
     }
     std::string s;
-    if (!as_str_field(obj_get(*task_v, "id"), s, "task.id", errors)) return g;
-    g.task.id = s;
+    if (const core::Json* id = obj_get(*task_v, "id")) {
+        if (!as_str_field(id, g.task.id, "task.id", errors)) return g;
+    }
     if (const core::Json* v = obj_get(*task_v, "workspace")) {
         if (!as_str_field(v, s, "task.workspace", errors)) return g;
         g.task.workspace = s;
@@ -449,6 +451,16 @@ ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::strin
                 node.budget.max_retries = static_cast<std::uint32_t>(ret);
             }
         }
+        if (const core::Json* v = obj_get(*nv, "verification")) {
+            if (v->type != core::Json::Bool) {
+                errors.push_back("nodes[].verification: not a boolean");
+                return g;
+            }
+            node.verification = v->b;
+        }
+        if (const core::Json* v = obj_get(*nv, "replaces")) {
+            if (!as_str_field(v, node.replaces, "nodes[].replaces", errors)) return g;
+        }
         g.nodes.push_back(node);
     }
 
@@ -478,13 +490,15 @@ ProposalKeys proposal_accepted_keys() {
     k.top_level = {"task", "nodes", "revision", "resume_task_id"};
     k.task = {"id", "workspace", "requested_outcome", "source_revision", "constraints",
               "acceptance_criteria", "inputs", "budget"};
-    k.node = {"id", "depends_on", "tool", "arguments", "inputs", "acceptance_checks", "budget"};
+    k.node = {"id", "depends_on", "tool", "arguments", "inputs", "acceptance_checks", "budget",
+              "verification", "replaces"};
     return k;
 }
 
 Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& registry,
                         std::uint64_t now_ns,
-                        const std::vector<std::uint64_t>* prior_grant_usage) {
+                        const std::vector<std::uint64_t>* prior_grant_usage,
+                        const std::set<std::string>& pre_committed) {
     Acceptance acc;
     std::vector<Violation>& V = acc.violations;
     auto bad = [&](const std::string& node, const std::string& code, const std::string& msg) {
@@ -682,10 +696,26 @@ Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& regi
         if (n.acceptance_checks.size() > kMaxChecksPerNode)
             bad(n.id, "too_many_acceptance_checks",
                 "acceptance checks exceed " + std::to_string(kMaxChecksPerNode));
-        for (const auto& c : n.acceptance_checks)
+        for (const auto& c : n.acceptance_checks) {
             if (c.size() > kMaxTextLen)
                 bad(n.id, "acceptance_check_oversize",
                     "acceptance check exceeds " + std::to_string(kMaxTextLen) + " bytes");
+            if (g.model_proposal && c != "result:ok") {
+                TaskCriterion check;
+                if (!parse_task_criterion(c, check) || check.kind != TaskCriterion::Kind::Invariant)
+                    bad(n.id, "node_check_not_in_grammar",
+                        "proposal node checks must use result:ok or a shell-free file invariant");
+            }
+        }
+        if (n.verification && !has_dependents.count(n.id)) {
+            const std::string criterion = "result:" + n.id + ":ok";
+            if (std::find(g.task.acceptance_criteria.begin(), g.task.acceptance_criteria.end(),
+                          criterion) == g.task.acceptance_criteria.end() &&
+                std::find(g.task.acceptance_criteria.begin(), g.task.acceptance_criteria.end(),
+                          "task:all_committed") == g.task.acceptance_criteria.end())
+                bad(n.id, "unused_verification", "verification node must feed a task criterion");
+        }
+        if (pre_committed.count(n.id)) continue;
 
         // tool resolution
         if (n.operation.tool.empty()) {
@@ -761,7 +791,8 @@ Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& regi
     if (edges_ok && g.nodes.size() <= kMaxNodes) {
         for (std::size_t i = 0; i < g.nodes.size(); ++i) {
             for (std::size_t j = i + 1; j < g.nodes.size(); ++j) {
-                if (reaches(adj, i, j) || reaches(adj, j, i)) continue;
+                if (pre_committed.count(g.nodes[i].id) || pre_committed.count(g.nodes[j].id) ||
+                    reaches(adj, i, j) || reaches(adj, j, i)) continue;
                 const ResolvedNode& a = resolved[i];
                 const ResolvedNode& b = resolved[j];
                 if (!a.contract.mutates() && !b.contract.mutates()) continue;

@@ -98,11 +98,11 @@ Asserted in `tests/ui_test.cpp` through `Scene::row_text`; seen live with
 
 ### Mid-turn steering — closed
 Input typed while a turn runs is folded into that turn instead of waiting for it to end. What was
-typed mid-turn lands in a `core::SlotRing<16>` (`src/dd_tui.cpp:2271`) and `Agent::steer_hook`
-(`src/dd_tui.cpp:2342`) claims it with `claim_all()` — the payloads it pinned, oldest stamp first, so a
+typed mid-turn lands in a `core::SlotRing<16>` (`src/dd_tui.cpp:2280`) and `Agent::steer_hook`
+(`src/dd_tui.cpp:2351`) claims it with `claim_all()` — the payloads it pinned, oldest stamp first, so a
 prompt typed earlier enters earlier however the slots wrapped. Overflow is held in a list the key handler
 owns alone, and once anything is held everything typed after it waits too. The
-loop calls at the tool-round boundary (`src/agent/agent.cpp:469-473`) — after the tool results are
+loop calls at the tool-round boundary (`src/agent/agent.cpp:731-747`) — after the tool results are
 appended, before the next request — and the prompts it returns ride as user messages.
 `TapeEngine::on_steering` (`src/context/engine.cpp:842`) stamps each one with `steered`, so the
 fold is a fact of the tape rather than a widget's guess: the prompt card carries
@@ -360,7 +360,7 @@ each step built, tested, then looked at:
    cards re-block only when it changes; render kernels and the scene feed stayed
    untouched.
 2. **Workflow contract.** `PromptComposer::workflow_contract()`, toggled by
-   `agent.contract`. `README.md:76-77` names it; its old "built-in tool
+   `agent.contract`. The configuration section in `README.md` names it; its old "built-in tool
    preamble" claim was drift — no such string ever existed.
 3. **Plan lifecycle.** `todo` registered in both binaries; the ledger rides the
    tape as numbered revisions — the first revision of an epoch is an ANCHOR and
@@ -454,30 +454,32 @@ because it is what makes verbose honest about a result, the second because a
 turn that cannot be redirected is a turn the operator cannot steer. The last
 wave closed the hand-off: no lock, no queue, no node per delta (see above).
 
-### W17 — the closed autonomous loop (2027-01)
+### W17 — the autonomous execution loop
 
-The loop closes around what already ships: planning → execution → verification → learning → laboratory.
+- `dd_execution_coordinator_tests` exercises runtime-owned fields, fail-closed
+  proposal validation, committed-node immutability, and refusal to resume an
+  operation with an uncertain side effect.
+- `dd_execution_journal_tests` exercises replay and a sync fault on the
+  terminal record. `dd_execution_scheduler_tests` exercises task predicates
+  and operation authorization.
+- `dd_learn_task_verified_tests` exercises verification reference persistence,
+  distinct-task support, and rejection of missing or forged journal references.
+- `dd_e2e_tests` drives two scripted tasks through the agent, each with a
+  failed first round and successful resume. It checks one original write
+  per task, the verified failure and success drafts in probation, and lab
+  proposals that cite the actual execution journal.
+- `dd_laboratory_tests` exercises the candidate and baseline worktrees,
+  approval gating, and rollback. On hosts that cannot enforce native
+  containment, the benchmark path is checked for refusal.
+A localhost model stub drove two headless runs. Both produced a durable
+`partial` verdict followed by `succeeded` under the same task ID. The
+learning service wrote two probation drafts across the two runs. The
+execution adversarial and learning service binaries passed their ASan/UBSan
+and TSan variants. The rebuilt lab CLI used those journals to publish
+hypotheses and removed a regressing candidate worktree while leaving the
+source checkout intact. The full gate passed all 135 test binaries. The
+documentation audit passed with 156 valid citations.
 
-**Phase 1 — fabric proposal tool (W17):** `ariadne_submit_execution_graph` proposes a graph through the
-internal tool interface; per-node capability + budget gate; registration; intercept; A1-A7 tests.
-
-**Phase 2 — task-level verification:** `task.acceptance_criteria` executes after nodes; evidence journaled;
-task reaches Succeeded only on full verification; A8-A13 tests.
-
-**Phase 3 — multi-round execution & replanning:** stable TaskRun; graph revisions; reconstruct committed
-nodes; `resume_task_id`; A14-A18 tests.
-
-**Phase 4 — verified learning:** ingest verified results; gate on verification reference; probation;
-no auto-promotion; A19-A21 tests.
-
-**Phase 5 — laboratory binding:** hypotheses from journaled bottlenecks (`dd::laboratory::hypothesis`);
-worktree experiments; scorecard gate; no auto-promotion; A25-A29 tests.
-
-**Phase 6 — end-to-end integration:** E2E probe proves the whole chain (A30); README/PARITY/plan updates.
-
-Proof: `make -j$(nproc) test`; `./build/dd_e2e_tests`; `./build/dd_laboratory_hypothesis_tests`.
-
-Next, in priority order, not promised: sub-agents.
 
 ## Verification
 

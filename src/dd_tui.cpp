@@ -1690,6 +1690,9 @@ int main(int argc, char** argv) {
         lo.dir = home.learn();
         lo.shared = true;   // share one central learn ledger across ALL Ariadne instances on this home
         lo.skills_root = home.skills();
+        lo.execution_journal_root = cfg.get_string("execution.fabric.journal_dir");
+        if (lo.execution_journal_root.empty()) lo.execution_journal_root = home.state() / "execution" / "journal";
+        lo.lab_journal_root = home.state() / "execution" / "lab" / "journals";
         lo.overlay = learn_overlay;
         lo.project_dir = std::filesystem::current_path().string();
         if (const char* h = std::getenv("HOME"); h && *h) lo.home_dir = h;
@@ -1830,7 +1833,7 @@ int main(int argc, char** argv) {
             h.delegate = reg.get_schema("delegate_task") != nullptr;
             h.background = reg.get_schema("job") != nullptr;
             h.desktop = reg.get_schema("desktop_snapshot") != nullptr;
-            h.autonomous_loop = reg.get_schema("ariadne_submit_execution_graph") != nullptr;
+            h.autonomous_loop = cfg.get_bool("execution.fabric.enabled");
             h.tools = reg.get_all_tool_names().size();
             h.slots = engine_slots_of(ep.info());
             h.fan = dd::tools::kDelegateMaxChildren;
@@ -1991,6 +1994,8 @@ int main(int argc, char** argv) {
         agent.fabric_workspace = std::filesystem::current_path(ec).string();
     }
     agent.fabric_source_revision = dd::execution::resolve_git_revision(agent.fabric_workspace);
+    if (agent.fabric_source_revision.empty())
+        agent.fabric_source_revision = cfg.get_string("execution.fabric.source_revision");
     agent.fabric_process_profile =
         dd::execution::parse_execution_profile(cfg.get_string("execution.fabric.process_profile"));
     agent.fabric_grants = dd::execution::parse_fabric_grants(
@@ -1999,6 +2004,7 @@ int main(int argc, char** argv) {
     // (A1). register_proposal_tool holds the guard so the two registration sites
     // cannot drift.
     dd::execution::register_proposal_tool(reg, agent.fabric_enabled);
+    if (learner) agent.fabric_outcomes = learner->sink();
 
     // The first line of every run, and the one a later reading needs to make sense of the rest:
     // what this process is, where its home is, which model it speaks to, what it was given to work

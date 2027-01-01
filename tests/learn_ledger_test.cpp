@@ -275,13 +275,15 @@ static void test_codec() {
         chk(decode_stats(kStatsVersion + 1, bytes, b) == Decode::Newer, "stats newer");
         // v1 stats: no calls section at all; it decodes with an empty calls map
         {
-            Stats plain;   // nothing folded: the v2 body ends with the single zero count byte of the calls section
-            const std::string v2 = encode_stats(plain);
-            const std::string v1 = v2.substr(0, v2.size() - 1);
+            Stats plain;
+            const std::string v3 = encode_stats(plain);
+            const std::string v2 = v3.substr(0, v3.size() - 1);  // no verified patterns
+            const std::string v1 = v2.substr(0, v2.size() - 1);  // no call rhythm
             Stats back;
             chk(decode_stats(1, v1, back) == Decode::Ok, "v1 stats decode");
             chk(back.calls.empty(), "v1 stats have no calls");
-            chk(decode_stats(kStatsVersion, v2, back) == Decode::Ok && back.calls.empty(), "v2 stats without calls decode");
+            chk(decode_stats(2, v2, back) == Decode::Ok && back.verified_patterns.empty(), "v2 stats decode");
+            chk(decode_stats(kStatsVersion, v3, back) == Decode::Ok, "v3 empty stats decode");
         }
         bool any = false;
         for (size_t n = 0; n < bytes.size(); n += 7) any |= decode_stats(kStatsVersion, std::string_view(bytes).substr(0, n), b) == Decode::Ok;

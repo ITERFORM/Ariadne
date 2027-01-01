@@ -390,6 +390,10 @@ std::unique_ptr<Journal> Journal::open(const fs::path& dir, JournalOptions opt, 
         bool clean = true;
         const std::size_t good = scan_segment(bytes, [](const JournalEvent&) {}, chain, &clean, scan);
         if (clean) continue;
+        if (!j->opt_.repair_torn_tail) {
+            if (err) *err = "cannot resume a journal with a damaged segment: " + p.string();
+            return nullptr;
+        }
         ++j->c_.bad_segments;
         if (i + 1 == segs.size()) {  // the active segment: truncate to its last good record
             if (::truncate(p.c_str(), static_cast<off_t>(good)) != 0) {
@@ -490,6 +494,7 @@ AppendResult Journal::append_with(JournalEvent& ev, Durability durability) {
         return res;
     }
 
+    const auto pending_before = unsynced_;
     active_bytes_ += frame.size();
     if (unsynced_++ == 0) first_unsynced_ = std::chrono::steady_clock::now();
     ++c_.appended;
@@ -505,6 +510,17 @@ AppendResult Journal::append_with(JournalEvent& ev, Durability durability) {
         } else {
             res.durable = false;
             res.error = sync_err;
+            // A terminal success that could not be synced must not be replayed as
+            // acknowledged success. Drop only the frame written by this call.
+            if (ev.type == EventType::TaskTerminal &&
+                ::ftruncate(fd_, static_cast<off_t>(active_bytes_ - frame.size())) == 0) {
+                active_bytes_ -= frame.size();
+                unsynced_ = pending_before;
+                next_seq_.store(seq, std::memory_order_relaxed);
+                last_digest_ = ev.prev_digest;
+                res.appended = false;
+                res.seq = 0;
+            }
         }
         return res;
     }
@@ -575,7 +591,10 @@ ReplayInfo Journal::replay(const fs::path& dir, const EventFn& fn) {
     ChainState chain;
     std::string bytes;
     for (const std::uint64_t idx : segments(dir)) {
-        if (!fsx::read_file(segment_path(dir, idx), bytes)) continue;
+        if (!fsx::read_file(segment_path(dir, idx), bytes)) {
+            ++info.bad_segments;
+            break;
+        }
         bool clean = true;
         scan_segment(bytes, fn, chain, &clean, info);
         if (!clean) ++info.bad_segments;
@@ -594,6 +613,7 @@ namespace {
 bool node_state_for(EventType t, NodeState& out) {
     switch (t) {
         case EventType::NodeAuthorized: out = NodeState::Authorized; return true;
+        case EventType::AuthorizationRefused: out = NodeState::BlockedForOperator; return true;
         case EventType::OperationIntent: out = NodeState::Running; return true;
         case EventType::ProcessStarted: out = NodeState::Running; return true;
         case EventType::OperationResult: out = NodeState::ResultRecorded; return true;
@@ -640,10 +660,45 @@ void apply_event(TaskRecord& t, const JournalEvent& ev) {
         case EventType::TaskCreated:
             t.task_state = TaskState::Proposed;
             return;
-        case EventType::GraphValidated:
+        case EventType::GraphRevisionAccepted:
+            if (const auto* v = jget(ev.payload, "revision_number");
+                v && v->type == core::Json::Num && v->num >= 0 && v->num < 0xffffffffu)
+                t.next_revision = static_cast<std::uint64_t>(v->num) + 1;
+            return;
+        case EventType::GraphValidated: {
             t.revision = ev.graph_revision;
+            if (const auto* v = jget(ev.payload, "workspace"); v && v->type == core::Json::Str)
+                t.workspace = v->str;
+            if (const auto* v = jget(ev.payload, "source_revision"); v && v->type == core::Json::Str)
+                t.source_revision = v->str;
+            if (const auto* v = jget(ev.payload, "requested_outcome"); v && v->type == core::Json::Str)
+                t.requested_outcome = v->str;
+            if (const auto* v = jget(ev.payload, "criteria"); v && v->type == core::Json::Arr) {
+                t.acceptance_criteria.clear();
+                for (const auto& criterion : v->arr)
+                    if (criterion && criterion->type == core::Json::Str)
+                        t.acceptance_criteria.push_back(criterion->str);
+            }
+            if (const auto* v = jget(ev.payload, "node_definitions"); v && v->type == core::Json::Obj) {
+                std::map<std::string, NodeRecord> active;
+                for (const auto& [id, def] : v->obj) {
+                    const auto previous = t.nodes.find(id);
+                    auto& node = active[id];
+                    if (previous != t.nodes.end() && previous->second.state == NodeState::Committed) {
+                        node = previous->second;
+                    } else {
+                        const auto* digest = jget(*def, "digest");
+                        if (digest && digest->type == core::Json::Str) node.definition_digest = digest->str;
+                        const auto* ready = jget(*def, "ready");
+                        node.state = ready && ready->b ? NodeState::Ready : NodeState::Blocked;
+                        node.last_seq = ev.seq;
+                    }
+                }
+                t.nodes = std::move(active);
+            }
             if (task_transition_ok(t.task_state, TaskState::Validated)) t.task_state = TaskState::Validated;
             return;
+        }
         case EventType::TaskTerminal: {
             // The terminal state the executor reached, when the record names it.
             const core::Json* s = jget(ev.payload, "state");
@@ -675,11 +730,19 @@ void apply_event(TaskRecord& t, const JournalEvent& ev) {
             break;
     }
     NodeState want;
-    if (!node_state_for(ev.type, want)) return;
     if (ev.node_id.empty()) return;
+    if (!node_state_for(ev.type, want)) return;
     NodeRecord& n = t.nodes[ev.node_id];
     n.last_seq = ev.seq;
     n.state = want;
+    if (ev.type == EventType::OperationResult) {
+        if (const auto* result = jget(ev.payload, "result")) n.result = *result;
+    }
+    if (const auto* uncertain = jget(ev.payload, "effect_uncertain");
+        uncertain && uncertain->type == core::Json::Bool && uncertain->b) {
+        n.effect_uncertain = true;
+        n.state = NodeState::NeedsRecovery;
+    }
 }
 
 }  // namespace
@@ -688,7 +751,8 @@ Reconstruction reconstruct(const fs::path& dir) {
     Reconstruction r;
     std::vector<JournalEvent> events;
     r.info = Journal::replay(dir, [&](const JournalEvent& ev) { events.push_back(ev); });
-    r.clean = r.info.bad_segments == 0;
+    r.clean = r.info.bad_segments == 0 && r.info.chain_broken == 0 &&
+              r.info.undecodable == 0 && r.info.newer == 0;
 
     for (const auto& ev : events) {
         TaskRecord& t = r.tasks[ev.task_id];
@@ -715,6 +779,56 @@ Reconstruction reconstruct(const fs::path& dir) {
         }
     }
     return r;
+}
+
+std::optional<VerifiedRound> verified_round(const fs::path& dir, const std::string& task_id,
+                                             std::uint64_t terminal_seq) {
+    if (!terminal_seq || dir.filename() != task_id) return std::nullopt;
+    VerifiedRound round;
+    std::string verification_id;
+    std::vector<std::string> observed;
+    bool valid = false;
+    const auto replay = Journal::replay(dir, [&](const JournalEvent& ev) {
+        if (ev.task_id != task_id || ev.seq > terminal_seq || !ev.node_id.empty()) return;
+        const auto text = [&](const char* key) {
+            const auto* v = jget(ev.payload, key);
+            return v && v->type == core::Json::Str ? v->str : std::string{};
+        };
+        if (ev.type == EventType::TaskCreated) {
+            round = {};
+            verification_id.clear();
+            observed.clear();
+        } else if (ev.type == EventType::VerificationStarted && text("verifier") == "task_criteria") {
+            verification_id = text("verification_id");
+            const auto* checks = jget(ev.payload, "checks");
+            if (checks && checks->type == core::Json::Arr) {
+                for (const auto& c : checks->arr)
+                    if (c && c->type == core::Json::Str) round.criteria.push_back(c->str);
+            }
+        } else if ((ev.type == EventType::CheckPassed || ev.type == EventType::CheckFailed) &&
+                   !verification_id.empty() && text("verification_id") == verification_id) {
+            observed.push_back(text("criterion"));
+            if (ev.type == EventType::CheckFailed) round.failed_criteria.push_back(observed.back());
+        } else if (ev.seq == terminal_seq && ev.type == EventType::TaskTerminal) {
+            round.state = text("state");
+            round.graph_digest = text("graph_digest");
+            round.task_shape = text("task_shape");
+            const auto* tools = jget(ev.payload, "tools");
+            if (tools && tools->type == core::Json::Arr) {
+                for (const auto& tool : tools->arr)
+                    if (tool && tool->type == core::Json::Str) round.tools.push_back(tool->str);
+            }
+            valid = !round.criteria.empty() && round.criteria == observed &&
+                    verification_id == round.graph_digest + ":task-v" &&
+                    !round.task_shape.empty() &&
+                    ((round.state == "succeeded" && round.failed_criteria.empty()) ||
+                     ((round.state == "partial" || round.state == "failed") &&
+                      !round.failed_criteria.empty()));
+        }
+    });
+    if (!valid || replay.bad_segments || replay.chain_broken || replay.undecodable || replay.newer)
+        return std::nullopt;
+    return round;
 }
 
 }  // namespace execution

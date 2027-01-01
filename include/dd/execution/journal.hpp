@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -146,6 +147,7 @@ std::string make_task_id(std::string_view prefix = "fabric");
 
 // ---- journal options and counters ----
 struct JournalOptions {
+    bool repair_torn_tail = true;
     std::size_t segment_bytes = 8u << 20;               // rotate before a record would pass this
     std::size_t sync_records = 256;                     // fdatasync after this many appends ...
     std::chrono::milliseconds sync_interval{2000};      // ... or when the oldest unsynced one is this old
@@ -243,11 +245,19 @@ private:
 struct NodeRecord {
     NodeState state = NodeState::Draft;
     std::uint64_t last_seq = 0;   // seq of the last event that touched this node
+    std::string definition_digest;
+    core::Json result;
+    bool effect_uncertain = false;
 };
 
 struct TaskRecord {
     TaskState task_state = TaskState::Proposed;
     std::string revision;
+    std::string workspace;
+    std::string source_revision;
+    std::string requested_outcome;
+    std::vector<std::string> acceptance_criteria;
+    std::uint64_t next_revision = 0;
     std::map<std::string, NodeRecord> nodes;   // node id -> record
     std::uint64_t last_seq = 0;
 };
@@ -261,6 +271,18 @@ struct Reconstruction {
 // Replays dir and folds the good records into task/node state. Records whose
 // schema a reader does not know are skipped and counted, never guessed at.
 Reconstruction reconstruct(const std::filesystem::path& dir);
+
+// A terminal proposal and the criterion records from its own verification round.
+struct VerifiedRound {
+    std::string graph_digest;
+    std::string task_shape;
+    std::string state;
+    std::vector<std::string> tools;
+    std::vector<std::string> criteria;
+    std::vector<std::string> failed_criteria;
+};
+std::optional<VerifiedRound> verified_round(const std::filesystem::path& dir,
+                                           const std::string& task_id, std::uint64_t terminal_seq);
 
 }  // namespace execution
 }  // namespace dd

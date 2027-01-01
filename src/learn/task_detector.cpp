@@ -9,45 +9,19 @@ namespace dd {
 namespace learn {
 
 std::optional<Detection> TaskPatternDetector::detect(const Episode& window) const {
-    // Query the ledger's Stats for task-verified outcome patterns.
-    // A pattern is: the same criterion (or task shape) appearing in
-    // min_occurrences_ or more task-verified outcomes.
-    //
-    // For now, we look for recurring task: prefixes in the cards map, which
-    // indicates task-verified outcomes have been recorded. When we find a
-    // pattern, we create a Detection with a task-level signature.
-    //
-    // This is a minimal implementation; the full version would normalize
-    // criteria and task shapes to detect true recurring patterns.
-
-    const auto& stats = ledger_->live();
-
-    // Look for task-verified outcome cards.
-    std::map<std::string, int> task_counts;
-    for (const auto& [uri_str, card_stats] : stats.cards) {
-        // Task-verified outcomes are recorded with uri.id = "task:<task_id>".
-        if (uri_str.find("task:") == 0) {
-            // Count occurrences by the card's URI (which includes the task id).
-            // For a real implementation, we'd normalize the task shape.
-            ++task_counts[uri_str];
-        }
+    for (const auto& [signature, pattern] : ledger_->live().verified_patterns) {
+        if (pattern.task_ids.size() < static_cast<std::size_t>(min_occurrences_) ||
+            ledger_->live().cards.count("skill://task-" + signature)) continue;
+        Detection det;
+        det.kind = signature.starts_with("failure-") ? "task_failure" : "task_strategy";
+        det.signature = signature;
+        det.score = 0.8;
+        det.facts = pattern.facts;
+        det.slice = window;
+        det.end_turn = window.empty() ? 0 : window.steps.back().turn;
+        det.end_round = window.empty() ? 0 : window.steps.back().round;
+        return det;
     }
-
-    // Check if any task appears min_occurrences_ or more times.
-    for (const auto& [uri_str, count] : task_counts) {
-        if (count >= min_occurrences_) {
-            // Found a pattern. Create a Detection with a task-level signature.
-            Detection det;
-            det.kind = "task_pattern";
-            det.signature = uri_str;  // the task URI is the signature
-            det.score = 0.8;          // high confidence: verified outcomes
-            det.slice = window;       // use the current window
-            det.end_turn = window.empty() ? 0 : window.steps.back().turn;
-            det.end_round = window.empty() ? 0 : window.steps.back().round;
-            return det;
-        }
-    }
-
     return std::nullopt;
 }
 

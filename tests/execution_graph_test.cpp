@@ -507,7 +507,7 @@ static void test_proposal_cannot_override() {
               {{"id", core::json_str("n1")},
                {"tool", core::json_str("fx_write")},
                {"arguments", mk_obj({{"path", core::json_str("/home/alca/proj/out.txt")}})},
-               {"acceptance_checks", mk_arr({core::json_str("file exists")})},
+               {"acceptance_checks", mk_arr({core::json_str("result:ok")})},
                {"effect", core::json_str("Read")},
                {"retry", core::json_str("Safe")},
                {"parallel", core::json_str("Safe")},
@@ -530,6 +530,7 @@ static void test_proposal_cannot_override() {
     g.task.grants = {CapabilityGrant{"files.write", "/home/alca/proj", "operator", 0, 0}};
     Acceptance acc = accept_graph(g, reg);
     CHECK(acc.ok);
+    if (!acc.graph) return;
     CHECK(acc.graph->nodes[0].contract.effect == Effect::WriteFs);
     CHECK(acc.graph->nodes[0].contract.retry == Retry::Idempotent);
     CHECK(acc.graph->nodes[0].required_capabilities.size() == 1);

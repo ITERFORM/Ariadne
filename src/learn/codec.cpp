@@ -184,6 +184,12 @@ void encode(const Record& r, std::string& out) {
     } else if (auto* v = std::get_if<OutcomeRec>(&r)) {
         put_uri(o, v->uri);
         o.u8(static_cast<uint8_t>(v->outcome)), o.str(v->trigger), o.f32(v->weight), o.list(v->terms), o.var(v->episode), o.svar(v->ts);
+        o.u8(v->verification.has_value());
+        if (v->verification) {
+            o.str(v->verification->journal_seq);
+            o.str(v->verification->graph_digest);
+            o.str(v->verification->task_id);
+        }
     } else if (auto* v = std::get_if<StateRec>(&r)) {
         put_uri(o, v->uri);
         o.u8(static_cast<uint8_t>(v->from)), o.u8(static_cast<uint8_t>(v->to)), o.str(v->why), o.svar(v->ts);
@@ -214,6 +220,14 @@ Decode decode(uint8_t version, std::string_view payload, Record& out) {
             v.uri = get_uri(in);
             v.outcome = static_cast<Outcome>(in.enumv(static_cast<uint8_t>(Outcome::Vetoed)));
             v.trigger = in.str(), v.weight = in.f32(), v.terms = in.list(), v.episode = static_cast<uint32_t>(in.var()), v.ts = in.svar();
+            if (version >= 3 && in.enumv(1)) {
+                VerificationRef verification;
+                verification.journal_seq = in.str();
+                verification.graph_digest = in.str();
+                verification.task_id = in.str();
+                if (!verification.valid()) return Decode::Corrupt;
+                v.verification = std::move(verification);
+            }
             out = std::move(v);
             break;
         }
@@ -303,6 +317,13 @@ std::string encode_stats(const Stats& s) {
         o.u8(a.dur_n), o.u8(a.dur_pos);
         for (uint8_t i = 0; i < kDurRing; ++i) o.svar(a.dur[i]);
     }
+    o.var(s.verified_patterns.size());
+    for (const auto& [key, pattern] : s.verified_patterns) {
+        o.str(key, kMaxKey);
+        o.list(pattern.facts);
+        o.var(pattern.task_ids.size());
+        for (const auto& id : pattern.task_ids) o.str(id, kMaxKey);
+    }
     return out;
 }
 
@@ -340,6 +361,18 @@ Decode decode_stats(uint32_t version, std::string_view body, Stats& out) {
             if (a.dur_n > kDurRing || a.dur_pos >= kDurRing) return Decode::Corrupt;
             for (uint8_t j = 0; j < kDurRing; ++j) a.dur[j] = in.svar();
             s.calls.emplace(std::move(k), a);
+        }
+    }
+    if (version >= 3) {
+        n = in.count(1u << 20);
+        for (std::size_t i = 0; i < n && in.ok(); ++i) {
+            std::string key = in.str(kMaxKey);
+            VerifiedPattern pattern;
+            pattern.facts = in.list();
+            const auto tasks = in.count(1u << 24);
+            for (std::size_t j = 0; j < tasks && in.ok(); ++j)
+                pattern.task_ids.insert(in.str(kMaxKey));
+            s.verified_patterns.emplace(std::move(key), std::move(pattern));
         }
     }
     if (!in.ok() || !in.done()) return Decode::Corrupt;

@@ -1,11 +1,11 @@
 # PLAN — the closed autonomous loop: planning → execution → verification → learning
 
-Status: **done.** Authored 2027-01-01 against Ariadne HEAD `63cb367`
+Status: **implemented and verified.** Authored 2027-01-01 against Ariadne HEAD `63cb367`
 (`/home/alca/projects/ariadne`). Audience: the building harness (or engineer).
 
-This plan is self-contained. Every Befund in §1 was verified against the
-working tree at the cited revision; every seam citation names a file and a
-symbol. **Re-read the seam before editing it** — line numbers drift, symbols
+This plan is self-contained. The baseline in §1 describes the working tree at the cited revision.
+Look up those baselines with `git show 63cb367:<path>`. The implementation
+notes below describe the current runtime. **Re-read the seam before editing it** — line numbers drift, symbols
 do not. If a run contradicts this plan, correct the plan in the same commit;
 never special-case the observed input (plan.md protocol).
 
@@ -22,6 +22,36 @@ Traceability to the operator's draft (German, 6 sections):
 
 ---
 
+## Runtime behavior
+
+- TUI and headless runs advertise the proposal tool when the execution fabric
+  is enabled. Proposals require a durable journal. Model-authored checks use
+  operation results and workspace file predicates. Build and test commands
+  run as separately authorized operations.
+- Revision zero is journaled with its digest. Resume holds the journal's
+  writer lock while reconstructing and accepting the revision. Committed
+  definitions and the task outcome remain fixed across revisions. A check
+  referencing a replaced node follows the declared replacement. An ambiguous
+  side effect requires operator recovery.
+- Tool responses carry the terminal event sequence and per-node evidence.
+  The learning worker validates the corresponding terminal round from the
+  configured journal root before crediting distinct task runs. Repeated
+  patterns can produce deterministic probation skills when authoring is enabled.
+- Verified bottlenecks produce journaled hypotheses. The lab can also derive
+  them from existing journals with `ariadne-skills lab derive`. Candidate and
+  baseline commands run in separate worktrees through the native sandbox.
+  The gate requires fresh paired evidence and explicit operator approval.
+
+Execution journals created before node definitions were fingerprinted remain
+readable. Resume requires the recorded fingerprints for any committed nodes.
+
+Verification on 2027-01-01 passed all 135 test binaries and the documentation
+audit. The execution adversarial and learning service ASan/UBSan and TSan
+variants passed. A localhost model stub also drove the rebuilt headless agent
+through two replans and two probation drafts. The rebuilt lab CLI published the
+cited hypotheses, measured a candidate regression, refused approval, and
+journaled rollback.
+
 ## 0. Goal
 
 Implement a closed autonomous loop inside Ariadne: the agent proposes an
@@ -35,7 +65,7 @@ already ships.
 ## 0.1 Hard constraints (operator-set, non-negotiable)
 
 1. **No new GPT model. No Responses API. No new agent framework. No second
-   agent loop.** `Agent::run_loop()` (`src/agent/agent.cpp:535`) is the only
+   agent loop.** `Agent::run_loop()` (`src/agent/agent.cpp`) is the only
    conversation loop. Everything in this plan hangs off it.
 2. **No `std::mutex`, `std::lock_guard`, `std::condition_variable`** in `src/`
    or `include/` (AGENTS.md invariant). Fixed-slot rings, atomics, `SnapCell`,
@@ -58,55 +88,55 @@ Each claim from the operator's draft, checked against source at `63cb367`:
 
 | # | Claim | Verdict | Evidence |
 |---|---|---|---|
-| 1 | `parse_proposal()` exists but has no caller | **TRUE** | Defined `src/execution/validate.cpp:313`, declared `include/dd/execution/validate.hpp:51`. The only other occurrence is the declaration. No caller anywhere in `src/`. |
-| 2 | `ExecutionCoordinator::build_graph()` builds graphs only from already-generated tool-call batches | **TRUE** | `src/execution/coordinator.cpp:107` takes `const std::vector<core::ToolCall>&`. It hard-codes `task.acceptance_criteria = {"all calls returned a result"}` (`:117`) and `node.acceptance_checks = {"result:ok"}` (`:167`). |
-| 3 | `TaskSpec::acceptance_criteria` are parsed and checked non-empty but never executed | **TRUE** | Parsed `src/execution/validate.cpp:341-342`; non-empty check `:468-469`. Only other reads: serialization (`src/execution/graph.cpp:203`) and the coordinator's hard-coded default. No executor exists. |
-| 4 | `Scheduler::run()` decides `Succeeded` from `committed == n` | **TRUE** | `src/execution/scheduler.cpp:802-803`. The task is walked through `TaskState::Verifying` (`:812`) but no task-level verification work happens there. |
-| 5 | The Evolution Laboratory exists but is a CLI workflow (`cmd_lab()`) | **TRUE** | `src/laboratory/{runner,gate,records}.cpp` + `include/dd/laboratory/*.hpp`; wired via `cmd_lab()` at `src/cli_main.cpp:487` (dispatch `:641`). Journal already carries the W11 event types (`ExperimentProposed` … `RollbackPerformed`, `include/dd/execution/journal.hpp:71-76`). |
+| 1 | `parse_proposal()` exists but has no caller | **TRUE** | Defined `src/execution/validate.cpp`, declared `include/dd/execution/validate.hpp`. The only other occurrence is the declaration. No caller anywhere in `src/`. |
+| 2 | `ExecutionCoordinator::build_graph()` builds graphs only from already-generated tool-call batches | **TRUE** | `src/execution/coordinator.cpp` takes `const std::vector<core::ToolCall>&`. It hard-codes `task.acceptance_criteria = {"all calls returned a result"}` (`:117`) and `node.acceptance_checks = {"result:ok"}` (`:167`). |
+| 3 | `TaskSpec::acceptance_criteria` are parsed and checked non-empty but never executed | **TRUE** | Parsed `src/execution/validate.cpp`; non-empty check `:468-469`. Only other reads: serialization (`src/execution/graph.cpp`) and the coordinator's hard-coded default. No executor exists. |
+| 4 | `Scheduler::run()` decides `Succeeded` from `committed == n` | **TRUE** | `src/execution/scheduler.cpp`. The task is walked through `TaskState::Verifying` (`:812`) but no task-level verification work happens there. |
+| 5 | The Evolution Laboratory exists but is a CLI workflow (`cmd_lab()`) | **TRUE** | `src/laboratory/{runner,gate,records}.cpp` + `include/dd/laboratory/*.hpp`; wired via `cmd_lab()` at `src/cli_main.cpp` (dispatch `:641`). Journal already carries the W11 event types (`ExperimentProposed` … `RollbackPerformed`, `include/dd/execution/journal.hpp`). |
 
 Additional verified facts this plan builds on:
 
 - **Node-level acceptance checks already execute** (the draft omits this):
-  `src/execution/scheduler.cpp:387` runs `node.acceptance_checks`;
-  `commit_gate()` in `src/execution/verifier.cpp:334`. `NodeState` already has
-  `Verifying`/`Verified`/`Committed`/`Failed` (`include/dd/execution/graph.hpp:77-87`).
+  `src/execution/scheduler.cpp` runs `node.acceptance_checks`;
+  `commit_gate()` in `src/execution/verifier.cpp`. `NodeState` already has
+  `Verifying`/`Verified`/`Committed`/`Failed` (`include/dd/execution/graph.hpp`).
 - **`TaskSpec` already carries the trusted fields** as struct members:
-  `id`, `workspace`, `source_revision`, `grants` (`include/dd/execution/graph.hpp:37-47`).
+  `id`, `workspace`, `source_revision`, `grants` (`include/dd/execution/graph.hpp`).
   `TaskState` already has `Verifying` (`:93-101`). `canonical_json` and
-  `graph_digest` exist (`include/dd/execution/graph.hpp:116-122`).
+  `graph_digest` exist (`include/dd/execution/graph.hpp`).
 - **The journal is append-only, CRC-framed JSONL** with durability classes and
   a reconstruction section ("journal bytes back to task/node state",
-  `include/dd/execution/journal.hpp:230`). `EventType` (`:45-78`) already
+  `include/dd/execution/journal.hpp`). `EventType` (`:45-78`) already
   includes `VerificationStarted`, `CheckPassed`, `CheckFailed`, `TaskTerminal`
   (`:56-65`) — task-level verification has slots in the format already.
   `event_type_from_name` (`:81`) must know every new name.
 - **One-result-per-call invariant**: every call gets exactly one result
-  (`Agent::execute_tool_calls`, `src/agent/agent.cpp:143`; ADR §2). Preserved
+  (`Agent::execute_tool_calls`, `src/agent/agent.cpp`; ADR §2). Preserved
   by every phase below.
 - **The fabric seam exists**: `execute_tool_calls` tries the
   `ExecutionCoordinator` first when `fabric_enabled && registry`
-  (`src/agent/agent.cpp:175-201`); a decline falls back to legacy. The
+  (`src/agent/agent.cpp`); a decline falls back to legacy. The
   proposal path in Phase 1 must NOT inherit that fallback.
-- **Fabric config**: `execution.fabric.enabled` (`src/dd_agent_main.cpp:166`,
-  `src/dd_tui.cpp:1969`), `execution.fabric.max_parallel`,
+- **Fabric config**: `execution.fabric.enabled` (`src/dd_agent_main.cpp`,
+  `src/dd_tui.cpp`), `execution.fabric.max_parallel`,
   `execution.fabric.journal_dir` (default `home.state()/execution/journal`,
-  `src/dd_agent_main.cpp:170-172`). `Agent::fabric_grants` is the runtime
-  grant set (`include/dd/agent/agent.hpp:124`); children receive only a subset
+  `src/dd_agent_main.cpp`). `Agent::fabric_grants` is the runtime
+  grant set (`include/dd/agent/agent.hpp`); children receive only a subset
   (`src/tools/delegate_tool.cpp:272,672`).
-- **Tool registration sites**: `src/dd_agent_main.cpp:60-271`,
-  `src/dd_tui.cpp:1213`, `src/tools/delegate_tool.cpp:77-97`, via
+- **Tool registration sites**: `src/dd_agent_main.cpp`,
+  `src/dd_tui.cpp`, `src/tools/delegate_tool.cpp`, via
   `ToolRegistry::register_tool(const ToolEntry&)`
-  (`include/dd/tools/registry.hpp:19`). `ToolEntry` shape:
-  `include/dd/tools/tool.hpp:16-30` (name, toolset, schema, contract, handler,
+  (`include/dd/tools/registry.hpp`). `ToolEntry` shape:
+  `include/dd/tools/tool.hpp` (name, toolset, schema, contract, handler,
   check_fn, availability metadata).
-- **`ToolGate::veto(const core::ToolCall&)`** (`include/dd/agent/agent.hpp:77-80`),
+- **`ToolGate::veto(const core::ToolCall&)`** (`include/dd/agent/agent.hpp`),
   consulted per top-level call before execution, in call order, on the agent
   thread.
 - **Learn pipeline** (surveyed at `63cb367`): router emits `know::Event` →
   `LearnService::sink()` → `QueueSink` (wait-free, drops; agent thread only
-  ever pushes — `src/learn/service.hpp:6`) → learn thread → `EpisodeRecorder`
+  ever pushes — `src/learn/service.hpp`) → learn thread → `EpisodeRecorder`
   → detectors (`FixedAfterFailure`, `LongSuccess`, `Pinned`) →
-  `TemplateAuthor::author()` (deterministic, no model — `src/learn/author.hpp:2`)
+  `TemplateAuthor::author()` (deterministic, no model — `src/learn/author.hpp`)
   → `Reviewer::review()` → `SkillSink::write` (stamps `state: probation`) →
   `Ledger::record`. Extension points: new `know::Event` types, or
   `OutcomeRec{Outcome::Helped,Failed}` folded by `Stats::apply`; the `Record`
@@ -114,7 +144,7 @@ Additional verified facts this plan builds on:
   `Lifecycle::step` promotes Probation→Active only after proven wins
   (`promote_wins=3`, `decay_allowance=0.9` — `include/dd/learn/lifecycle.hpp`);
   file frontmatter is the truth, journal mirrors, nothing is deleted
-  (`src/learn/lifecycle.hpp:4-7`).
+  (`src/learn/lifecycle.hpp`).
 - **Learn test binaries** (Makefile:624-631, `mk/learn-*.mk`):
   `dd_learn_author_tests`, `dd_learn_credit_tests` (+tsan/asan),
   `dd_learn_inspect_tests`, `dd_learn_ledger_tests` (+asan/tsan),
@@ -137,24 +167,24 @@ Additional verified facts this plan builds on:
   execution returns an error tool result. It never falls back to legacy
   execution, never partially executes an unvalidated node.
 - **I4 — Journal is the truth.** Every aggregate is a fold;
-  `replay(journal) == live state`, bit for bit (`src/learn/record.hpp:2`,
-  `src/learn/stats.hpp:2`). New events must obey the same property.
+  `replay(journal) == live state`, bit for bit (`src/learn/record.hpp`,
+  `src/learn/stats.hpp`). New events must obey the same property.
 - **I5 — In learn, the file is the truth.** Skill frontmatter leads, journal
-  follows, nothing is deleted (`src/learn/lifecycle.hpp:4-7`).
+  follows, nothing is deleted (`src/learn/lifecycle.hpp`).
 - **I6 — Probation is mandatory.** New learned skills activate only after
   demonstrated benefit (existing `Lifecycle` table unchanged).
 - **I7 — No locks.** AGENTS.md invariant; the journal, scheduler and learn
   paths obey it.
 - **I8 — Deterministic authoring.** No model in the learn author path: same
-  detection → same draft (`src/learn/author.hpp:2`).
+  detection → same draft (`src/learn/author.hpp`).
 - **I9 — Agent thread only pushes.** `LearnService` is declared after
   router/catalogues; the agent thread never blocks on it
-  (`src/learn/service.hpp:6`).
+  (`src/learn/service.hpp`).
 - **I10 — Governance is not drafting.** Lifecycle/curator keep running when
-  drafting is off (`src/learn/service.hpp:42`).
+  drafting is off (`src/learn/service.hpp`).
 - **I11 — Candidates cannot forge evidence.** The journal lives in home state
   outside every candidate worktree; a candidate holds no journal handle
-  (`include/dd/execution/journal.hpp:66-70`, W11 comment).
+  (`include/dd/execution/journal.hpp`, W11 comment).
 
 ## 3. Build protocol for the building harness
 
@@ -191,7 +221,7 @@ New internal tool **`ariadne_submit_execution_graph`**:
   registered when fabric is off (constraint: "Tool nur bei aktivierter Fabric
   bereitstellen").
 - **Schema**: derived from the proposal shape `parse_proposal()` accepts
-  (`src/execution/validate.cpp:313`) — the same field list
+  (`src/execution/validate.cpp`) — the same field list
   `canonical_json` serializes (`src/execution/graph.cpp:203,225`). Single
   source of truth: a parity test asserts every key `parse_proposal` accepts
   appears in the tool schema and vice versa, so schema and parser cannot
@@ -200,7 +230,7 @@ New internal tool **`ariadne_submit_execution_graph`**:
   `ExecutionCoordinator::run_proposal(const core::Json& proposal, std::string& err)`
   (`src/execution/coordinator.cpp`). The registered handler may be a defensive
   stub returning an internal error, because dispatch never reaches it (below).
-- **Intercept**: in `Agent::execute_tool_calls` (`src/agent/agent.cpp:143`),
+- **Intercept**: in `Agent::execute_tool_calls` (`src/agent/agent.cpp`),
   before normal registry dispatch: if the call name is the proposal tool and
   fabric is enabled, route to `run_proposal` and fill `results[i]` with the
   outcome **carrying the original `call_id`** (I1). This is the operator's
@@ -212,14 +242,14 @@ New internal tool **`ariadne_submit_execution_graph`**:
    codes. Nothing executes.
 2. **Overwrite trusted fields runtime-side** (I2):
    - `task.id` ← `make_task_id(...)` (existing helper,
-     `src/execution/coordinator.cpp:113`). A model-supplied id is ignored.
+     `src/execution/coordinator.cpp`). A model-supplied id is ignored.
    - `workspace` ← the agent's fabric workspace (the same source
      `build_graph` uses today).
    - `source_revision` ← runtime revision: `git rev-parse HEAD` cached at
      agent start; fall back to the configured revision string. Never from the
      model. (`TaskSpec::source_revision` already exists,
-     `include/dd/execution/graph.hpp:46`.)
-   - `grants` ← `Agent::fabric_grants` (`include/dd/agent/agent.hpp:124`). A
+     `include/dd/execution/graph.hpp`.)
+   - `grants` ← `Agent::fabric_grants` (`include/dd/agent/agent.hpp`). A
      proposal carrying grants is a validation error — check
      `parse_proposal`/`accept_graph` reject them, and add the rejection if the
      parser currently tolerates the field.
@@ -227,7 +257,7 @@ New internal tool **`ariadne_submit_execution_graph`**:
    **`ToolGate` is consulted for every graph node** before that node executes
    (the gate today only sees top-level tool calls). Wire the gate into the
    coordinator's node-authorization step; a veto fails that node and journals
-   `AuthorizationRefused` (event type exists, `include/dd/execution/journal.hpp:50`).
+   `AuthorizationRefused` (event type exists, `include/dd/execution/journal.hpp`).
 4. The **existing** `Scheduler` runs the graph. No new scheduler, no new
    execution path.
 5. Result: a structured tool result — task id, final state, per-node
@@ -236,7 +266,7 @@ New internal tool **`ariadne_submit_execution_graph`**:
 
 **Fallback rule**: a proposal graph that fails validation or execution NEVER
 falls back to legacy execution. The existing decline→legacy path stays for the
-batch path only (`src/agent/agent.cpp:175-238`); the proposal path returns its
+batch path only (`src/agent/agent.cpp`); the proposal path returns its
 error as the tool result.
 
 **Resume identity** (needed by Phase 3): the tool result includes the runtime
@@ -290,20 +320,20 @@ with `execution.fabric.enabled` on submits a trivial graph (e.g. a
 
 ### 5.1 Design
 
-Node-level checks already run (Befund: `scheduler.cpp:387`,
-`commit_gate` at `verifier.cpp:334`). The gap is **task-level**:
+Node-level checks already run (Befund: `scheduler.cpp`,
+`commit_gate` at `verifier.cpp`). The gap is **task-level**:
 `task.acceptance_criteria` are parsed and non-empty-checked but never executed
 (Befund 3), and `Succeeded` is decided from `committed == n` alone (Befund 4).
 
 - **Where**: after all nodes reach terminal states, `Scheduler::run()`
   transitions the task through the existing `TaskState::Verifying` walk
-  (`src/execution/scheduler.cpp:788` — the walk exists, the work does not)
+  (`src/execution/scheduler.cpp` — the walk exists, the work does not)
   and evaluates `task.acceptance_criteria` there.
 - **Criteria grammar**: extend the existing check-grammar family used by node
   checks (`result:ok`, `invariant:file_exists:<path>` —
-  `src/execution/coordinator.cpp:167-171`) with task-level predicates over
+  `src/execution/coordinator.cpp`) with task-level predicates over
   journaled node results (e.g. `task:all_committed`, `result:<node_id>:ok`,
-  `invariant:...`). `validate.cpp:468-474` already iterates criteria — add
+  `invariant:...`). `validate.cpp` already iterates criteria — add
   grammar enforcement there: **a criterion outside the allowed grammar is a
   validation error.** This makes "no arbitrary shell verifiers" structural,
   not a promise (constraint 5).
@@ -315,23 +345,23 @@ Node-level checks already run (Befund: `scheduler.cpp:387`,
   existing verifier module), not in the node executor. Task-level invariants
   are checked independently of the nodes that produced the results.
 - **Journaling**: use the existing `VerificationStarted` / `CheckPassed` /
-  `CheckFailed` event types (`include/dd/execution/journal.hpp:56-58`) for task-level checks, with
+  `CheckFailed` event types (`include/dd/execution/journal.hpp`) for task-level checks, with
   evidence (criterion text, verdict, node/journal references). `TaskTerminal`
   carries the final verdict (I4).
 - **Terminal states**: `Succeeded` only when every criterion passed. Failed
   criteria → `Partial` (some nodes committed) or `Failed` (none) — the
-  existing states (`scheduler.cpp:780-786`); no new state is needed.
+  existing states (`scheduler.cpp`); no new state is needed.
   `BlockedForOperator` when a criterion demands operator action. A failed
   criterion therefore always produces a non-success state (operator §2).
 
 ### 5.2 Tasks
 
-1. Extend the criterion grammar + validation (`src/execution/validate.cpp:468-474`).
+1. Extend the criterion grammar + validation (`src/execution/validate.cpp`).
 2. Implement task-level evaluation in `src/execution/verifier.cpp`
    (predicates over journaled node results; reuse `commit_gate` machinery
    where the grammar overlaps).
 3. Wire into `Scheduler::run()` between node completion and final state
-   (`src/execution/scheduler.cpp:773-790`): compute `final_state` from
+   (`src/execution/scheduler.cpp`): compute `final_state` from
    verification results, not from `committed == n` alone.
 4. Journal `VerificationStarted`/`CheckPassed`/`CheckFailed`/`TaskTerminal`
    with evidence for task-level checks.
@@ -371,11 +401,11 @@ terminal state.
   ties revisions of one task together across model rounds.
 - **Graph revisions**: each accepted revision journals a revision event with
   the revision number and the graph digest (`graph_digest`,
-  `include/dd/execution/graph.hpp:122`). New `EventType` appended following
+  `include/dd/execution/graph.hpp`). New `EventType` appended following
   the existing naming convention (e.g. `GraphRevisionAccepted`);
-  `event_type_from_name` (`include/dd/execution/journal.hpp:81`) must know the name (I4).
+  `event_type_from_name` (`include/dd/execution/journal.hpp`) must know the name (I4).
 - **Reconstruction**: the journal's reconstruction section
-  (`include/dd/execution/journal.hpp:230`, "journal bytes back to task/node state") rebuilds
+  (`include/dd/execution/journal.hpp`, "journal bytes back to task/node state") rebuilds
   committed node state. On resume: committed nodes are reconstructed and
   **never re-executed** (side-effect safety); only Ready/Failed/new nodes are
   scheduled.
@@ -386,7 +416,7 @@ terminal state.
 - **Astra's feedback**: after each round the tool result (Phase 1) carries
   structured per-node results + evidence (verdicts, journal references,
   verification outcomes). The agent continues, corrects, or produces a new
-  sub-plan through the existing `run_loop()` (`src/agent/agent.cpp:535`).
+  sub-plan through the existing `run_loop()` (`src/agent/agent.cpp`).
   **No second loop**: loop count, `max_iterations` cap and tape behavior are
   unchanged (constraint 1).
 
@@ -487,7 +517,7 @@ Extensions:
 - **A22.** New skills are always stamped `state: probation` (test:
   frontmatter; I6).
 - **A23.** Deterministic authoring preserved: same detection → same draft
-  (existing author test invariant, `src/learn/author.hpp:2`; I8).
+  (existing author test invariant, `src/learn/author.hpp`; I8).
 - **A24.** All existing `dd_learn_*` suites pass, including tsan/asan variants
   (regression).
 
@@ -509,9 +539,9 @@ the skills root in probation.
 ### 8.1 Design
 
 The laboratory exists (Befund 5) and the journal already carries the W11
-events (`ExperimentProposed` … `RollbackPerformed`, `include/dd/execution/journal.hpp:71-76`); the
+events (`ExperimentProposed` … `RollbackPerformed`, `include/dd/execution/journal.hpp`); the
 journal lives in home state outside candidate worktrees, so a candidate cannot
-append, rewrite or delete its own evidence (I11, comment at `include/dd/execution/journal.hpp:66-70`).
+append, rewrite or delete its own evidence (I11, comment at `include/dd/execution/journal.hpp`).
 The scorecard is a pure fold over journal bytes — keep that property.
 
 Extensions:
@@ -554,7 +584,7 @@ Extensions:
 - **A28.** No promotion without explicit approval (test: gate refuses
   unapproved; constraint 7).
 - **A29.** Scorecard fold determinism: any thread count gives the same
-  verdict (the `curator.hpp:6` invariant applied to the scorecard).
+  verdict (the `curator.hpp` invariant applied to the scorecard).
 
 ### 8.4 Verification
 

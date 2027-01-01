@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,9 @@ namespace {
 
 // Creates a temporary journal directory for testing.
 std::filesystem::path make_temp_journal_dir() {
-    auto temp_dir = std::filesystem::temp_directory_path() / ("hypothesis_test_" + std::to_string(std::rand()));
+    const char* scratch = std::getenv("DD_TEST_TMP");
+    auto temp_dir = std::filesystem::path(scratch ? scratch : "build/tmp") /
+                    ("hypothesis_test_" + std::to_string(::getpid()) + "_" + std::to_string(std::rand()));
     std::filesystem::create_directories(temp_dir);
     return temp_dir;
 }
@@ -38,6 +41,11 @@ void append_check_failed(Journal& j, const std::string& task_id, const std::stri
     ev.payload = dd::core::json_obj();
     dd::core::obj_set(ev.payload, "check", dd::core::json_str("test_check"));
     dd::core::obj_set(ev.payload, "reason", dd::core::json_str(reason));
+    j.append(ev);
+    ev.node_id.clear();
+    ev.type = EventType::TaskTerminal;
+    ev.payload = dd::core::json_obj();
+    dd::core::obj_set(ev.payload, "state", dd::core::json_str("partial"));
     j.append(ev);
 }
 
@@ -93,9 +101,9 @@ int main() {
             auto j = Journal::open(task_journal, JournalOptions{});
             assert(j != nullptr);
 
-            append_check_failed(*j, "task-1", "node-1", "failure 1");
-            append_check_failed(*j, "task-1", "node-1", "failure 2");
-            append_check_failed(*j, "task-1", "node-1", "failure 3");
+            append_check_failed(*j, "task-1", "node-1", "same failure");
+            append_check_failed(*j, "task-1", "node-1", "same failure");
+            append_check_failed(*j, "task-1", "node-1", "same failure");
         }
 
         // Derive hypotheses.

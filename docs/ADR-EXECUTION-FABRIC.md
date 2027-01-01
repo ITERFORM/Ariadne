@@ -128,3 +128,25 @@ Notes:
 - Rejected alternatives: a second orchestration loop (breaks the tape/prefix
   contract); a policy DSL (unbounded surface); a database layer for the journal
   (the learn framing is proven and lock-free-compatible).
+
+## 9. Model proposals and verified outcomes
+
+The agent intercepts `ariadne_submit_execution_graph` before registry dispatch.
+It attaches the workspace, source revision, and grants from the runtime.
+The execution coordinator accepts a proposal only with a durable journal.
+Node checks use structured results and workspace file predicates. A build or
+test is a graph operation with its own authorization, including when it is
+declared as a verification node.
+
+A revision event is synced before work begins. A resume keeps the task
+journal locked through replay, validation, and execution. Every committed
+definition must match its recorded digest. An unfinished operation with a
+possible side effect requires operator recovery.
+
+The scheduler checks journaled node commitments and workspace predicates,
+records every criterion verdict, and syncs the terminal event before returning
+its sequence. The tool result carries node and task evidence references.
+The learning worker independently checks the terminal round before recording
+a verified outcome. Lab proposals cite the source execution journal event.
+Candidate and baseline benchmarks run in separate sandboxed worktrees.
+Passing a scorecard is a prerequisite for explicit operator approval.

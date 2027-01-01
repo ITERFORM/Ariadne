@@ -9,7 +9,7 @@
 //                                                       through the catalogue: offers, hits and misses per threshold
 //   ariadne-skills learn status|why SKILL|report|calls|forget SKILL|export   what the router has learned (read-only, except forget)
 //   ariadne-skills import-daedalus [--from DIR] [--skills] [--skins] [--with-config]   copy from the Python Daedalus's home, once
-//   ariadne-skills lab next-id|propose|start|run|gate|status|rollback ...   the architectural evolution laboratory (W11):
+//   ariadne-skills lab next-id|derive|propose|start|run|gate|status|rollback ...   the architectural evolution laboratory (W11):
 //                                                       propose a hypothesis, cut a candidate worktree, run the corpus,
 //                                                       gate promotion, inspect or roll back — every step a journal record
 //
@@ -34,6 +34,7 @@
 #include "dd/core/json.hpp"
 #include "dd/know/policy.hpp"
 #include "dd/laboratory/gate.hpp"
+#include "dd/laboratory/hypothesis.hpp"
 #include "dd/laboratory/records.hpp"
 #include "dd/laboratory/runner.hpp"
 #include "dd/learn/inspect.hpp"
@@ -486,12 +487,13 @@ int cmd_learn(const Args& a) {
 // holds no journal handle and cannot touch its own evidence.
 int cmd_lab(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "usage: ariadne-skills lab next-id|propose|start|run|gate|status|rollback ...\n";
+        std::cerr << "usage: ariadne-skills lab next-id|derive|propose|start|run|gate|status|rollback ...\n";
         return 1;
     }
     const std::string action = argv[2];
     std::vector<std::string> pos;
-    std::string journals, worktrees, repo, corpus_path, hypothesis, metric, git_ref;
+    std::string journals, worktrees, repo, corpus_path, hypothesis, metric, git_ref, execution_journals;
+    bool operator_approved = false;
     for (int i = 3; i < argc; ++i) {
         const std::string s = argv[i];
         auto val = [&](std::string& dst) { if (i + 1 < argc) dst = argv[++i]; };
@@ -502,9 +504,16 @@ int cmd_lab(int argc, char** argv) {
         else if (s == "--hypothesis") val(hypothesis);
         else if (s == "--metric") val(metric);
         else if (s == "--ref") val(git_ref);
+        else if (s == "--execution-journals") val(execution_journals);
+        else if (s == "--approve") operator_approved = true;
         else pos.push_back(s);
     }
-    const fs::path lab_root = dd::core::get_ariadne_home() / "execution" / "lab";
+    const fs::path home = dd::core::get_ariadne_home();
+    const fs::path execution_root = home / "state" / "execution";
+    fs::path lab_root = execution_root / "lab";
+    const auto legacy = home / "execution" / "lab";
+    if (!fs::exists(lab_root) && fs::is_directory(legacy)) lab_root = legacy;
+    if (execution_journals.empty()) execution_journals = (execution_root / "journal").string();
     if (journals.empty()) journals = (lab_root / "journals").string();
     if (worktrees.empty()) worktrees = (lab_root / "worktrees").string();
     if (repo.empty()) repo = fs::current_path().string();
@@ -523,6 +532,14 @@ int cmd_lab(int argc, char** argv) {
         return true;
     };
 
+    if (action == "derive") {
+        const std::string task = pos.empty() ? std::string{} : pos.front();
+        if (!dd::laboratory::publish_hypotheses(execution_journals, journals_p, task, &err)) {
+            std::cerr << "lab: " << err << "\n";
+            return 1;
+        }
+        return 0;
+    }
     if (action == "next-id") {
         std::cout << dd::laboratory::next_experiment_id(journals_p) << "\n";
         return 0;
@@ -579,7 +596,12 @@ int cmd_lab(int argc, char** argv) {
         if (!load_corpus_file(corpus)) return 1;
         auto j = dd::laboratory::open_experiment_journal(journals_p, exp_id, &err);
         if (!j) { std::cerr << "lab: " << err << "\n"; return 1; }
-        auto g = dd::laboratory::approval_gate(*j, exp_id, corpus, &err);
+        auto g = dd::laboratory::approval_gate(*j, exp_id, corpus, &err, operator_approved);
+        j.reset();
+        if (g.rollback_required && !runner.remove_candidate(exp_id, &err)) {
+            std::cerr << "lab rollback: " << err << "\n";
+            return 1;
+        }
         for (const auto& e : g.evidence) std::cout << "evidence: " << e << "\n";
         std::cout << "verdict: " << g.verdict << "\n";
         std::cout << (g.promote_ok ? "promotion: APPROVED" : "promotion: refused") << "\n";
@@ -597,6 +619,8 @@ int cmd_lab(int argc, char** argv) {
                   << "hypothesis: " << (h.hypothesis.empty() ? "(none)" : h.hypothesis) << "\n"
                   << "metric: " << (h.metric.empty() ? "(none)" : h.metric) << "\n"
                   << "started: " << (h.started ? "yes" : "no") << "\n";
+        if (!h.source_task.empty())
+            std::cout << "source: " << h.source_task << " event " << h.source_seq << "\n";
         if (h.started) std::cout << "worktree: " << h.worktree << " (from " << h.git_ref << ")\n";
         std::cout << "finished: " << (h.finished ? "yes" : "no") << "\n"
                   << "outcomes: " << h.outcomes.size() << "\n"

@@ -18,6 +18,7 @@ struct Detection {
     std::string signature;   // fixed: the error signature that stopped recurring; long: the topic key
     double score = 0;
     Episode slice;
+    std::vector<std::string> facts = {};
     uint32_t end_turn = 0, end_round = 0;   // the last round of the slice: what the recorder drops
 };
 

@@ -90,6 +90,7 @@ struct ScheduleOptions {
     // side effects are never re-run and dependents unblock immediately.
     // Empty means a fresh run (the normal path).
     std::set<std::string> pre_committed;
+    std::map<std::string, core::Json> prior_results;
 };
 
 // W14: explicit separation between transport/dispatch success, tool-level
@@ -182,6 +183,8 @@ public:
     // (each {criterion, evidence, verifier, ok}). Empty when the task never
     // reached verification (cancelled / needs-recovery). Valid after run().
     const std::vector<core::Json>& task_verification() const { return task_verification_; }
+    std::uint64_t terminal_seq() const { return terminal_seq_; }
+    const std::string& persistence_error() const { return persistence_error_; }
 
 private:
     // True when every node idx depends on has reached Committed.
@@ -191,7 +194,7 @@ private:
     bool journal_event(const std::string& node_id, EventType type,
                        const core::Json& payload,
                        Durability durability = Durability::Buffered,
-                       std::string* err = nullptr);
+                       std::string* err = nullptr, std::uint64_t* seq = nullptr);
     // Capability + budget recheck immediately before an operation. Returns
     // false (and journals AuthorizationRefused) when the node may not run.
     bool authorize_node(std::size_t idx);
@@ -220,6 +223,8 @@ private:
     // W17 (Phase 3): task-level verification outcomes (Phase 2), exposed to
     // the coordinator so the round-result payload can carry evidence refs.
     std::vector<core::Json> task_verification_;
+    std::uint64_t terminal_seq_ = 0;
+    std::string persistence_error_;
     std::vector<OperationOutcome> outcomes_;  // pre-sized, one slot per node
     // W12: per-grant authorization count, keyed by index into
     // graph_.graph.task.grants. Drives the grant resource-budget recheck in

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -82,7 +83,8 @@ ProposalKeys proposal_accepted_keys();
 // already-consumed counts are accounted for when checking grant budgets.
 Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& registry,
                         std::uint64_t now_ns = 0,
-                        const std::vector<std::uint64_t>* prior_grant_usage = nullptr);
+                        const std::vector<std::uint64_t>* prior_grant_usage = nullptr,
+                        const std::set<std::string>& pre_committed = {});
 
 // The capabilities an effect requires. Read is the only effect that needs no
 // grant; everything else names one. Kept here, next to the check that uses

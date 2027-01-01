@@ -54,6 +54,7 @@ struct Event {
         std::string graph_digest;       // the graph digest from the same event
         std::vector<std::string> criteria;  // the acceptance criteria that were evaluated
         bool all_passed = false;        // whether every criterion passed
+        std::string journal_dir;
         std::string final_state;        // the terminal state name (Succeeded, Partial, Failed, ...)
     };
     std::optional<TaskOutcome> task;    // Type::TaskVerifiedSuccess / TaskVerifiedFailure

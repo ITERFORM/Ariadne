@@ -227,6 +227,8 @@ std::string canonical_json(const ExecutionGraph& g) {
         core::obj_set(node, "depends_on", sorted_copy(n.depends_on));
         core::obj_set(node, "id", core::json_str(n.id));
         core::obj_set(node, "operation", op);
+        if (n.verification) core::obj_set(node, "verification", core::json_bool(true));
+        if (!n.replaces.empty()) core::obj_set(node, "replaces", core::json_str(n.replaces));
         core::arr_push(nodes, node);
     }
 
@@ -239,6 +241,12 @@ std::string canonical_json(const ExecutionGraph& g) {
 
 std::string graph_digest(const ExecutionGraph& g) {
     return core::sha256_hex(canonical_json(g));
+}
+
+std::string node_digest(const NodeSpec& node) {
+    ExecutionGraph graph;
+    graph.nodes.push_back(node);
+    return graph_digest(graph);
 }
 
 }  // namespace execution

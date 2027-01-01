@@ -57,4 +57,9 @@ bool derive_hypotheses_for_task(const std::filesystem::path& journal_root,
                                  std::vector<Hypothesis>& out,
                                  std::string* err);
 
+// Publish evidence-backed experiments, idempotently per source pattern.
+bool publish_hypotheses(const std::filesystem::path& execution_root,
+                        const std::filesystem::path& laboratory_root,
+                        const std::string& task_id, std::string* err);
+
 }  // namespace dd::laboratory

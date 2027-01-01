@@ -926,6 +926,7 @@ static int test_proposal_intercept() {
         ag.tool_delay = 0.0;
         ag.fabric_enabled = true;
         ag.fabric_workspace = ws.string();
+        ag.fabric_journal_dir = (ws / "journals").string();
         ag.fabric_source_revision = "rev123";
         ag.fabric_grants = {execution::CapabilityGrant{"files.write", ws.string(), "operator", 0, 0}};
 

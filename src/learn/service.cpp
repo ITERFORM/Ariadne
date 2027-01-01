@@ -1,6 +1,11 @@
 #include "dd/learn/service.hpp"
 
 #include "dd/learn/task_detector.hpp"
+#include "dd/core/sha256.hpp"
+#include "dd/execution/journal.hpp"
+#include "dd/laboratory/hypothesis.hpp"
+
+#include <charconv>
 
 #include <algorithm>
 #include <cstdint>
@@ -121,28 +126,72 @@ void LearnService::handle(const know::Event& e) {
                 .failed = e.call.failed,
                 .ts = static_cast<int64_t>(e.ts_ns / 1000000000ull),
             }});
-        // W17 (Phase 4): task-verified outcomes enter the learn pipeline only
-        // with a verification reference (journal seq + graph digest). A record
-        // without one is rejected at ingestion (constraint 6: unverified model
-        // claims never enter). The reference ties the learned outcome to the
-        // durable execution journal that proved it.
         else if (e.type == T::TaskVerifiedSuccess || e.type == T::TaskVerifiedFailure) {
-            if (!e.task || !e.task->journal_seq.empty() == false || e.task->graph_digest.empty()) {
-                // Rejected: no verification reference. Count it but do not record.
+            if (!e.task || opt_.execution_journal_root.empty()) {
                 ++rejected_;
-            } else {
-                // Accepted: record as an OutcomeRec with the verification reference.
+                return;
+            }
+            const auto& task = *e.task;
+            const auto dir = opt_.execution_journal_root / task.task_id;
+            std::uint64_t seq = 0;
+            const auto id = std::string_view(task.task_id);
+            const auto ref = std::string_view(task.journal_seq);
+            const auto parsed = std::from_chars(ref.data(), ref.data() + ref.size(), seq);
+            if (!id.starts_with("proposal-") || id.find_first_not_of("0123456789abcdef-", 9) !=
+                    std::string_view::npos ||
+                parsed.ec != std::errc{} || parsed.ptr != ref.data() + ref.size() ||
+                dir != fs::path(task.journal_dir)) {
+                ++rejected_;
+                return;
+            }
+            std::error_code ec;
+            if (!fs::is_directory(fs::symlink_status(dir, ec)) || ec) {
+                ++rejected_;
+                return;
+            }
+            const auto round = execution::verified_round(dir, task.task_id, seq);
+            const bool success = e.type == T::TaskVerifiedSuccess;
+            if (!round || round->graph_digest != task.graph_digest ||
+                (round->state == "succeeded") != success || round->state != task.final_state) {
+                ++rejected_;
+                return;
+            }
+
+            std::set<std::string> recorded;
+            const auto checks = success ? std::vector<std::string>{"task:verified"} : round->failed_criteria;
+            for (const auto& criterion : checks) {
+                std::string normalized = criterion.substr(0, criterion.find("||"));
+                if (normalized.starts_with("result:")) normalized = "result:ok";
+                const std::string signature = (success ? "strategy-" : "failure-") +
+                    core::sha256_hex(round->task_shape + "\n" + normalized).substr(0, 20);
+                if (!recorded.insert(signature).second) continue;
                 OutcomeRec rec;
                 rec.uri.kind = know::Kind::Skill;
-                rec.uri.id = "task:" + e.task->task_id;
-                rec.outcome = (e.type == T::TaskVerifiedSuccess) ? Outcome::Helped : Outcome::Failed;
+                rec.uri.id = signature;
+                rec.outcome = success ? Outcome::Helped : Outcome::Failed;
                 rec.trigger = "task_verified";
-                rec.terms = e.task->criteria;
+                const auto kind_end = normalized.find(':', normalized.find(':') + 1);
+                rec.terms.push_back(normalized.substr(0, kind_end));
+                for (const auto& tool : round->tools) {
+                    if (rec.terms.size() == 8) break;
+                    if (tool.size() <= 48 && tool.find_first_not_of(
+                            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+                            std::string::npos)
+                        rec.terms.push_back(tool);
+                }
                 rec.ts = static_cast<int64_t>(e.ts_ns / 1000000000ull);
-                rec.verification = VerificationRef{e.task->journal_seq, e.task->graph_digest};
-                ledger_->record(Record{std::move(rec)});
-                ++outcomes_;
+                rec.verification = VerificationRef{task.journal_seq, task.graph_digest, task.task_id};
+                if (ledger_->record(Record{std::move(rec)})) ++outcomes_;
+                else ++rejected_;
             }
+            if (!opt_.lab_journal_root.empty() && !success) {
+                std::string err;
+                if (!laboratory::publish_hypotheses(opt_.execution_journal_root,
+                                                    opt_.lab_journal_root, task.task_id, &err))
+                    ++rejected_;
+            }
+            if (opt_.author) author_now(e.turn);
+            return;
         }
         observer_->feed(e);
     }

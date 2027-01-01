@@ -100,41 +100,37 @@ std::string category_for(const std::vector<std::string>& bins) {
 
 std::optional<Draft> TemplateAuthor::author(const Detection& d) const {
     const Episode& ep = d.slice;
-    // W17 (Phase 4): task-verified outcomes produce failure-cause or strategy
-    // skills. The task_pattern detector fires when recurring task-verified
-    // outcome patterns are found in the ledger. The signature is the task URI
-    // (task:<task_id>), which identifies the pattern.
-    if (d.kind == "task_pattern") {
-        // The signature is the task URI. Extract the task id and create a
-        // skill draft that references the verified outcome.
-        const std::string task_uri = d.signature;
-        std::string task_id = task_uri;
-        if (task_uri.find("task:") == 0) task_id = task_uri.substr(5);
-
+    if (d.kind == "task_failure" || d.kind == "task_strategy") {
+        if (d.facts.empty()) return std::nullopt;
+        const bool failure = d.kind == "task_failure";
+        const std::string check = d.facts.front();
+        std::string tools;
+        for (std::size_t i = 1; i < d.facts.size(); ++i)
+            tools += (tools.empty() ? "" : ", ") + d.facts[i];
+        if (tools.empty()) tools = "the recorded graph operations";
         Draft out;
-        out.kind = "task_pattern";
-        out.category = "learned";  // task-verified skills go in the learned category
+        out.kind = d.kind;
+        out.category = "learned";
+        out.name = "task-" + d.signature;
         out.episode = ep.empty() ? std::string() : ep.digest();
-
-        // The skill name: "task-<task_id>-<hash>"
-        const std::string stem = slugify(know::terms_of(task_id), 2);
-        if (stem.empty()) return std::nullopt;
-        const std::string id = core::sha256_hex("task|" + task_uri).substr(0, 6);
-        out.name = "task-" + stem + "-" + id;
-        out.tags = {"task-verified", "learned"};
-
-        // The gist: a one-line summary of the verified outcome.
-        out.gist = know::utf8_head("Task-verified pattern: " + normalise(task_id, home_, 120), 200);
-
-        // The body: reference the verified outcome and the criteria.
-        std::string b = "# " + out.name + "\n\n";
-        b += "## Verified Outcome\n\n";
-        b += "Task `" + normalise(task_id, home_, 80) + "` produced a verified outcome.\n\n";
-        b += "## Evidence\n\n";
-        b += "This skill was distilled from task-verified outcomes in the execution journal.\n";
-        b += "The verification reference ties this skill to the durable trace that proved it.\n\n";
-        b += "_Distilled from verified task outcomes; check it still applies before relying on it._\n";
-        out.body = b;
+        out.tags = {"task-verified", failure ? "failure-cause" : "strategy"};
+        out.gist = know::utf8_head((failure ? "Diagnose recurring failure of " :
+                                     "Reuse a verified execution strategy for ") + check + " with " + tools, 200);
+        out.body = "# " + out.name + "\n\n";
+        out.body += "## Prerequisites\n\nA proposed graph with operations matching " + tools +
+                    " and an independently checkable outcome.\n\n";
+        out.body += "## Decision rules\n\n";
+        out.body += failure
+            ? "Inspect the producer and its dependencies when " + check +
+              " fails. Preserve committed work and change the failed producer or supply the missing evidence.\n\n"
+            : "Keep the recorded operation order and check the outcome after the producing nodes commit. "
+              "Use a verification node when evidence requires running a tool.\n\n";
+        out.body += "## Counterexamples\n\nA successful tool exit can coexist with a missing artifact "
+                    "or a failed task criterion. A different dependency graph needs fresh verification.\n\n";
+        out.body += "## Recovery\n\nResume the same task after inspecting its journal. "
+                    "An ambiguous side effect needs operator recovery before another execution.\n\n";
+        out.body += "## Regression tests\n\nExercise the same criterion with both valid and missing evidence. "
+                    "Confirm that a resumed graph preserves committed nodes.\n";
         out.digest = core::sha256_hex(out.name + "\n" + out.body).substr(0, 16);
         return out;
     }

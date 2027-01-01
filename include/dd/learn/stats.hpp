@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -50,7 +51,13 @@ struct CallAgg {
     uint8_t dur_pos = 0;         // next write slot
 };
 
+struct VerifiedPattern {
+    std::set<std::string> task_ids;     // retries of the same task do not increase support
+    std::vector<std::string> facts;    // criterion adapter and tools, without arguments or paths
+};
+
 struct Stats {
+    std::map<std::string, VerifiedPattern> verified_patterns;
     std::unordered_map<std::string, CardStats> cards;      // key: Uri::str()
     std::map<std::string, Assoc> assoc;                    // key: card '\x1f' term (ordered: deterministic serialisation)
     std::map<std::string, CallAgg> calls;                  // key: tool '\x1f' command class (ordered: deterministic serialisation)

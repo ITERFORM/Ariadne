@@ -25,11 +25,14 @@ namespace dd::laboratory {
 struct ExperimentProposedRecord {
     std::string hypothesis;   // the falsifiable claim, one sentence
     std::string metric;       // what will be measured to decide it
+    std::string source_task = {};
+    std::uint64_t source_seq = 0;
 };
 
 struct CandidateStartedRecord {
     std::string worktree;     // the candidate's directory (home state, outside the repo)
     std::string git_ref;      // the commit-ish it was cut from
+    std::string baseline_commit = {};
 };
 
 // One corpus command's outcome inside a candidate run.
@@ -46,6 +49,8 @@ struct CommandOutcomeRecord {
 struct CandidateFinishedRecord {
     std::string exp_id;
     std::vector<CommandOutcomeRecord> outcomes;  // one per corpus command, in corpus order
+    std::vector<CommandOutcomeRecord> baseline = {};
+    std::string corpus_digest = {};
 };
 
 struct ScorecardComputedRecord {
@@ -57,6 +62,7 @@ struct ScorecardComputedRecord {
 struct PromotionDecidedRecord {
     std::string exp_id;
     bool promote;             // the approval gate's verdict
+    bool operator_approved = false;
     std::vector<std::string> evidence;
     std::string why;          // empty when promoted; otherwise the reason
 };
@@ -111,9 +117,14 @@ struct ExperimentHistory {
     int experiments_seen = 0;        // ExperimentProposed records for this id
     std::string hypothesis;          // from the ExperimentProposed record (latest)
     std::string metric;
+    std::string source_task;
+    std::string source_seq;
     bool started = false;            // a CandidateStarted record exists
     std::string worktree;
     std::string git_ref;
+    std::string baseline_commit;
+    std::string corpus_digest;
+    std::vector<CommandOutcomeRecord> baseline;
     bool finished = false;           // a CandidateFinished record exists
     std::vector<CommandOutcomeRecord> outcomes;  // the latest CandidateFinished's outcomes
     bool scored = false;             // a ScorecardComputed record exists

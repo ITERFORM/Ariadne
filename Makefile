@@ -47,7 +47,9 @@ EXECUTION := src/execution/graph.cpp src/execution/validate.cpp \
            src/core/sha256.cpp
 # W11 — the architectural evolution laboratory: journal records, the worktree
 # candidate runner, the scorecard fold and the approval gate.
-LABORATORY := src/laboratory/records.cpp src/laboratory/runner.cpp src/laboratory/gate.cpp src/laboratory/hypothesis.cpp
+LAB_JOURNAL := src/laboratory/records.cpp src/laboratory/hypothesis.cpp
+LABORATORY := $(LAB_JOURNAL) src/laboratory/runner.cpp src/laboratory/gate.cpp
+LEARN_EXECUTION := src/execution/graph.cpp src/execution/journal.cpp $(LAB_JOURNAL)
 TOOLRUN := src/tools/shell.cpp src/tools/fs_tools.cpp src/tools/path_security.cpp
 
 AGENT := src/agent/agent.cpp src/agent/chat_stream.cpp src/agent/tape_window.cpp
@@ -116,7 +118,7 @@ MS := src/agent/message_sanitization.cpp
 HOMEINIT := src/core/home_init.cpp src/core/default_config.cpp
 KNOW := src/know/types.cpp src/know/text.cpp src/know/bm25.cpp src/know/catalogue.cpp src/know/skills.cpp src/know/wiring.cpp src/know/signal.cpp src/know/engineering.cpp src/know/working_set.cpp src/know/trigger.cpp src/know/deliver.cpp src/know/prompt.cpp src/know/memory_catalogue.cpp src/know/tool_catalogue.cpp src/know/router.cpp src/know/policy.cpp src/know/resolver.cpp src/know/tripwire.cpp src/know/scan.cpp
 # what the know module links against: the skill scanner, sha256, config, the home; and the pod's side (recall, maze, deck)
-LEARN := $(wildcard src/learn/*.cpp) src/core/crc32c.cpp $(PROVENANCE)   # the sink names its writer
+LEARN := $(wildcard src/learn/*.cpp) src/core/crc32c.cpp $(PROVENANCE) $(LEARN_EXECUTION)   # the sink names its writer
 KNOWDEP := $(KNOW) $(SKILLS) $(SHA256) $(CONFIG) $(COREHOME)
 KNOWPOD := src/context/recall.cpp src/context/maze.cpp src/context/deck.cpp $(NET) $(MCP) $(TSEARCH) $(TOOLS)
 
@@ -190,8 +192,8 @@ $(BUILD)/ariadne-skills: $(LEARN) $(PROVENANCE) $(CORE) $(KNOWDEP) $(KNOWPOD) $(
 # The know pod and the context organs are here for the same reason as in ariadne: the delegate
 # children are the parent's instances now -- they carry the resolver (find/skills_list/skill_load),
 # the proxied maze tools and the slot probe, so this binary links the machinery those need.
-$(BUILD)/ariadne-agent: $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(DESKTOP) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_agent_main.cpp
-	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(DESKTOP) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) src/dd_agent_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-agent
+$(BUILD)/ariadne-agent: $(LEARN) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(DESKTOP) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP) $(wildcard include/dd/*.hpp include/dd/*/*.hpp) src/dd_agent_main.cpp
+	$(CXX) $(CXXFLAGS) -fopenmp $(sort $(LEARN) $(CORE) $(COREHOME) $(SKILLS) $(TOOLS) $(EXECUTION) $(TOOLRUN) $(TOOLLIMITS) $(THINTS) $(PATCH) $(FUZZY) $(APPLY) $(PROVENANCE) $(INTERRUPT) $(DELEGATE) $(VISION) $(DESKTOP) $(AGENT) $(CONFIG) $(HTTPLLM) $(NET) $(KNOWDEP) $(KNOWPOD) $(CONTEXT) $(MCP)) src/dd_agent_main.cpp -pthread -lcurl -o $(BUILD)/ariadne-agent
 
 # The atlas Panel: 3D telemetry viewer for limbo. GLFW+OpenGL, polls /v1/telemetry.
 PANEL := src/panel/telemetry_client.cpp src/panel/renderer.cpp

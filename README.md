@@ -50,7 +50,7 @@ Since v0.2.0, Ariadne evolved from a clean agent loop into a **hardened native e
 - **Architectural Evolution Laboratory (`ariadne-skills lab`, `src/laboratory/`):**
   - Falsifiable hypotheses, detached candidate worktrees outside the repo, supervised corpus runs, content-addressed artifacts, pure-fold scorecards over journal bytes, and gated promotion/rollback.
 - **Closed Autonomous Loop (W17, 2027-01):**
-  - Planning → execution → verification → learning → laboratory. The agent proposes an execution graph through an internal tool, the existing execution fabric runs it, an independent verifier decides task success, the durable journal makes every round recoverable and replannable, verified outcomes feed the learning pipeline, and the evolution laboratory derives hypotheses from verified bottlenecks. No new conversational machinery — the loop closes around what already ships. See [`docs/PLAN-AUTONOMOUS-LOOP.md`](docs/PLAN-AUTONOMOUS-LOOP.md).
+  - The TUI and headless agent can submit graphs through the execution fabric. The verifier records its verdict before the agent can resume the same task. Learning can turn recurring verified outcomes into probation skills and journaled lab hypotheses. See [`docs/PLAN-AUTONOMOUS-LOOP.md`](docs/PLAN-AUTONOMOUS-LOOP.md).
 
 ---
 
@@ -381,15 +381,22 @@ Ariadne speaks standard OpenAI-compatible `/v1` streaming (`src/agent/http_llm.c
 
 ```mermaid
 flowchart LR
-    PROP["lab propose\nfalsifiable hypothesis + metric"] --> START["lab start id --ref\ndetached candidate worktree"]
-    START --> RUN["lab run id --corpus\nsupervised shell + artifact hashes"]
-    RUN --> GATE["lab gate id --corpus\npure journal fold → scorecard"]
-    GATE --> DEC{"Within baseline\n& checks pass?"}
-    DEC -- "Yes" --> PROM["Promote + journal decision"]
-    DEC -- "No" --> ROLL["lab rollback\nremove worktree; evidence survives"]
+    PROP["lab derive or lab propose"] --> START["lab start ID --ref REF"]
+    START --> RUN["lab run ID --corpus FILE"]
+    RUN --> GATE["lab gate ID --corpus FILE"]
+    GATE -- "Regression" --> ROLL["Remove candidate and journal rollback"]
+    GATE -- "Pass plus --approve" --> PROM["Record operator approval"]
 ```
 
-The candidate worktree lives outside the repository and holds no handle on its own evidence. Scorecards are pure folds over the append-only journal bytes (`include/dd/laboratory/`, verified by `tests/laboratory_test.cpp` and acceptance corpus cases K & L).
+The runner measures baseline and candidate worktrees with the same corpus
+under the native sandbox. It refuses to run commands when the host cannot
+enforce the required isolation. Scorecards fold recorded measurements and
+the corpus identity. The gate can record approval, and the production
+checkout is never edited by the lab.
+
+`ariadne-skills lab derive [TASK_ID]` publishes hypotheses from execution
+journals. Use `--execution-journals` for a custom journal root. `lab status ID`
+shows the execution task and event sequence behind a derived hypothesis.
 
 ---
 

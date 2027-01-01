@@ -28,6 +28,8 @@
 #include "dd/tools/registry.hpp"
 #include "dd/tools/tool.hpp"
 
+#include "dd/learn/service.hpp"
+
 #include <curl/curl.h>
 #include <cerrno>
 #include <climits>
@@ -187,6 +189,8 @@ int main(int argc, char** argv) {
         agent.fabric_workspace = std::filesystem::current_path(ec).string();
     }
     agent.fabric_source_revision = dd::execution::resolve_git_revision(agent.fabric_workspace);
+    if (agent.fabric_source_revision.empty())
+        agent.fabric_source_revision = cfg.get_string("execution.fabric.source_revision");
     agent.fabric_process_profile =
         dd::execution::parse_execution_profile(cfg.get_string("execution.fabric.process_profile"));
     agent.fabric_grants = dd::execution::parse_fabric_grants(
@@ -195,6 +199,24 @@ int main(int argc, char** argv) {
     // (A1). register_proposal_tool holds the guard so the two registration sites
     // cannot drift.
     dd::execution::register_proposal_tool(reg, agent.fabric_enabled);
+    std::unique_ptr<dd::learn::LearnService> learner;
+    if (agent.fabric_enabled && (!cfg.has("learn.enabled") || cfg.get_bool("learn.enabled"))) {
+        dd::learn::ServiceOptions options;
+        options.dir = home.learn();
+        options.skills_root = home.skills();
+        options.project_dir = agent.fabric_workspace;
+        options.execution_journal_root = agent.fabric_journal_dir;
+        options.lab_journal_root = home.state() / "execution" / "lab" / "journals";
+        options.feedback = !cfg.has("learn.feedback") || cfg.get_bool("learn.feedback");
+        options.author = cfg.get_bool("learn.author");
+        options.govern = !cfg.has("learn.govern") || cfg.get_bool("learn.govern");
+        if (cfg.has("learn.max_drafts_per_day"))
+            options.max_drafts_per_day = static_cast<int>(cfg.get_int("learn.max_drafts_per_day"));
+        std::string why_learning;
+        learner = dd::learn::LearnService::start(std::move(options), &why_learning);
+        if (learner) agent.fabric_outcomes = learner->sink();
+        else if (!why_learning.empty()) std::cerr << "learn: " << why_learning << "\n";
+    }
 
     // the same ledger the TUI keeps: the plan rides the ephemeral prompt, not the tape
     dd::tools::TodoStore todos;

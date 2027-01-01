@@ -61,7 +61,7 @@ All in `namespace dd::learn`, `include/dd/learn/`, `src/learn/`. Depends on `kno
 `EventSink` and `Overlay` interfaces, never on `learn` (dependency rule `learn -> know -> mem -> core`).
 
 The graph as shipped. `LearnService` is the only object the composition root constructs
-(`include/dd/learn/service.hpp:56`, `src/dd_tui.cpp:1687`); everything else is private to it, and the two
+(`include/dd/learn/service.hpp:58`, `src/dd_tui.cpp:1687`); everything else is private to it, and the two
 interfaces it implements are `know`'s, not its own (`include/dd/learn/sink.hpp:24`,
 `include/dd/learn/overlay.hpp:27`).
 
@@ -273,10 +273,10 @@ evidence about the *selector*, not about the skill: a card nobody read is not a 
 
 `Lifecycle` is a table of `Transition{from, to, why, guard}` (`include/dd/learn/lifecycle.hpp:48-52`); guards read
 `Stats` only, so the policy is data and each transition is a one-line test. It is stepped by
-`LearnService::curate()`, not by the `Curator` (`src/learn/service.cpp:134-140`) — one pass per tick, at most one
+`LearnService::curate()`, not by the `Curator` (`src/learn/service.cpp:239-245`) — one pass per tick, at most one
 transition per skill, gated by `learn.govern` (`src/dd_tui.cpp:1437`). Governance keeps running when drafting is
 off, or a hub the offer bar keeps surfacing sits in probation until a 60-day timer clears it
-(`include/dd/learn/service.hpp:52-52`). Nothing is deleted by the harness: Retired skills move to
+(`include/dd/learn/service.hpp:42-45`). Nothing is deleted by the harness: Retired skills move to
 `skills/.retired/` and remain recoverable (the distilled-retention incident,
 `bug_distilled_retention_deleted_curated`, is why).
 
@@ -292,13 +292,13 @@ rebuild the catalogues for evidence the ranking does not use. `Router` reads tha
 a card is offered. The near-miss boost now applies only to a card nobody offered — a card offered a lot and opened never
 is refused, not starved, so the curator no longer pushes a hub up while its own demand says stop. It also writes
 `<home>/learn/report.md` (top movers, dormant cards, rejected drafts and why, hubs), from
-`LearnService::curate()` (`src/learn/service.cpp:143`).
+`LearnService::curate()` (`src/learn/service.cpp:247`).
 - The plan named a `Governor` holding budgets: at most 3 drafts per day, 40 learned skills active, 1 sidekick
   call in flight, plus the kill switches (`learn.enabled`, `learn.author`, `learn.feedback`, and a
   `<home>/learn/OFF` file checked by presence, no polling). **No `Governor` class shipped.** The budget that
   exists is one field and one counter: `ServiceOptions::max_drafts_per_day = 3`
   (`include/dd/learn/service.hpp:43`), enforced against a day-stamped counter in
-  `LearnService::author_now()` (`src/learn/service.cpp:105-109`) — so the cap is per calendar day and resets
+  `LearnService::author_now()` (`src/learn/service.cpp:209-216`) — so the cap is per calendar day and resets
   on the first draft after midnight. The kill switches are read at construction: `learn.enabled`
   (`src/dd_tui.cpp:1240`) decides whether the service starts at all, and an empty `<home>/learn/OFF` file stops
   it before the ledger is opened (`src/learn/service.cpp:14-16`); `learn.feedback` (`src/dd_tui.cpp:1307`)
@@ -392,6 +392,22 @@ Classes live in `include/dd/learn/` and `src/learn/`; the seams into `know` are 
 | Inspection | `inspect` (`status`, `why`, `export_jsonl`, `forget`), `ariadne-skills learn ...`, `/learn` | `make learn-inspect-test` |
 
 Where things sit: the journal and snapshots in `<home>/learn/`, the curator's `report.md` beside them, learned skills in `<home>/skills/<category>/<name>/SKILL.md`, forgotten ones in `<home>/skills/.retired/` (the scanner skips that folder). `ariadne-skills learn` reads the ledger without opening it for writing, so it is safe beside a running TUI; `forget` is the one writer and should not run at the same moment as a TUI that is learning. Switches: `learn.enabled`, `learn.feedback`, `learn.author`, `learn.max_drafts_per_day`, and an empty `<home>/learn/OFF` file.
+
+## Verified execution outcomes
+
+The TUI and headless agent queue a reference after a proposal reaches a
+durable terminal verdict. The learning worker replays the cited round from
+the configured execution journal. It checks the graph digest and requires
+the complete set of journaled criterion verdicts. Cancelled or ambiguous
+rounds and references without matching evidence receive no credit.
+
+The ledger persists the task id, terminal sequence, and graph digest in its
+version 3 outcome records. Older unrelated outcomes remain readable. The
+fold groups distinct tasks by graph shape and criterion. Replanning one run
+does not increase its support count. With `learn.author` enabled, repeated
+successes can yield a strategy and repeated failures can yield a candidate
+for diagnosing the failure. Both go through the reviewer and start in
+probation. Evidence-backed failures also populate the lab journal.
 
 ## 11. Later: forging with Mazemaker
 

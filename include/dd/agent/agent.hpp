@@ -1,4 +1,5 @@
 #pragma once
+#include "dd/know/event.hpp"
 // dd/agent/agent.hpp — the agent run loop (port of run_agent.py AIAgent core).
 //
 // Faithful to the Python loop semantics:
@@ -128,6 +129,7 @@ public:
     // threshold content-addressed in artifact_dir.
     std::string fabric_journal_dir;
     std::string fabric_artifact_dir;
+    std::shared_ptr<know::EventSink> fabric_outcomes;
     // W10: bounded resource-aware scheduling (§11). When on, the Scheduler
     // clamps batch concurrency under memory pressure; it never widens a cap,
     // never grants, never reorders.

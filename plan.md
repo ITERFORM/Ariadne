@@ -429,3 +429,11 @@ The hand-off invariant is part of done: `src` and `include` carry no mutex, no
 `lock_guard` and no `condition_variable`, no cross-thread hand-off uses a queue, and
 every `std::deque` left in a header names the one thread that owns it. `make tsan`
 covers every site W10 touches, not only the ring.
+
+
+## W17 — Autonomous execution loop
+
+See [the autonomous loop plan](docs/PLAN-AUTONOMOUS-LOOP.md) for the phase
+criteria and runtime contract. The integration probe drives the existing
+agent loop through a failed criterion, resume, verified learning, and a
+journal-backed lab proposal.

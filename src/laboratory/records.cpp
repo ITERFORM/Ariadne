@@ -43,7 +43,8 @@ bool append_record(Journal& j, EventType type, const std::string& exp_id,
         if (err) *err = "record rejected: " + why;
         return false;
     }
-    if (j.append(ev) == 0) {
+    const auto write = j.append_with(ev, execution::Durability::Sync);
+    if (!write.appended || !write.durable) {
         if (err) *err = "journal append failed (write or sync error; see counters)";
         return false;
     }
@@ -129,8 +130,9 @@ std::unique_ptr<Journal> open_experiment_journal(const std::filesystem::path& jo
         if (err) *err = "journal_root is empty";
         return nullptr;
     }
-    if (exp_id.empty()) {
-        if (err) *err = "exp_id is empty";
+    if (exp_id.empty() || exp_id.front() == '.' ||
+        exp_id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != std::string::npos) {
+        if (err) *err = "invalid experiment id";
         return nullptr;
     }
     std::filesystem::path dir = journal_root / exp_id;
@@ -147,6 +149,10 @@ bool record_experiment_proposed(Journal& j, const std::string& exp_id,
     Json p = dd::core::json_obj();
     dd::core::obj_set(p, "hypothesis", dd::core::json_str(rec.hypothesis));
     dd::core::obj_set(p, "metric", dd::core::json_str(rec.metric));
+    if (rec.source_seq) {
+        dd::core::obj_set(p, "source_task", dd::core::json_str(rec.source_task));
+        dd::core::obj_set(p, "source_seq", dd::core::json_str(std::to_string(rec.source_seq)));
+    }
     return append_record(j, EventType::ExperimentProposed, exp_id, p, err);
 }
 
@@ -155,6 +161,7 @@ bool record_candidate_started(Journal& j, const std::string& exp_id,
     Json p = dd::core::json_obj();
     dd::core::obj_set(p, "worktree", dd::core::json_str(rec.worktree));
     dd::core::obj_set(p, "git_ref", dd::core::json_str(rec.git_ref));
+    dd::core::obj_set(p, "baseline_commit", dd::core::json_str(rec.baseline_commit));
     return append_record(j, EventType::CandidateStarted, exp_id, p, err);
 }
 
@@ -163,6 +170,8 @@ bool record_candidate_finished(Journal& j, const std::string& exp_id,
     Json p = dd::core::json_obj();
     dd::core::obj_set(p, "exp_id", dd::core::json_str(rec.exp_id));
     dd::core::obj_set(p, "outcomes", outcomes_to_json(rec.outcomes));
+    dd::core::obj_set(p, "baseline", outcomes_to_json(rec.baseline));
+    dd::core::obj_set(p, "corpus_digest", dd::core::json_str(rec.corpus_digest));
     return append_record(j, EventType::CandidateFinished, exp_id, p, err);
 }
 
@@ -184,6 +193,7 @@ bool record_promotion_decided(Journal& j, const std::string& exp_id,
     Json p = dd::core::json_obj();
     dd::core::obj_set(p, "exp_id", dd::core::json_str(rec.exp_id));
     dd::core::obj_set(p, "promote", dd::core::json_bool(rec.promote));
+    dd::core::obj_set(p, "operator_approved", dd::core::json_bool(rec.operator_approved));
     dd::core::obj_set(p, "evidence", ev);
     dd::core::obj_set(p, "why", dd::core::json_str(rec.why));
     return append_record(j, EventType::PromotionDecided, exp_id, p, err);
@@ -236,14 +246,26 @@ bool fold_experiment(const std::filesystem::path& journal_root,
                 out.experiments_seen++;
                 out.hypothesis = get_str("hypothesis");
                 out.metric = get_str("metric");
+                out.source_task = get_str("source_task");
+                out.source_seq = get_str("source_seq");
                 break;
             case EventType::CandidateStarted:
                 out.started = true;
                 out.worktree = get_str("worktree");
                 out.git_ref = get_str("git_ref");
+                out.baseline_commit = get_str("baseline_commit");
+                out.finished = out.scored = out.promotion_decided = out.promoted = out.rolled_back = false;
+                out.baseline.clear();
+                out.outcomes.clear();
+                out.corpus_digest.clear();
                 break;
             case EventType::CandidateFinished:
                 out.finished = true;
+                out.scored = out.promotion_decided = out.promoted = false;
+                out.corpus_digest = get_str("corpus_digest");
+                if (const Json* baseline = dd::core::json_get(p, "baseline"))
+                    out.baseline = outcomes_from_json(*baseline);
+                else out.baseline.clear();
                 if (const Json* v = dd::core::json_get(p, "outcomes"); v)
                     out.outcomes = outcomes_from_json(*v);
                 break;
@@ -260,6 +282,7 @@ bool fold_experiment(const std::filesystem::path& journal_root,
                 break;
             case EventType::RollbackPerformed:
                 out.rolled_back = true;
+                out.promoted = false;
                 break;
             default:
                 break;  // a journal may carry other records; the fold ignores them

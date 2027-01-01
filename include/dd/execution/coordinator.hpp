@@ -125,6 +125,10 @@ struct ProposalOutcome {
     // verification. These are the evidence references the round-result payload
     // carries back to the agent.
     std::vector<core::Json> task_verification;
+    std::string graph_digest;
+    std::uint64_t terminal_seq = 0;
+    std::vector<core::Json> node_results;
+    std::vector<std::uint64_t> node_sequences;
     std::string error;        // rejection/failure reason; empty when the graph ran
     bool scheduled = false;   // the graph reached the Scheduler (regardless of verdicts)
 };

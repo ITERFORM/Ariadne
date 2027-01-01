@@ -1,203 +1,165 @@
-// dd::laboratory::hypothesis — derive falsifiable hypotheses from journaled
-// bottlenecks (W17 Phase 5).
-
 #include "dd/laboratory/hypothesis.hpp"
 
 #include <algorithm>
-#include <filesystem>
 #include <map>
-#include <set>
 
-#include "dd/core/json.hpp"
+#include "dd/core/sha256.hpp"
+#include "dd/laboratory/records.hpp"
 
 namespace dd::laboratory {
-
 namespace {
 
-// A bottleneck key: task_id + node_id. Two failures with the same key are the
-// same bottleneck pattern.
-struct BottleneckKey {
-    std::string task_id;
-    std::string node_id;
+using execution::EventType;
+using execution::Journal;
+using execution::JournalEvent;
+namespace fs = std::filesystem;
 
-    bool operator<(const BottleneckKey& other) const {
-        if (task_id != other.task_id) return task_id < other.task_id;
-        return node_id < other.node_id;
-    }
-};
-
-// Extracts the failure reason from a journal event's payload.
-std::string extract_reason(const dd::execution::JournalEvent& ev) {
-    // CheckFailed: payload has "check" and "reason" fields.
-    // NodeFailed: payload has "reason" field.
-    // TaskTerminal: payload has "state" and optionally "reason".
-    const dd::core::Json* reason = dd::core::json_get(ev.payload, "reason");
-    if (reason && reason->type == dd::core::Json::Str) {
-        return reason->str;
-    }
-    // Fallback: use the event type name.
-    return dd::execution::event_type_name(ev.type);
+std::string text(const JournalEvent& event, const char* key) {
+    const auto* value = core::json_get(event.payload, key);
+    return value && value->type == core::Json::Str ? value->str : std::string{};
 }
 
-// Derives a measurable improvement metric from a bottleneck.
-std::string derive_metric(const Bottleneck& /*bottleneck*/) {
-    // The metric is a measurable improvement: reduce wall time, reduce failures,
-    // or improve verification pass rate. The exact metric depends on the bottleneck
-    // type, but for now we use a generic metric.
-    // In a real implementation, this would be more sophisticated, analyzing the
-    // failure pattern and proposing a specific metric.
-    return "reduce wall time by 20%";
-}
+bool fold_task(const fs::path& dir, std::vector<Hypothesis>& out, std::string* err) {
+    std::map<std::string, Bottleneck> bottlenecks;
+    std::vector<JournalEvent> round;
+    std::map<std::string, std::vector<JournalEvent>> timings;
+    const auto replay = Journal::replay(dir, [&](const JournalEvent& event) {
+        if (event.task_id != dir.filename()) return;
+        if (event.type == EventType::TaskCreated) round.clear();
+        if (event.type == EventType::CheckFailed || event.type == EventType::NodeFailed ||
+            event.type == EventType::OperationResult)
+            round.push_back(event);
+        if (event.type != EventType::TaskTerminal) return;
+        const auto state = text(event, "state");
+        if (state != "failed" && state != "partial" && state != "succeeded") return;
+        for (const auto& observed : round) {
+            if (observed.type == EventType::OperationResult) {
+                const auto* ok = core::json_get(observed.payload, "ok");
+                const auto* duration = core::json_get(observed.payload, "duration_ns");
+                if (ok && ok->b && duration && duration->num > 0) timings[observed.node_id].push_back(observed);
+                continue;
+            }
+            std::string reason = text(observed, "criterion");
+            if (reason.empty()) reason = text(observed, "reason");
+            if (reason.empty()) reason = text(observed, "error");
+            if (reason.empty()) reason = execution::event_type_name(observed.type);
+            const auto signature = std::string(execution::event_type_name(observed.type)) +
+                                   "\n" + observed.node_id + "\n" + reason;
+            auto [it, inserted] = bottlenecks.try_emplace(signature, Bottleneck{
+                observed.task_id, observed.node_id, observed.seq, observed.type, reason, 1});
+            if (!inserted) {
+                ++it->second.occurrence_count;
+                it->second.seq = observed.seq;
+            }
+        }
+        round.clear();
+    });
+    if (replay.bad_segments || replay.chain_broken || replay.undecodable || replay.newer) {
+        if (err) *err = "cannot derive hypotheses from damaged journal " + dir.string();
+        return false;
+    }
 
-// Derives a falsifiable claim from a bottleneck.
-std::string derive_claim(const Bottleneck& bottleneck) {
-    // The claim is a falsifiable statement: "A candidate that [does X] will
-    // [achieve metric]". The exact claim depends on the bottleneck, but for now
-    // we use a generic claim.
-    // In a real implementation, this would be more sophisticated, analyzing the
-    // failure pattern and proposing a specific architectural change.
-    return "A candidate that optimizes the failing node will " + derive_metric(bottleneck);
+    for (const auto& [signature, bottleneck] : bottlenecks) {
+        Hypothesis h;
+        h.exp_id = "exp-journal-" + core::sha256_hex(bottleneck.task_id + "\n" + signature).substr(0, 24);
+        h.bottleneck = bottleneck;
+        if (bottleneck.type == EventType::CheckFailed) {
+            h.claim = "A candidate can satisfy the recorded check under the same regression corpus.";
+            h.metric = "Reduce failures of the cited check from the observed " +
+                       std::to_string(bottleneck.occurrence_count) + " to zero.";
+        } else {
+            h.claim = "A candidate can complete the cited operation on the input that failed.";
+            h.metric = "Zero failed invocations of the cited operation on the regression corpus.";
+        }
+        out.push_back(std::move(h));
+    }
+    for (const auto& [node, samples] : timings) {
+        if (samples.size() < 2) continue;
+        const auto duration = [](const JournalEvent& event) {
+            return core::json_get(event.payload, "duration_ns")->num;
+        };
+        const auto [fastest, slowest] = std::minmax_element(samples.begin(), samples.end(),
+            [&](const JournalEvent& a, const JournalEvent& b) { return duration(a) < duration(b); });
+        if (duration(*slowest) <= duration(*fastest) * 2) continue;
+        Hypothesis h;
+        h.exp_id = "exp-journal-" + core::sha256_hex(slowest->task_id + "\nlatency\n" + node).substr(0, 24);
+        h.bottleneck = {slowest->task_id, node, slowest->seq, EventType::OperationResult,
+                        "observed wall-clock variation", static_cast<int>(samples.size())};
+        h.claim = "A candidate can bring the slow input closer to the same operation's fastest observed run.";
+        h.metric = "Reduce the cited operation's slow-case duration from " +
+            std::to_string(duration(*slowest) / 1e6) + " ms to " +
+            std::to_string(duration(*fastest) / 1e6) + " ms or less.";
+        out.push_back(std::move(h));
+    }
+    return true;
 }
 
 }  // namespace
 
-bool derive_hypotheses(const std::filesystem::path& journal_root,
-                       std::vector<Hypothesis>& out,
-                       std::string* err) {
+bool derive_hypotheses(const fs::path& root, std::vector<Hypothesis>& out, std::string* err) {
     out.clear();
     if (err) err->clear();
-
-    // Scan journal_root for task journal directories.
     std::error_code ec;
-    if (!std::filesystem::exists(journal_root, ec) || ec) {
-        // No journal root is not an error: no hypotheses.
-        return true;
+    fs::directory_iterator entries(root, ec);
+    if (ec == std::errc::no_such_file_or_directory) return true;
+    if (ec) {
+        if (err) *err = ec.message();
+        return false;
     }
-
-    // Fold failures into bottleneck patterns.
-    std::map<BottleneckKey, Bottleneck> bottlenecks;
-
-    for (const auto& entry : std::filesystem::directory_iterator(journal_root, ec)) {
+    std::vector<fs::path> tasks;
+    for (auto it = entries; it != fs::directory_iterator{}; it.increment(ec)) {
         if (ec) break;
-        if (!entry.is_directory()) continue;
-
-        // Replay this task's journal.
-        auto replay_fn = [&bottlenecks](const dd::execution::JournalEvent& ev) {
-            // Only care about failure events.
-            if (ev.type == dd::execution::EventType::CheckFailed) {
-                // CheckFailed is always a bottleneck.
-            } else if (ev.type == dd::execution::EventType::NodeFailed) {
-                // NodeFailed is always a bottleneck.
-            } else if (ev.type == dd::execution::EventType::TaskTerminal) {
-                // TaskTerminal is only a bottleneck if the state is not "Succeeded".
-                const dd::core::Json* state = dd::core::json_get(ev.payload, "state");
-                if (state && state->type == dd::core::Json::Str && state->str == "Succeeded") {
-                    return;  // Not a bottleneck.
-                }
-            } else {
-                return;
-            }
-
-            BottleneckKey key{ev.task_id, ev.node_id};
-            auto it = bottlenecks.find(key);
-            if (it == bottlenecks.end()) {
-                // New bottleneck.
-                Bottleneck b;
-                b.task_id = ev.task_id;
-                b.node_id = ev.node_id;
-                b.seq = ev.seq;
-                b.type = ev.type;
-                b.reason = extract_reason(ev);
-                b.occurrence_count = 1;
-                bottlenecks[key] = b;
-            } else {
-                // Existing bottleneck: increment count, update seq to the latest.
-                it->second.occurrence_count++;
-                it->second.seq = ev.seq;  // Use the latest seq.
-            }
-        };
-
-        dd::execution::Journal::replay(entry.path(), replay_fn);
+        if (fs::is_directory(it->symlink_status(ec))) tasks.push_back(it->path());
+        if (ec) break;
     }
-
-    // Convert bottlenecks to hypotheses.
-    for (const auto& [key, bottleneck] : bottlenecks) {
-        Hypothesis h;
-        h.exp_id = "exp-" + std::to_string(out.size() + 1);  // Placeholder; real exp_id is assigned by the lab.
-        h.claim = derive_claim(bottleneck);
-        h.metric = derive_metric(bottleneck);
-        h.bottleneck = bottleneck;
-        out.push_back(h);
+    if (ec) {
+        if (err) *err = ec.message();
+        return false;
     }
-
+    std::sort(tasks.begin(), tasks.end());
+    for (const auto& task : tasks)
+        if (!fold_task(task, out, err)) return false;
     return true;
 }
 
-bool derive_hypotheses_for_task(const std::filesystem::path& journal_root,
-                                 const std::string& task_id,
-                                 std::vector<Hypothesis>& out,
-                                 std::string* err) {
+bool derive_hypotheses_for_task(const fs::path& root, const std::string& task_id,
+                                std::vector<Hypothesis>& out, std::string* err) {
     out.clear();
     if (err) err->clear();
-
-    // Find the task's journal directory.
-    std::filesystem::path task_journal = journal_root / task_id;
+    const fs::path component(task_id);
+    if (component.empty() || component.filename() != component || component == "." || component == "..") {
+        if (err) *err = "invalid task id";
+        return false;
+    }
     std::error_code ec;
-    if (!std::filesystem::exists(task_journal, ec) || ec) {
-        // No journal for this task is not an error: no hypotheses.
-        return true;
+    const auto status = fs::symlink_status(root / component, ec);
+    if (ec == std::errc::no_such_file_or_directory) return true;
+    if (ec || !fs::is_directory(status)) {
+        if (err) *err = "execution journal is not a task directory";
+        return false;
     }
+    return fold_task(root / component, out, err);
+}
 
-    // Fold failures into bottleneck patterns.
-    std::map<BottleneckKey, Bottleneck> bottlenecks;
-
-    auto replay_fn = [&bottlenecks](const dd::execution::JournalEvent& ev) {
-        // Only care about failure events.
-        if (ev.type == dd::execution::EventType::CheckFailed) {
-            // CheckFailed is always a bottleneck.
-        } else if (ev.type == dd::execution::EventType::NodeFailed) {
-            // NodeFailed is always a bottleneck.
-        } else if (ev.type == dd::execution::EventType::TaskTerminal) {
-            // TaskTerminal is only a bottleneck if the state is not "Succeeded".
-            const dd::core::Json* state = dd::core::json_get(ev.payload, "state");
-            if (state && state->type == dd::core::Json::Str && state->str == "Succeeded") {
-                return;  // Not a bottleneck.
-            }
-        } else {
-            return;
-        }
-
-        BottleneckKey key{ev.task_id, ev.node_id};
-        auto it = bottlenecks.find(key);
-        if (it == bottlenecks.end()) {
-            // New bottleneck.
-            Bottleneck b;
-            b.task_id = ev.task_id;
-            b.node_id = ev.node_id;
-            b.seq = ev.seq;
-            b.type = ev.type;
-            b.reason = extract_reason(ev);
-            b.occurrence_count = 1;
-            bottlenecks[key] = b;
-        } else {
-            // Existing bottleneck: increment count, update seq to the latest.
-            it->second.occurrence_count++;
-            it->second.seq = ev.seq;  // Use the latest seq.
-        }
-    };
-
-    dd::execution::Journal::replay(task_journal, replay_fn);
-
-    // Convert bottlenecks to hypotheses.
-    for (const auto& [key, bottleneck] : bottlenecks) {
-        Hypothesis h;
-        h.exp_id = "exp-" + std::to_string(out.size() + 1);  // Placeholder.
-        h.claim = derive_claim(bottleneck);
-        h.metric = derive_metric(bottleneck);
-        h.bottleneck = bottleneck;
-        out.push_back(h);
+bool publish_hypotheses(const fs::path& execution_root, const fs::path& laboratory_root,
+                        const std::string& task_id, std::string* err) {
+    std::vector<Hypothesis> hypotheses;
+    const bool read = task_id.empty() ? derive_hypotheses(execution_root, hypotheses, err)
+                                     : derive_hypotheses_for_task(execution_root, task_id, hypotheses, err);
+    if (!read) return false;
+    for (const auto& h : hypotheses) {
+        auto journal = open_experiment_journal(laboratory_root, h.exp_id, err);
+        if (!journal) return false;
+        ExperimentHistory history;
+        if (!fold_experiment(laboratory_root, h.exp_id, history, err)) return false;
+        if (history.experiments_seen) continue;
+        ExperimentProposedRecord proposal;
+        proposal.hypothesis = h.claim;
+        proposal.metric = h.metric;
+        proposal.source_task = h.bottleneck.task_id;
+        proposal.source_seq = h.bottleneck.seq;
+        if (!record_experiment_proposed(*journal, h.exp_id, proposal, err)) return false;
     }
-
     return true;
 }
 

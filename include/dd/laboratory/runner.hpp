@@ -34,6 +34,7 @@ struct Corpus {
 // Parses corpus JSON (the shape tests/fixtures/laboratory/corpus.json has).
 // Strict: a missing or malformed field is an error, never a default.
 bool load_corpus(const std::string& json_text, Corpus& out, std::string* err);
+std::string corpus_digest(const Corpus& corpus);
 
 struct ShellOutcome {
     bool refused = false;   // the supervisor's shell policy refused the command
@@ -80,7 +81,6 @@ private:
     std::filesystem::path journal_root_;
     std::filesystem::path worktrees_root_;
     std::string repo_root_;
-    bool git(const std::string& args, std::string* out, std::string* err);
 };
 
 }  // namespace dd::laboratory

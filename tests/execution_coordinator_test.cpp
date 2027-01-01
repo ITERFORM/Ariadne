@@ -1001,6 +1001,7 @@ static void test_a7_parse_proposal_has_caller() {
     CoordinatorOptions opt;
     opt.enabled = true;
     opt.workspace = ws;
+    opt.journal_dir = fresh_dir("jr_a7");
     opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
     ExecutionCoordinator coord(&reg, opt);
 
@@ -1082,13 +1083,11 @@ static void test_a15_revision_journaled() {
     opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
     ExecutionCoordinator coord(&reg, opt);
 
-    // Round 1: fresh run (no revision event — a fresh run has no prior revision).
     auto out1 = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
     CHECK(out1.error.empty());
     CHECK(out1.scheduled);
 
-    // Round 2: resume — this is revision 1.
-    core::Json proposal2 = make_proposal("fx_write", ws + "/b.txt");
+    core::Json proposal2 = make_proposal("fx_write", ws + "/a.txt");
     core::obj_set(proposal2, "resume_task_id", core::json_str(out1.task_id));
     auto out2 = coord.run_proposal(proposal2);
     CHECK(out2.error.empty());
@@ -1133,28 +1132,66 @@ static void test_a16_revision_replacement_rules() {
     CHECK(out1.scheduled);
     CHECK(out1.final_state == "succeeded");
 
-    // Round 2: a revision that tries to change n0's tool is rejected — the
-    // committed node's operation is immutable (its side effect already ran).
-    core::Json proposal_bad = make_proposal("fx_write", ws + "/a.txt");
-    // Change the node's tool to something else (simulate a revision that alters
-    // the committed node). We do this by editing the node's tool field.
-    const core::Json* nodes = core::json_get(proposal_bad, "nodes");
-    CHECK(nodes && nodes->type == core::Json::Arr && !nodes->arr.empty());
-    if (nodes && !nodes->arr.empty()) {
-        core::obj_set(*nodes->arr[0], "tool", core::json_str("fx_unknown"));
+    auto changed = make_proposal("fx_write", ws + "/b.txt");
+    core::obj_set(changed, "resume_task_id", core::json_str(out1.task_id));
+    const auto rejected = coord.run_proposal(changed);
+    CHECK(!rejected.scheduled);
+    CHECK(rejected.error.find("committed node") != std::string::npos);
+
+    auto unchanged = make_proposal("fx_write", ws + "/a.txt");
+    core::obj_set(unchanged, "resume_task_id", core::json_str(out1.task_id));
+    CHECK(coord.run_proposal(unchanged).final_state == "succeeded");
+
+    // An intent persisted before a crash cannot be blindly scheduled again.
+    {
+        auto journal = Journal::open(out1.journal_dir, {});
+        CHECK(journal != nullptr);
+        JournalEvent intent;
+        intent.task_id = out1.task_id;
+        intent.node_id = "interrupted";
+        intent.type = EventType::OperationIntent;
+        intent.payload = core::json_obj();
+        CHECK(journal->append_with(intent, Durability::Sync).durable);
     }
-    auto out_bad = coord.run_proposal(proposal_bad);
-    CHECK(!out_bad.error.empty());
-    // The revision is rejected because the unknown tool fails validation.
-    // In a real scenario, a registered tool would be used to test the immutability check.
-    CHECK(out_bad.error.find("unknown_tool") != std::string::npos);
-    CHECK(!out_bad.scheduled);
+    const auto blocked = coord.run_proposal(unchanged);
+    CHECK(!blocked.scheduled);
+    CHECK(blocked.error.find("operator recovery") != std::string::npos);
+
 }
 
 // A17: the round result to the agent contains per-node verdicts and evidence
 // references (task-level verification outcomes). The payload shape is checked:
 // node_verdicts is non-empty, and task_verification carries the criterion
 // verdicts with evidence.
+static void test_proposal_rejects_shell_checks_before_dispatch() {
+    const std::string ws = fresh_dir("ws_shell_check");
+    ToolRegistry reg;
+    int writes = 0;
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&](const core::Json&) {
+        ++writes;
+        return std::string(R"({"ok":true})");
+    };
+    reg.register_tool(entry);
+    CoordinatorOptions options;
+    options.enabled = true;
+    options.workspace = ws;
+    options.journal_dir = fresh_dir("jr_shell_check");
+    options.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coordinator(&reg, options);
+    auto proposal = make_proposal("fx_write", ws + "/a.txt");
+    auto checks = core::json_arr();
+    core::arr_push(checks, core::json_str("test:true"));
+    core::obj_set(*core::json_get(proposal, "nodes")->arr.front(), "acceptance_checks", checks);
+    const auto outcome = coordinator.run_proposal(proposal);
+    CHECK(!outcome.scheduled);
+    CHECK(outcome.error.find("node_check_not_in_grammar") != std::string::npos);
+    CHECK(writes == 0);
+}
+
 static void test_a17_round_result_payload() {
     const std::string ws = fresh_dir("ws_a17");
     const std::string jroot = fresh_dir("jr_a17");
@@ -1223,6 +1260,7 @@ int main() {
     test_a14_resume_committed_not_rerun();
     test_a15_revision_journaled();
     test_a16_revision_replacement_rules();
+    test_proposal_rejects_shell_checks_before_dispatch();
     test_a17_round_result_payload();
 
     if (failures == 0) {

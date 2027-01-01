@@ -37,34 +37,10 @@ std::uint64_t now_ns() {
             .count());
 }
 
-// W17 (Phase 3): replays a task's journal and returns the tool name each
-// Committed node ran with, keyed by node id. Used to reject a revision that
-// would alter an already-committed node (its side effect already happened, so
-// its operation is immutable). Only nodes with a recorded OperationIntent are
-// returned; a committed node without one cannot be compared and is skipped.
-std::map<std::string, std::string> committed_node_tools(const std::filesystem::path& jdir,
-                                                        const std::string& task_id) {
-    std::map<std::string, std::string> tools;
-    // The set of committed node ids, from the reconstruct fold.
-    std::set<std::string> committed;
-    const Reconstruction rec = reconstruct(jdir);
-    const auto it = rec.tasks.find(task_id);
-    if (it != rec.tasks.end()) {
-        for (const auto& [node_id, nr] : it->second.nodes) {
-            if (nr.state == NodeState::Committed) committed.insert(node_id);
-        }
-    }
-    if (committed.empty()) return tools;
-    // The tool each committed node ran with, from its OperationIntent record.
-    Journal::replay(jdir, [&](const JournalEvent& ev) {
-        if (ev.type != EventType::OperationIntent) return;
-        if (!committed.count(ev.node_id)) return;
-        if (const core::Json* t = core::json_get(ev.payload, "tool");
-            t && t->type == core::Json::Str) {
-            tools[ev.node_id] = t->str;
-        }
-    });
-    return tools;
+bool proposal_task_id(const std::string& id) {
+    return id.starts_with("proposal-") && id.size() > 42 && id.size() <= 62 &&
+           id[41] == '-' && id.find_first_not_of("0123456789abcdef", 9) == 41 &&
+           id.find_first_not_of("0123456789", 42) == std::string::npos;
 }
 
 std::string error_json(const std::string& msg) {
@@ -562,69 +538,99 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
         return out;
     }
 
-    // Step 2: overwrite the trusted fields runtime-side (I2). A model-supplied
-    // value is ignored; grants were already rejected by parse_proposal, so the
-    // task carries only the operator-configured grants.
-    //
-    // W17 (Phase 3): when the proposal carries a resume_task_id, this is a
-    // revision of an existing task run. The runtime reuses that id (so the
-    // journal, the committed-node reconstruction and the revision record all
-    // key off the same TaskRun identity) instead of minting a fresh one.
-    std::set<std::string> pre_committed;   // node ids already Committed (resume)
-    std::uint32_t revision_number = 0;     // 1-based; 0 = fresh run
-    if (!graph.resume_task_id.empty()) {
-        graph.task.id = graph.resume_task_id;
-        // Reconstruct the committed nodes from the durable trace so their side
-        // effects are never re-run. Fail closed if the trace cannot be read.
-        if (!opt_.journal_dir.empty()) {
-            const std::filesystem::path jdir =
-                std::filesystem::path(opt_.journal_dir) / graph.resume_task_id;
-            const Reconstruction rec = reconstruct(jdir);
-            const auto it = rec.tasks.find(graph.resume_task_id);
-            if (it == rec.tasks.end()) {
-                out.error = "resume_task_id refers to an unknown task run: " + graph.resume_task_id;
-                core::logbook::emit(core::logbook::Level::Warn, "execution", "proposal.rejected",
-                                    {{"why", core::logbook::S(out.error)}});
-                return out;
-            }
-            for (const auto& [node_id, nr] : it->second.nodes) {
-                if (nr.state == NodeState::Committed) pre_committed.insert(node_id);
-            }
-            // The revision number is 1 + the count of GraphRevisionAccepted
-            // records already in the trace (each accepted revision appends one).
-            revision_number = 1;
-            Journal::replay(jdir, [&](const JournalEvent& ev) {
-                if (ev.type == EventType::GraphRevisionAccepted) ++revision_number;
-            });
-            // W17 (Phase 3) revision replacement rules: a committed node's
-            // operation is immutable (its side effect already happened). A
-            // revision may replace FAILED nodes, but if it re-declares a
-            // committed node with a different tool, reject — the revision would
-            // silently alter work that already ran.
-            const std::map<std::string, std::string> prior_tools =
-                committed_node_tools(jdir, graph.resume_task_id);
-            for (const auto& node : graph.nodes) {
-                const auto pit = prior_tools.find(node.id);
-                if (pit == prior_tools.end()) continue;  // not committed: replaceable
-                if (node.operation.tool != pit->second) {
-                    out.error = "revision alters committed node '" + node.id + "': tool changed from '" +
-                                pit->second + "' to '" + node.operation.tool + "'";
-                    core::logbook::emit(core::logbook::Level::Warn, "execution", "proposal.rejected",
-                                        {{"why", core::logbook::S(out.error)}});
-                    return out;
-                }
-            }
-        }
-    } else {
-        graph.task.id = make_task_id("proposal");
-    }
+    const bool resume = !graph.resume_task_id.empty();
+    graph.task.id = resume ? graph.resume_task_id : make_task_id("proposal");
     graph.task.workspace = opt_.workspace;
     graph.task.source_revision = opt_.source_revision;
     graph.task.grants = opt_.grants;
+    std::set<std::string> pre_committed;
+    std::map<std::string, core::Json> prior_results;
+    std::uint64_t revision_number = 0;
+    std::unique_ptr<Journal> journal;
+    if (resume) {
+        if (opt_.journal_dir.empty() || !proposal_task_id(graph.task.id)) {
+            out.error = "resume requires a runtime proposal id and its durable journal";
+            return out;
+        }
+        const auto dir = std::filesystem::path(opt_.journal_dir) / graph.task.id;
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(dir, ec);
+        if (ec || !std::filesystem::is_directory(status)) {
+            out.error = "resume_task_id refers to an unknown task run";
+            return out;
+        }
+        JournalOptions options;
+        options.repair_torn_tail = false;
+        journal = Journal::open(dir, options, &out.error);
+        if (!journal) return out;
+        const Reconstruction rec = reconstruct(dir);
+        const auto it = rec.tasks.find(graph.task.id);
+        if (!rec.clean || rec.tasks.size() != 1 || it == rec.tasks.end() ||
+            it->second.workspace != graph.task.workspace ||
+            it->second.source_revision != graph.task.source_revision) {
+            out.error = "resume journal is invalid or belongs to a different workspace or source revision";
+            return out;
+        }
+        const TaskRecord& past = it->second;
+        revision_number = std::max<std::uint64_t>(1, past.next_revision);
+        const auto find_node = [&](const std::string& id) {
+            return std::find_if(graph.nodes.begin(), graph.nodes.end(),
+                                [&](const NodeSpec& node) { return node.id == id; });
+        };
+        for (const auto& [id, record] : past.nodes) {
+            if (record.state == NodeState::NeedsRecovery || record.effect_uncertain) {
+                out.error = "operator recovery required for node '" + id + "'";
+                return out;
+            }
+            if (record.state != NodeState::Committed) continue;
+            const auto node = find_node(id);
+            if (node == graph.nodes.end() || record.definition_digest != node_digest(*node)) {
+                out.error = "revision removes or alters committed node '" + id + "'";
+                return out;
+            }
+            pre_committed.insert(id);
+            prior_results.emplace(id, record.result);
+        }
+        std::set<std::string> replacements;
+        auto expected_criteria = past.acceptance_criteria;
+        for (auto& node : graph.nodes) {
+            if (pre_committed.count(node.id)) continue;
+            const auto same = past.nodes.find(node.id);
+            if (node.replaces.empty() && same != past.nodes.end() &&
+                same->second.state == NodeState::Failed &&
+                same->second.definition_digest != node_digest(node))
+                node.replaces = node.id;
+            if (node.replaces.empty()) continue;
+            const auto old = past.nodes.find(node.replaces);
+            if (old == past.nodes.end() || old->second.state != NodeState::Failed ||
+                (node.id != node.replaces && find_node(node.replaces) != graph.nodes.end()) ||
+                !replacements.insert(node.replaces).second) {
+                out.error = "replaces must identify one failed node being replaced";
+                return out;
+            }
+            const auto old_result = "result:" + node.replaces + ":ok";
+            for (auto& criterion : expected_criteria)
+                if (criterion == old_result) criterion = "result:" + node.id + ":ok";
+        }
+        auto proposed_criteria = graph.task.acceptance_criteria;
+        std::sort(expected_criteria.begin(), expected_criteria.end());
+        std::sort(proposed_criteria.begin(), proposed_criteria.end());
+        if (expected_criteria != proposed_criteria || past.requested_outcome != graph.task.requested_outcome) {
+            out.error = "resume must preserve the outcome and acceptance criteria of the task";
+            return out;
+        }
+    } else {
+        for (const auto& node : graph.nodes) {
+            if (!node.replaces.empty()) {
+                out.error = "replaces requires resume_task_id";
+                return out;
+            }
+        }
+    }
 
     // Step 3: validate. accept_graph resolves tools, scopes, grants, budgets.
     // Failure fails closed: nothing executes.
-    Acceptance acc = accept_graph(graph, *registry_, now_ns(), opt_.grant_usage);
+    Acceptance acc = accept_graph(graph, *registry_, now_ns(), opt_.grant_usage, pre_committed);
     if (!acc.ok) {
         out.error = "validation failed: " + acc.violations[0].code + ": " +
                     acc.violations[0].message;
@@ -635,12 +641,14 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
     ValidatedGraph vg = *acc.graph;
     if (vg.graph.revision.empty()) vg.graph.revision = vg.digest;
 
-    // Step 4: open the durable trace. Persistence failure fails closed.
-    std::unique_ptr<Journal> journal;
-    {
+    if (!journal) {
+        if (opt_.journal_dir.empty()) {
+            out.error = "execution proposals require a durable journal directory";
+            return out;
+        }
         std::string err;
         journal = open_journal(vg.graph.task.id, err);
-        if (!opt_.journal_dir.empty() && !journal) {
+        if (!journal) {
             out.error = "execution journal could not be opened: " + err;
             return out;
         }
@@ -650,11 +658,7 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
     if (!opt_.journal_dir.empty())
         out.journal_dir = (std::filesystem::path(opt_.journal_dir) / vg.graph.task.id).string();
 
-    // W17 (Phase 3): record that this revision was accepted. The event carries
-    // the 1-based revision number and the graph digest so a reader can tell
-    // which round produced which node states. Only for a resume (a fresh run
-    // has no prior revision to number).
-    if (journal_ptr && revision_number > 0) {
+    if (journal_ptr) {
         JournalEvent rev;
         rev.task_id = vg.graph.task.id;
         rev.node_id = "";  // task-level
@@ -667,7 +671,11 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
         core::obj_set(payload, "graph_digest", core::json_str(vg.digest));
         core::obj_set(payload, "resume_task_id", core::json_str(graph.resume_task_id));
         rev.payload = payload;
-        journal_ptr->append(rev);
+        const auto recorded = journal_ptr->append_with(rev, Durability::Sync);
+        if (!recorded.appended || !recorded.durable) {
+            out.error = "graph revision could not be persisted: " + recorded.error;
+            return out;
+        }
     }
 
     // The artifact store is enrichment, not a gate.
@@ -696,22 +704,43 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
     // W17 (Phase 3): on a resume, the nodes already Committed in a prior round
     // are seeded straight to Committed so their side effects are never re-run.
     opt.pre_committed = std::move(pre_committed);
+    opt.prior_results = std::move(prior_results);
 
     OperationExecutor exec = make_run_executor(vg, journal_ptr, store.get());
 
     Scheduler sched(vg, journal_ptr, exec, opt);
     const TaskState final_state = sched.run();
 
-    // Step 6: the structured verdict. Every field is runtime-side truth.
     out.scheduled = true;
     out.final_state = task_state_name(final_state);
+    out.graph_digest = vg.digest;
+    out.terminal_seq = sched.terminal_seq();
+    if (!sched.persistence_error().empty()) out.error = sched.persistence_error();
     const auto& states = sched.node_states();
-    for (std::size_t i = 0; i < states.size() && i < vg.graph.nodes.size(); ++i) {
-        out.node_verdicts.emplace_back(vg.graph.nodes[i].id, node_state_name(states[i]));
+    const auto& results = sched.results();
+    const Reconstruction replay = out.terminal_seq ? reconstruct(out.journal_dir) : Reconstruction{};
+    const auto task = replay.tasks.find(out.task_id);
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        const auto& id = vg.graph.nodes[i].id;
+        out.node_verdicts.emplace_back(id, node_state_name(states[i]));
+        core::Json result = results[i];
+        std::uint64_t seq = 0;
+        if (task != replay.tasks.end()) {
+            const auto node = task->second.nodes.find(id);
+            if (node != task->second.nodes.end()) {
+                seq = node->second.last_seq;
+                if (core::json_dump(result).size() > opt_.artifact_threshold_bytes)
+                    result = node->second.result;
+            }
+        }
+        out.node_results.push_back(std::move(result));
+        out.node_sequences.push_back(seq);
     }
-    // W17 (Phase 3): the task-level verification outcomes are evidence
-    // references the round-result payload carries back to the agent.
     out.task_verification = sched.task_verification();
+    if (!out.terminal_seq) {
+        for (auto& check : out.task_verification)
+            std::erase_if(check.obj, [](const auto& field) { return field.first == "journal_seq"; });
+    }
     return out;
 }
 
@@ -943,14 +972,16 @@ tools::ToolEntry proposal_tool_entry() {
     obj_set(task_props, "requested_outcome", str_param("what success looks like"));
     obj_set(task_props, "source_revision", str_param("source revision; overwritten runtime-side (I2)"));
     obj_set(task_props, "constraints", str_array_param("constraints on the run"));
-    obj_set(task_props, "acceptance_criteria", str_array_param("task-level acceptance criteria (grammar-checked)"));
+    obj_set(task_props, "acceptance_criteria", str_array_param(
+        "Use task:all_committed, result:<node_id>:ok, invariant:file_exists:<path>, "
+        "or invariant:file_contains:<path>||<text>."));
     obj_set(task_props, "inputs", str_array_param("task inputs"));
     obj_set(task_props, "budget", budget_obj());
     Json task = json_obj();
     obj_set(task, "type", json_str("object"));
     obj_set(task, "properties", task_props);
     Json task_req = json_arr();
-    arr_push(task_req, json_str("id"));
+    arr_push(task_req, json_str("acceptance_criteria"));
     obj_set(task, "required", task_req);
 
     // node object
@@ -962,8 +993,14 @@ tools::ToolEntry proposal_tool_entry() {
     obj_set(arguments, "description", json_str("tool arguments (JSON object)"));
     obj_set(node_props, "arguments", arguments);
     obj_set(node_props, "inputs", str_array_param("node inputs"));
-    obj_set(node_props, "acceptance_checks", str_array_param("node-level acceptance checks"));
+    obj_set(node_props, "acceptance_checks", str_array_param(
+        "Required on terminal nodes. Use result:ok or a shell-free file invariant."));
     obj_set(node_props, "budget", budget_obj());
+    Json verification = json_obj();
+    obj_set(verification, "type", json_str("boolean"));
+    obj_set(verification, "description", json_str("Marks an authorized operation collecting task evidence."));
+    obj_set(node_props, "verification", verification);
+    obj_set(node_props, "replaces", str_param("Failed node id replaced by this node on resume."));
     Json node = json_obj();
     obj_set(node, "type", json_str("object"));
     obj_set(node, "properties", node_props);
