@@ -13,6 +13,12 @@ namespace learn {
 
 namespace {
 
+// Wait budget: look again at a few times the observed tail, but never sooner than this — a call
+// that legitimately takes a moment should not be interrupted at 500ms just because the median is
+// small. kMaxBudget keeps 2*p90 from overflowing on an absurd tail.
+constexpr int64_t kMinBudget = 500;
+constexpr int64_t kMaxBudget = 3600000;  // 1 h
+
 // Nearest-rank percentile of the ring's measured durations. The ring is unordered (it is a write
 // ring), so sort a copy; dur_n slots hold the measured values, the rest are zero-fill.
 int64_t percentile(const CallAgg& a, int pct) {
@@ -58,6 +64,11 @@ std::vector<CallAdvice> call_rhythm(const Stats& s) {
         if (p90 >= 4 * p50 && p90 >= 2000) adv.text += "  bimodal: a stuck call looks like this";
         // Fast-fail: failures dominate and are short. Retrying is cheap; the pattern is worth a look.
         if (a.n && a.failed * 2 >= a.n && p50 <= 500) adv.text += "  fast-fail: cheap to retry";
+        // Wait budget: the median is what a normal call costs and the tail is what a slow one
+        // costs. Looking again at a few times the tail beats sitting out the whole timeout — a
+        // command that answers in 11ms does not deserve 120s of patience.
+        const int64_t budget = p90 > kMaxBudget / 2 ? p90 : std::max<int64_t>(2 * p90, kMinBudget);
+        adv.text += "  expect ~" + fmt_ms(p50) + ", look again at ~" + fmt_ms(budget) + " rather than waiting out the timeout";
         out.push_back(std::move(adv));
     }
     return out;

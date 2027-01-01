@@ -382,6 +382,9 @@ static void test_guidance() {
     const auto rhythm = call_rhythm(s);
     chk(rhythm.size() == 1 && rhythm[0].key == "run_terminal\x1fgit", "rhythm: speaks at kMinMeasured");
     chk(rhythm.size() == 1 && rhythm[0].text.find("p50 10ms") != std::string::npos, "rhythm: median of a constant ring");
+    // wait budget: a 10ms call is looked at again at the 500ms floor, not at the full timeout
+    chk(rhythm.size() == 1 && rhythm[0].text.find("expect ~10ms, look again at ~500ms") != std::string::npos,
+        "rhythm: a fast call gets a short wait budget");
 
     // fast-fail: failures dominate and are short
     Stats b;
@@ -402,6 +405,9 @@ static void test_guidance() {
     }
     const auto bim = call_rhythm(m);
     chk(bim.size() == 1 && bim[0].text.find("bimodal") != std::string::npos, "rhythm: a long tail is flagged bimodal");
+    // the budget follows the tail, so a slow-but-normal call is not interrupted at the floor
+    chk(bim.size() == 1 && bim[0].text.find("look again at ~18.0s") != std::string::npos,
+        "rhythm: the wait budget scales with the observed tail");
 
     // cost: per-tool lines and the shell-vs-native comparison
     Stats k;

@@ -61,7 +61,7 @@ All in `namespace dd::learn`, `include/dd/learn/`, `src/learn/`. Depends on `kno
 `EventSink` and `Overlay` interfaces, never on `learn` (dependency rule `learn -> know -> mem -> core`).
 
 The graph as shipped. `LearnService` is the only object the composition root constructs
-(`include/dd/learn/service.hpp:56`, `src/dd_tui.cpp:1681`); everything else is private to it, and the two
+(`include/dd/learn/service.hpp:56`, `src/dd_tui.cpp:1687`); everything else is private to it, and the two
 interfaces it implements are `know`'s, not its own (`include/dd/learn/sink.hpp:24`,
 `include/dd/learn/overlay.hpp:27`).
 
@@ -314,7 +314,9 @@ is refused, not starved, so the curator no longer pushes a hub up while its own 
 catalogues, so it stops first). `/learn` pins the last episode; `ariadne-skills learn status|why <skill>|report|calls|forget <skill>|export`
 for inspection. `calls` shows the call rhythm (measured durations per tool and command class) and the tool
 cost (mean result bytes and failure share per tool, shell versus native) — the same lines the curator
-report carries. `forget` writes a tombstone to the journal (the fold honours it) so a deleted learning stays deleted after
+report carries. Each rhythm line also carries the wait budget the ring implies: the median is what a
+normal call costs, and the agent is told to look again at a few times the observed tail (500ms floor)
+rather than sitting out the whole timeout. `forget` writes a tombstone to the journal (the fold honours it) so a deleted learning stays deleted after
 replay.
 
 ## 5. Why this holds for months
