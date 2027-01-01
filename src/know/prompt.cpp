@@ -148,6 +148,12 @@ std::string PromptComposer::harness_contract(const Harness& h) {
              "files you touched and what failed.\n";
     if (h.desktop)
         s += "- Isolated desktop: desktop_* tools drive Ariadne's containerized X11 display (see Desktop discipline below).\n";
+    if (h.autonomous_loop)
+        s += "- Autonomous loop: you can participate in a closed plan→execute→verify→learn→laboratory loop through the execution fabric. "
+             "Propose graphs with ariadne_submit_execution_graph; the fabric checks per-node capabilities and budgets, executes, "
+             "verifies task-level acceptance criteria, journals evidence, and ingests verified outcomes into the learning pipeline. "
+             "Journaled bottlenecks (CheckFailed, NodeFailed, non-Succeeded TaskTerminal) can be turned into falsifiable hypotheses "
+             "via dd::laboratory::hypothesis. The loop closes around what already ships — no new conversational machinery.\n";
     s += "- The tape compresses the middle of a long conversation and keeps the plan when it rebases: a "
          "fact that must survive belongs in the plan (todo) or in memory, not in a sentence you hope is "
          "still there.\n";

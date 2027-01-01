@@ -47,6 +47,7 @@ public:
         bool delegate = true;       // delegate_task is registered in this turn
         bool background = true;     // the job tool is registered
         bool desktop = false;       // desktop_* tools are registered in this turn
+        bool autonomous_loop = false; // the execution fabric and closed autonomous loop are available
         int depth = 0;              // 0: a top-level turn; >0: a delegate child
         size_t tools = 0;           // how many tools this turn's model can see
         int slots = 0;              // conversations the engine decodes at once: 0 unknown (remote), 1 one at a time, N side by side

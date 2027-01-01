@@ -1830,6 +1830,7 @@ int main(int argc, char** argv) {
             h.delegate = reg.get_schema("delegate_task") != nullptr;
             h.background = reg.get_schema("job") != nullptr;
             h.desktop = reg.get_schema("desktop_snapshot") != nullptr;
+            h.autonomous_loop = reg.get_schema("ariadne_submit_execution_graph") != nullptr;
             h.tools = reg.get_all_tool_names().size();
             h.slots = engine_slots_of(ep.info());
             h.fan = dd::tools::kDelegateMaxChildren;
