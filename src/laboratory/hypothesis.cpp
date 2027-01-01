@@ -84,9 +84,17 @@ bool derive_hypotheses(const std::filesystem::path& journal_root,
         // Replay this task's journal.
         auto replay_fn = [&bottlenecks](const dd::execution::JournalEvent& ev) {
             // Only care about failure events.
-            if (ev.type != dd::execution::EventType::CheckFailed &&
-                ev.type != dd::execution::EventType::NodeFailed &&
-                ev.type != dd::execution::EventType::TaskTerminal) {
+            if (ev.type == dd::execution::EventType::CheckFailed) {
+                // CheckFailed is always a bottleneck.
+            } else if (ev.type == dd::execution::EventType::NodeFailed) {
+                // NodeFailed is always a bottleneck.
+            } else if (ev.type == dd::execution::EventType::TaskTerminal) {
+                // TaskTerminal is only a bottleneck if the state is not "Succeeded".
+                const dd::core::Json* state = dd::core::json_get(ev.payload, "state");
+                if (state && state->type == dd::core::Json::Str && state->str == "Succeeded") {
+                    return;  // Not a bottleneck.
+                }
+            } else {
                 return;
             }
 
@@ -145,9 +153,17 @@ bool derive_hypotheses_for_task(const std::filesystem::path& journal_root,
 
     auto replay_fn = [&bottlenecks](const dd::execution::JournalEvent& ev) {
         // Only care about failure events.
-        if (ev.type != dd::execution::EventType::CheckFailed &&
-            ev.type != dd::execution::EventType::NodeFailed &&
-            ev.type != dd::execution::EventType::TaskTerminal) {
+        if (ev.type == dd::execution::EventType::CheckFailed) {
+            // CheckFailed is always a bottleneck.
+        } else if (ev.type == dd::execution::EventType::NodeFailed) {
+            // NodeFailed is always a bottleneck.
+        } else if (ev.type == dd::execution::EventType::TaskTerminal) {
+            // TaskTerminal is only a bottleneck if the state is not "Succeeded".
+            const dd::core::Json* state = dd::core::json_get(ev.payload, "state");
+            if (state && state->type == dd::core::Json::Str && state->str == "Succeeded") {
+                return;  // Not a bottleneck.
+            }
+        } else {
             return;
         }
 

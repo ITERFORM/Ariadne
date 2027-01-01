@@ -80,3 +80,9 @@ TSAN_BINS += $(BUILD)/dd_execution_adversarial_tsan
 
 $(BUILD)/dd_execution_adversarial_asan: $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp
 	$(CXX) $(CXXFLAGS) -O1 -g -Wno-maybe-uninitialized -fsanitize=address,undefined $(CORE) $(SKILLS) $(TOOLS) $(AGENT) $(EXECUTION) tests/execution_adversarial_test.cpp -pthread -o $(BUILD)/dd_execution_adversarial_asan
+
+# W17 Phase 6 — end-to-end integration probe: proposal → execution → verification → learning → laboratory.
+$(BUILD)/dd_e2e_tests: $(CORE) $(TOOLS) $(THINTS) $(EXECUTION) $(TOOLRUN) $(LABORATORY) tests/e2e_test.cpp
+	$(CXX) $(CXXFLAGS) $(CORE) $(TOOLS) $(THINTS) $(EXECUTION) $(TOOLRUN) $(LABORATORY) tests/e2e_test.cpp -pthread -o $(BUILD)/dd_e2e_tests
+
+TEST_BINS += $(BUILD)/dd_e2e_tests
