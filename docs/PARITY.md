@@ -454,6 +454,29 @@ because it is what makes verbose honest about a result, the second because a
 turn that cannot be redirected is a turn the operator cannot steer. The last
 wave closed the hand-off: no lock, no queue, no node per delta (see above).
 
+### W17 — the closed autonomous loop (2027-01)
+
+The loop closes around what already ships: planning → execution → verification → learning → laboratory.
+
+**Phase 1 — fabric proposal tool (W17):** `ariadne_submit_execution_graph` proposes a graph through the
+internal tool interface; per-node capability + budget gate; registration; intercept; A1-A7 tests.
+
+**Phase 2 — task-level verification:** `task.acceptance_criteria` executes after nodes; evidence journaled;
+task reaches Succeeded only on full verification; A8-A13 tests.
+
+**Phase 3 — multi-round execution & replanning:** stable TaskRun; graph revisions; reconstruct committed
+nodes; `resume_task_id`; A14-A18 tests.
+
+**Phase 4 — verified learning:** ingest verified results; gate on verification reference; probation;
+no auto-promotion; A19-A21 tests.
+
+**Phase 5 — laboratory binding:** hypotheses from journaled bottlenecks (`dd::laboratory::hypothesis`);
+worktree experiments; scorecard gate; no auto-promotion; A25-A29 tests.
+
+**Phase 6 — end-to-end integration:** E2E probe proves the whole chain (A30); README/PARITY/plan updates.
+
+Proof: `make -j$(nproc) test`; `./build/dd_e2e_tests`; `./build/dd_laboratory_hypothesis_tests`.
+
 Next, in priority order, not promised: sub-agents.
 
 ## Verification

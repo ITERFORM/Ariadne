@@ -49,6 +49,8 @@ Since v0.2.0, Ariadne evolved from a clean agent loop into a **hardened native e
   - Fact-derived `EngineeringQuery` built from active session state (workspace, files, symbols, plan, failing tool/error), immediate deep recall on first unfamiliar engineering failure, and permanent regression checks in [`docs/ACCEPTANCE-CORPUS.md`](docs/ACCEPTANCE-CORPUS.md).
 - **Architectural Evolution Laboratory (`ariadne-skills lab`, `src/laboratory/`):**
   - Falsifiable hypotheses, detached candidate worktrees outside the repo, supervised corpus runs, content-addressed artifacts, pure-fold scorecards over journal bytes, and gated promotion/rollback.
+- **Closed Autonomous Loop (W17, 2027-01):**
+  - Planning → execution → verification → learning → laboratory. The agent proposes an execution graph through an internal tool, the existing execution fabric runs it, an independent verifier decides task success, the durable journal makes every round recoverable and replannable, verified outcomes feed the learning pipeline, and the evolution laboratory derives hypotheses from verified bottlenecks. No new conversational machinery — the loop closes around what already ships. See [`docs/PLAN-AUTONOMOUS-LOOP.md`](docs/PLAN-AUTONOMOUS-LOOP.md).
 
 ---
 

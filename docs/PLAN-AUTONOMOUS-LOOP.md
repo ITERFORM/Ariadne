@@ -1,6 +1,6 @@
 # PLAN — the closed autonomous loop: planning → execution → verification → learning
 
-Status: **ready to build.** Authored 2027-01-01 against Ariadne HEAD `63cb367`
+Status: **done.** Authored 2027-01-01 against Ariadne HEAD `63cb367`
 (`/home/alca/projects/ariadne`). Audience: the building harness (or engineer).
 
 This plan is self-contained. Every Befund in §1 was verified against the
