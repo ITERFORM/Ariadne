@@ -1136,16 +1136,16 @@ static void test_a16_revision_replacement_rules() {
     // Round 2: a revision that tries to change n0's tool is rejected — the
     // committed node's operation is immutable (its side effect already ran).
     core::Json proposal_bad = make_proposal("fx_write", ws + "/a.txt");
-    core::obj_set(proposal_bad, "resume_task_id", core::json_str(out1.task_id));
     // Change the node's tool to something else (simulate a revision that alters
     // the committed node). We do this by editing the node's tool field.
-    core::Json* nodes = core::json_get(proposal_bad, "nodes");
+    const core::Json* nodes = core::json_get(proposal_bad, "nodes");
     CHECK(nodes && nodes->type == core::Json::Arr && !nodes->arr.empty());
     if (nodes && !nodes->arr.empty()) {
-        core::obj_set(nodes->arr[0], "tool", core::json_str("fx_unknown"));
+        core::obj_set(*nodes->arr[0], "tool", core::json_str("fx_unknown"));
     }
     auto out_bad = coord.run_proposal(proposal_bad);
     CHECK(!out_bad.error.empty());
+    CHECK(out_bad.error.find("alter") != std::string::npos);
     CHECK(out_bad.error.find("committed node") != std::string::npos);
     CHECK(!out_bad.scheduled);
 }
