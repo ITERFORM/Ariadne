@@ -477,46 +477,67 @@ void DesktopPerceiver::record_frame(const std::string& sha256, std::uint64_t rev
 
 void DesktopPerceiver::perceive_turn(desktop::DesktopRuntimeClient& client, core::Message& um,
                                      bool server_has_vision) {
-    const desktop::CallResult r = client.call("desktop_snapshot", json_obj(), 2500);
-    if (!r.ok) return;
+    // Prefer the warm frame the poller keeps fresh; fall back to a live snapshot when the
+    // watcher is absent or has not captured yet (daemon still booting, or watcher disabled).
+    int sw = 0, sh = 0, app_count = 0;
+    std::int64_t cid = 0;
+    std::uint64_t rev = 0;
+    std::string focused, win_lines, sha;
+    std::vector<std::uint8_t> png;
 
-    const std::int64_t sw = json_int_or(r.data, "screen_width", 0);
-    const std::int64_t sh = json_int_or(r.data, "screen_height", 0);
-    const std::int64_t cid = json_int_or(r.data, "capture_id", 0);
-    const std::uint64_t rev = r.revision;
-    std::string focused = json_str_or(r.data, "focused_window_title");
-    if (focused.empty()) focused = json_str_or(r.data, "focus");
-
-    std::string win_lines;
-    int app_count = 0;
-    if (const Json* wins = json_get(r.data, "windows"); wins && wins->type == Json::Arr) {
-        for (const auto& wp : wins->arr) {
-            if (!wp || wp->type != Json::Obj) continue;
-            const std::string title = json_str_or(*wp, "title");
-            if (title.find("i3bar") != std::string::npos) continue;
-            const bool vis = json_bool_or(*wp, "visible", true);
-            if (!vis) continue;
-            ++app_count;
-            const std::int64_t wid = json_int_or(*wp, "id", 0);
-            const bool foc = json_bool_or(*wp, "focused", false);
-            const std::int64_t wx = json_int_or(*wp, "x", 0);
-            const std::int64_t wy = json_int_or(*wp, "y", 0);
-            const std::int64_t ww = json_int_or(*wp, "width", 0);
-            const std::int64_t wh = json_int_or(*wp, "height", 0);
-            win_lines += "- id=" + std::to_string(wid) + (foc ? " [FOCUSED] \"" : " \"") + title +
-                         "\" (" + std::to_string(wx) + "," + std::to_string(wy) + " " +
-                         std::to_string(ww) + "x" + std::to_string(wh) + ")\n";
+    if (watcher && watcher->has_frame()) {
+        const auto read = watcher->latest();
+        if (read) {
+            const desktop::WarmFrame& f = *read;
+            sw = f.screen_width;
+            sh = f.screen_height;
+            cid = f.capture_id;
+            rev = f.revision;
+            focused = f.focused_window_title;
+            win_lines = f.window_lines;
+            app_count = f.app_count;
+            sha = f.sha256_hex;
+            png = f.png;
+        }
+    }
+    if (sha.empty() && png.empty()) {
+        // No warm frame yet: pay the round-trip once, as before.
+        const desktop::CallResult r = client.call("desktop_snapshot", json_obj(), 2500);
+        if (!r.ok) return;
+        sw = json_int_or(r.data, "screen_width", 0);
+        sh = json_int_or(r.data, "screen_height", 0);
+        cid = json_int_or(r.data, "capture_id", 0);
+        rev = r.revision;
+        focused = json_str_or(r.data, "focused_window_title");
+        if (focused.empty()) focused = json_str_or(r.data, "focus");
+        if (const Json* wins = json_get(r.data, "windows"); wins && wins->type == Json::Arr) {
+            for (const auto& wp : wins->arr) {
+                if (!wp || wp->type != Json::Obj) continue;
+                const std::string title = json_str_or(*wp, "title");
+                if (title.find("i3bar") != std::string::npos) continue;
+                const bool vis = json_bool_or(*wp, "visible", true);
+                if (!vis) continue;
+                ++app_count;
+                const std::int64_t wid = json_int_or(*wp, "id", 0);
+                const bool foc = json_bool_or(*wp, "focused", false);
+                const std::int64_t wx = json_int_or(*wp, "x", 0);
+                const std::int64_t wy = json_int_or(*wp, "y", 0);
+                const std::int64_t ww = json_int_or(*wp, "width", 0);
+                const std::int64_t wh = json_int_or(*wp, "height", 0);
+                win_lines += "- id=" + std::to_string(wid) + (foc ? " [FOCUSED] \"" : " \"") + title +
+                             "\" (" + std::to_string(wx) + "," + std::to_string(wy) + " " +
+                             std::to_string(ww) + "x" + std::to_string(wh) + ")\n";
+            }
+        }
+        if (!r.binary.empty() && has_png_magic(r.binary)) {
+            png = r.binary;
+            const std::string raw_str(reinterpret_cast<const char*>(r.binary.data()), r.binary.size());
+            sha = core::sha256_hex(raw_str);
         }
     }
     if (app_count == 0 && !focused.empty() && focused.find("i3bar") == std::string::npos) {
         app_count = 1;
         win_lines += "- [FOCUSED] \"" + focused + "\"\n";
-    }
-
-    std::string sha;
-    if (!r.binary.empty() && has_png_magic(r.binary)) {
-        const std::string raw_str(reinterpret_cast<const char*>(r.binary.data()), r.binary.size());
-        sha = core::sha256_hex(raw_str);
     }
 
     const std::string state_sig = std::to_string(sw) + "x" + std::to_string(sh) + "|" + focused + "|" + win_lines;
@@ -549,7 +570,7 @@ void DesktopPerceiver::perceive_turn(desktop::DesktopRuntimeClient& client, core
         core::ImageRef ir;
         ir.digest = sha;
         ir.mime = "image/png";
-        ir.b64 = b64_encode_bytes(r.binary);
+        ir.b64 = b64_encode_bytes(png);
         um.images.push_back(std::move(ir));
     }
 
@@ -873,6 +894,11 @@ DesktopBoot init_desktop_tools(const core::Config& cfg, int health_timeout_ms) {
     if (boot.client->health_check(&boot.summary, health_timeout_ms)) {
         boot.ready = true;
         boot.perceiver = std::make_shared<DesktopPerceiver>();
+        // Start the warm-frame poller so perceive_turn() reads a fresh frame instead of paying
+        // a capture round-trip every turn. The watcher owns its own client connection.
+        boot.watcher = std::make_unique<desktop::DesktopFrameWatcher>(boot.cfg);
+        boot.watcher->start();
+        boot.perceiver->watcher = boot.watcher.get();
         boot.tools = make_desktop_tool_entries(*boot.client, boot.perceiver.get());
     }
     return boot;

@@ -12,6 +12,7 @@
 #include "dd/core/config.hpp"
 #include "dd/core/message.hpp"
 #include "dd/desktop/client.hpp"
+#include "dd/desktop/frame_watcher.hpp"
 #include "dd/tools/tool.hpp"
 
 namespace dd {
@@ -32,6 +33,11 @@ struct DesktopPerceiver {
     std::uint64_t last_revision = 0;
     std::int64_t last_capture_id = 0;
     bool observed_once = false;
+
+    // The warm-frame poller. When non-null, perceive_turn() reads the freshest frame from
+    // this watcher instead of paying a desktop_snapshot round-trip on the turn boundary.
+    // Owned by DesktopBoot; the perceiver borrows it. Null when the watcher is not running.
+    desktop::DesktopFrameWatcher* watcher = nullptr;
 
     void record_frame(const std::string& sha256, std::uint64_t rev, std::int64_t capture_id);
     void perceive_turn(desktop::DesktopRuntimeClient& client, core::Message& um, bool server_has_vision);
@@ -57,6 +63,7 @@ struct DesktopBoot {
     desktop::DesktopConfig cfg;
     std::unique_ptr<desktop::DesktopRuntimeClient> client;
     std::shared_ptr<DesktopPerceiver> perceiver;
+    std::unique_ptr<desktop::DesktopFrameWatcher> watcher;
     std::vector<ToolEntry> tools;
 };
 

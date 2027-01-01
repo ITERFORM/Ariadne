@@ -7,6 +7,7 @@
 #include "dd/core/message.hpp"
 #include "dd/core/sha256.hpp"
 #include "dd/desktop/client.hpp"
+#include "dd/desktop/frame_watcher.hpp"
 #include "dd/tools/desktop_tools.hpp"
 #include "dd/tools/registry.hpp"
 
@@ -566,6 +567,51 @@ int main() {
         daemon.mode.store(static_cast<int>(FakeDesktopDaemon::Mode::Hang));
         CHECK(client.call("desktop_status", core::json_obj(), 150).code == desktop::ErrorCode::Timeout,
               "hung daemon -> Timeout");
+    }
+
+    // N. Warm-frame watcher: parse_snapshot extracts the fields perceive_turn() needs, and the
+    //    poller publishes into the SnapCell so perceive_turn() can read a fresh frame.
+    {
+        // A synthetic desktop_snapshot reply with a known window set and a tiny PNG.
+        desktop::CallResult r;
+        r.ok = true;
+        r.revision = 77;
+        r.data = core::json_parse(R"({
+            "screen_width": 1920, "screen_height": 1080, "capture_id": 99,
+            "focused_window_title": "chess.com",
+            "windows": [
+                {"id": 5, "title": "chess.com - Chromium", "visible": true, "focused": true,
+                 "x": 0, "y": 0, "width": 1920, "height": 1080},
+                {"id": 1, "title": "i3bar", "visible": true, "focused": false,
+                 "x": 0, "y": 0, "width": 1920, "height": 30}
+            ]
+        })");
+        // A minimal valid PNG header so has_png_magic() passes; bytes need not decode.
+        r.binary = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3};
+
+        const desktop::WarmFrame f = desktop::DesktopFrameWatcher::parse_snapshot(r);
+        CHECK(f.revision == 77, "watcher frame carries the daemon revision");
+        CHECK(f.capture_id == 99, "watcher frame carries the capture id");
+        CHECK(f.screen_width == 1920 && f.screen_height == 1080, "watcher frame carries screen size");
+        CHECK(f.focused_window_title == "chess.com", "watcher frame carries the focused title");
+        CHECK(f.app_count == 1, "watcher frame counts only visible non-i3bar windows");
+        CHECK(f.window_lines.find("chess.com - Chromium") != std::string::npos,
+              "watcher frame renders the window line");
+        CHECK(f.window_lines.find("i3bar") == std::string::npos, "watcher frame skips i3bar");
+        CHECK(!f.sha256_hex.empty(), "watcher frame digests the PNG");
+        CHECK(f.png.size() == r.binary.size(), "watcher frame keeps the PNG bytes");
+
+        // The poller publishes into the SnapCell; a reader sees it without a daemon round-trip.
+        // Point the watcher at a socket that definitely does not exist so the result is
+        // deterministic regardless of whether a real desktopd happens to be running.
+        desktop::DesktopConfig cfg;
+        cfg.enabled = true;
+        cfg.socket_path = (dir / "no-such-desktop.sock").string();
+        desktop::DesktopFrameWatcher watcher(cfg);
+        CHECK(!watcher.has_frame(), "watcher starts empty");
+        // A missing daemon must not crash and must not publish a frame.
+        CHECK(watcher.poll_once() == false, "poll_once returns false with no daemon");
+        CHECK(!watcher.has_frame(), "no frame after a failed poll");
     }
 
     std::error_code ec;
