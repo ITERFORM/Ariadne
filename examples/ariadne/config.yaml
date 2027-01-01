@@ -145,10 +145,7 @@ logging:
 # The context tape: what each request carries.
 context:
   payload_tape: true       # render once, append only; false renders every call from scratch
-  # preserve_thinking: false # default: false when MazeMaker is configured (true without it); sends
-                             # chat_template_kwargs.preserve_thinking=false and drops all prior
-                             # reasoning at epoch boundaries so old <think> blocks stay in MazeMaker
-  reasoning_window: 3      # newest reasoning blocks kept at an epoch start (when preserve_thinking is true)
+  reasoning_window: 3      # newest reasoning blocks kept at an epoch start
   tool_group_ttl: 8        # newest tool exchanges kept whole at an epoch start
   image_window: 4          # newest image messages kept at an epoch start (< 0 keeps all; never dropped mid-epoch)
 
@@ -165,7 +162,7 @@ compression:
   prewarm: true
 
 memory:
-  turn_recall: true        # look something up for the question; false switches every offer below off
+  turn_recall: true        # look something up for the question; false skips turn-start semantic recall; local BM25 stays active
   enrich_timeout_ms: 20000 # the small calls AROUND a recall (intent, facts, graph reads, think): they run on
                            # the deep leg's own thread, so this is the pod's room, not the turn's. 5/10/15 s were
                            # hardcoded and a pod behind a tunnel blew through them under load.
@@ -188,15 +185,15 @@ skills:
 
 # What the harness looks up for the model, and when (docs/KNOWLEDGE.md).
 knowledge:
+  # standing_memories:      # local BM25 triggers keyed by a curated memory ID from this pod
+  #   12345: build test make
   deep_ms: 8000            # a turn start waits UP TO this long for the pod's recall: a local pod answers at once, a pod
                            # on another machine gets longer than one turn. Patience, not a deadline -- a late answer is
                            # carried into the next turn, never dropped. After the first answer, the wait is measured.
   deep_recall_ms: 20000    # ... and this long when the question is about the past ("what did we decide ..."). It is
                            # also the CEILING the measured patience may climb to: a pod that once took 40 s must not
                            # make every later turn wait 50 s. 60 s of a blocked turn is never a good trade.
-  proactive: true          # ask the pod BETWEEN turns, about the open ledger and the question just answered, so the next
-                           # question finds its answer already being written. A question that arrives while it runs takes
-                           # that answer over; a guess nobody took rides the next turn as background.
+  proactive: true          # prefetch between turns with an open plan. Only an identical query adopts that lookup.
   deep_required: true      # the memory is owed to the turn that asked. A turn that ends without a tool call never reaches
                            # the round where a late recall is delivered, so before the model's draft becomes the answer the
                            # harness waits for the recall still in flight (the rest of deep_recall_ms in all) and, when it
@@ -247,7 +244,7 @@ knowledge:
 learn:
   enabled: true
   feedback: true           # learn priors and query terms from what was offered and opened
-  author: false            # draft skills from fixed failures (probation first); a human skill of the same name always wins
+  author: true            # draft skills from fixed failures (probation first); a human skill of the same name always wins
   max_drafts_per_day: 3
 
 # Local tools and these stay in the window; the rest is found with tool_search.
@@ -282,7 +279,7 @@ mcp_servers:
     enabled: true
     transport: http
     url: http://127.0.0.1:8765/mcp
-    instructions: harness
+    instructions: verbatim
     # headers:                            # extra request headers; ${VAR} is read from the environment
     #   Authorization: "Bearer ${MAZEMAKER_TOKEN}"
     tools:                                # optional per-tool switch

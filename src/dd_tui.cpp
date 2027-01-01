@@ -1467,7 +1467,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    for (const auto& n : server_notes) {   // verbatim only when asked: the maze's protocol is the harness's contract below
+    for (const auto& n : server_notes) {
         const auto mode = dd::know::PromptComposer::instructions_mode(n.mode, n.url == maze_url);
         if (const std::string text = dd::know::PromptComposer::server_instructions(mode, n.text); !text.empty())
             system_prompt += (system_prompt.empty() ? "" : "\n\n")
@@ -1503,7 +1503,7 @@ int main(int argc, char** argv) {
     deck.registrar = [&](const ToolEntry& e) { add_tool(e); };
 
     // ---- the maze: what ages out of the window comes back from here ----
-    auto maze = std::make_shared<dd::context::Maze>(maze_url);
+    auto maze = std::make_shared<dd::context::Maze>(maze_url.empty() ? dd::know::maze_url_of(cfg) : maze_url);
     if (maze->configured()) maze->probe();
 
     // ---- what the harness looks up for the model: catalogues, one router, one verb to read them ----
@@ -1511,7 +1511,13 @@ int main(int argc, char** argv) {
     std::shared_ptr<dd::know::SkillCatalogue> skill_cat;
     std::shared_ptr<dd::know::MemoryCatalogue> memory_cat;
     if (skill_cfg.enabled) skill_cat = dd::know::make_skill_catalogue(skill_cfg, maze);
-    if (maze->configured()) memory_cat = std::make_shared<dd::know::MemoryCatalogue>(maze, home.cache() / "memory-cards.jsonl", skill_cfg.page_bytes);
+    if (maze->configured()) {
+        std::map<std::string, std::string> terms;
+        if (const Json* pins = cfg.get_map("knowledge.standing_memories"))
+            for (const auto& [id, value] : pins->obj)
+                if (value && value->type == Json::Str) terms.emplace(id, value->str);
+        memory_cat = std::make_shared<dd::know::MemoryCatalogue>(maze, home.cache() / "memory-cards.jsonl", skill_cfg.page_bytes, std::move(terms));
+    }
     auto tool_cat = std::make_shared<dd::know::ToolCatalogue>(deck);
     // The languages a fence in the transcript may name come off disk, from the same roots the
     // skill tree is scanned: a language the operator or the model writes into a skill file
@@ -1782,7 +1788,7 @@ int main(int argc, char** argv) {
     dd::context::EngineConfig ec;
     ec.tape = !cfg.has("context.payload_tape") || cfg.get_bool("context.payload_tape");
     ec.render.window_turns = cfg.has("memory.soak.window_turns") ? static_cast<int>(cfg.get_int("memory.soak.window_turns")) : -1;
-    ec.render.preserve_thinking = ep.preserve_thinking = cfg.has("context.preserve_thinking") ? cfg.get_bool("context.preserve_thinking") : !maze->configured(); ec.render.reasoning_window = static_cast<int>(num_or("context.reasoning_window", ec.render.preserve_thinking ? 3 : 0));
+    ec.render.reasoning_window = static_cast<int>(num_or("context.reasoning_window", 3));
     ec.render.tool_group_ttl = static_cast<int>(num_or("context.tool_group_ttl", 8)); ec.render.image_window = static_cast<int>(num_or("context.image_window", 4));
     ec.render.context_length = ep.info().n_ctx;
     ec.fast_layer_tokens = static_cast<long>(num_or("compression.fast_layer_tokens", 0));

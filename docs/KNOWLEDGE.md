@@ -26,8 +26,8 @@ model; we have 498 skills and a 54.6k rebase mark.
 
 | # | Finding | Evidence |
 |---|---|---|
-| F1 | Retrieval fires at the turn boundary (`router_->on(t)`) and on a rebase (`Rebased`); nothing looked anything up after the first tool call until W7 added the steering follow-up (`router_->on(f)`). | `src/context/engine.cpp:485`, `src/context/engine.cpp:588`, `src/context/engine.cpp:957` |
-| F2 | Closed. The system prompt once had three voices that contradicted each other: the preamble ("memory recall is only for past decisions"), the pod's ~860-token `instructions` pasted verbatim ("RECALL FIRST ... NO EXCEPTIONS", "SAVE PER TURN", `session_search`, a tool this harness does not have), and the harness paragraph ("already done ... only for what the block lacks"). Server prose is now masked, never pasted as authority: tool descriptions and the instructions text go through `SecretPolicy::ServerProse`. | `include/dd/know/prompt.hpp:6`, `src/dd_tui.cpp:1420`, `src/dd_tui.cpp:2404`, `src/tools/mcp_client.cpp:296` |
+| F1 | Retrieval fires at the turn boundary (`router_->on(t)`) and on a rebase (`Rebased`); nothing looked anything up after the first tool call until W7 added the steering follow-up (`router_->on(f)`). | `src/context/engine.cpp:496`, `src/context/engine.cpp:599`, `src/context/engine.cpp:964` |
+| F2 | Closed. The system prompt once had three voices that contradicted each other: the preamble ("memory recall is only for past decisions"), the pod's ~860-token `instructions` pasted verbatim ("RECALL FIRST ... NO EXCEPTIONS", "SAVE PER TURN", `session_search`, a tool this harness does not have), and the harness paragraph ("already done ... only for what the block lacks"). Server prose is now masked, never pasted as authority: tool descriptions and the instructions text go through `SecretPolicy::ServerProse`. | `include/dd/know/prompt.hpp:6`, `src/dd_tui.cpp:1420`, `src/dd_tui.cpp:2410`, `src/tools/mcp_client.cpp:296` |
 | F3 | Skill matching is blind and noisy.
 | F4 | Closed: the catalogue is not read once. `ariadne` builds a merged `SkillCatalogue` through `know::make_skill_catalogue` and refreshes it — `Refresher` on a timer, `poke` after a skill is opened — so a pod that was down at launch fills in while the session runs. | `src/dd_tui.cpp:1237,1355-1357,1385`, `src/know/wiring.cpp` |
 | F5 | Catalogue quality. 611 `skill:` rows are 498 skills + 5 notes posing as skills (`fix-i3-services-not-starting` was *offered* as one) + 1 AFE fragment. 107 names exist in both `builtin` and `local` (95 identical sha, 4 differ, 8 unknown). 101 cards have no body slices (`load()` then returns the 650-char card as "the skill"). 96 legacy cards carry raw frontmatter in the text. Only 134 cards have tags. | maze census |
@@ -221,7 +221,7 @@ public:
 | `SessionCatalogue` | *not built* — the soak ledger stayed in the engine (section 15) | — |
 | `Bm25f` | inverted index, field weights, normalized score | `tools::rank_documents` for skills |
 | `Distiller` | `Signal -> Query` (section 7) | the raw-text query |
-| `Trigger` (x4) | pure `plan(Signal, PlanContext, Plan&)`; `default_triggers()` builds exactly `TurnStartTrigger`, `ShiftTrigger`, `FailureTrigger`, `StallTrigger` (`src/know/trigger.cpp:130-137`) | scattered calls in `engine.cpp` |
+| `Trigger` (x4) | pure `plan(Signal, PlanContext, Plan&)`; `default_triggers()` builds exactly `TurnStartTrigger`, `ShiftTrigger`, `FailureTrigger`, `StallTrigger` (`src/know/trigger.cpp:131-138`) | scattered calls in `engine.cpp` |
 | `WorkingSet` | what is offered / opened / pinned in which epoch; repeat policy; `reattach()` | `in_window()` |
 | `Deliverer` | renders a `Delivery` for a `Placement` within a token budget | the string building in `Recaller::run` |
 | `Router` | facade: `Delivery on(Signal)`; owns the deep-leg worker and telemetry | `recaller_` + `skills_` in the engine |
@@ -363,9 +363,9 @@ classDiagram
 | Signal | Fires when | What | How | Where / budget | Guard |
 |---|---|---|---|---|---|
 | Session start | process start / `/new` | pins (`user:`+`feedback:`, flagged `invariant:`: <= 800 tokens), catalogue map (<= 250) | one `get` batch, 3 s deadline, cached copy in `<home>/cache` if the pod is down | system prefix (stable, KV-cached) | built once per launch |
-| Turn start | every non-trivial turn | skills + curated memory + tools; the pod's recall in layers (knowledge whole, skills, reasoning chains, earlier sessions, graph neighbours, facts) | local lexical sync (< 5 ms), a confident skill's or memory's head opened; deep pod recall async: ONE wide recall (24 rows, whole bodies) cut into layers by label here, deadline = `knowledge.deep_ms` or what this pod has shown it needs (+25%); a late answer rides a later round, the hold before the final answer, or the next turn, marked as its question's answer. A prefetch still running from the last turn is adopted, never duplicated | question note <= 900 tokens; the pod's block <= 2,500 of its own | skip `trivial_prompt`; ladder by confidence; rows under similarity 0.25 dropped |
+| Turn start | every non-trivial turn | skills + curated memory + tools; the pod's recall in layers (knowledge whole, skills, reasoning chains, earlier sessions, graph neighbours, facts) | local lexical sync (< 5 ms), a confident skill's or memory's head opened; deep pod recall async: ONE wide recall (24 rows, whole bodies) cut into layers by label here, deadline = `knowledge.deep_ms` or what this pod has shown it needs (+25%); a late answer rides a later round, the hold before the final answer, or the next turn, marked as its question's answer. Only an in-flight prefetch for the exact query can answer it | question note <= 900 tokens; the pod's block <= 2,500 of its own | skip `trivial_prompt`; ladder by confidence; rows under similarity 0.4 dropped |
 | Before the final answer | the model answered without a tool call while this turn's recall is still in flight (`knowledge.deep_required`) | the pod's answer | the rest of `deep_recall_ms` is waited out; what landed is appended under the draft and the model is asked once more | charged to the turn | once per turn; never on an interrupt or the last iteration |
-| Turn end (**prefetch**) | after a turn that was not interrupted | big chance: `knowledge.proactive` | the pod is asked about the open ledger + the question just answered, so its 6-24 s is spent before the next question exists; the answer is background unless a real question adopts it | charged to the turn that receives it | skipped when the pod is down, already answering, or already asked the same thing |
+| Turn end (**prefetch**) | after an uninterrupted turn with an open plan | big chance: `knowledge.proactive` | the pod is asked about the open ledger + the question just answered, so its 6-24 s is spent before the next question exists; the answer is background unless a real question adopts it | charged to the turn that receives it | skipped when the pod is down, already answering, or already asked the same thing |
 | After a tool batch (**shift**) | >= 2 new content terms (tool args, `intent`, path project/extension, binaries) not covered by this epoch's offers | skills, `invariant:` / `rule:` cards; the pod on the shift's words anchored on the question | local, plus deep async with no wait (`knowledge.mid_turn.shift_deep`) | after-tools note <= 300 | not within 2 rounds of the last note; cards once per epoch; <= `shift_deep_per_turn` pod asks per turn, never while the turn's own recall is unanswered |
 | Failure | exit != 0 / error head, and (second failure of that tool family this turn, or the error signature matches a card) | `bug:` `invariant:` `ops:` cards, debugging skills | local, plus deep async | after-tools <= 360 | one per signature |
 | Stall | identical call x2, or 3 blind explorations (`list_dir`/`read_file` misses, `ls`/`find`/`grep` with nothing new) | redirect notice + retrieval on the *question* | local + deep | after-tools <= 420 | once per turn |
@@ -480,10 +480,10 @@ the whole session" cannot happen again.
 ## 9. Prompt: one voice
 
 `PromptComposer` assembles ordered sections, each owned by a module: Role and tool preamble;
-**Retrieval contract** (from the router); Operator pins; Catalogue map; MCP notes. The pod's
-`instructions` is not pasted: `mcp_servers.<name>.instructions: harness|verbatim|off`, default
-`harness` for the maze server, which substitutes the contract below (the tool list stays; the
-protocol steps that contradict the harness, and `session_search`, go).
+**Retrieval contract** (from the router); Operator pins; Catalogue map; MCP notes. The default `verbatim` mode includes the server protocol with secret masking.
+An explicit `harness` or `off` mode omits the server text. Local BM25 also searches on continuation turns.
+The optional `knowledge.standing_memories` map associates a curated memory ID with matching terms.
+Matching entries contribute their cached gist before ordinary pointers, including when semantic recall is disabled.
 
 Contract (RFC 2119 style as in omp, ~110 words):
 
@@ -644,9 +644,9 @@ to the missing half; its cost is the pod's 6-17 s, so it stays asynchronous.
   and never past `knowledge.deep_recall_ms`. `memory.recall_timeout_ms` is the pod's own room for one request.
 - A carried answer costs its turn's token budget like any other note: what cannot be afforded waits in the carry (three is the
   most it holds) rather than being spent or thrown away.
-- **Prefetch (`knowledge.proactive`, default on).** The turn is not the unit of a recall either. At `end_turn` the router asks the
+- **Prefetch (`knowledge.proactive`, default on).** The turn is not the unit of a recall either. With an open plan at `end_turn`, the router asks the
   pod about the open ledger and the question just answered — the best available guess at what is coming — so the six to twenty
-  seconds a pod two machines away needs are spent while nothing waits on them. A question that arrives while that is still
+  seconds a pod two machines away needs are spent while nothing waits on them. An identical query that arrives while that is still
   running **adopts** it (`Router::submit_deep` sets its turn to the current one) instead of queueing a second question behind it
   on a pod that answers one at a time; a guess that lands with nobody to hand it to rides the next turn's note, prefixed
   "[Recalled between turns …]". Asking the same guess twice is refused (`last_prefetch_`), and so is asking while the pod is
@@ -657,7 +657,7 @@ to the missing half; its cost is the pod's 6-17 s, so it stays asynchronous.
   (`auto:turn:* session:*` and the rest), facts (`afe*`) — then walks the graph out from the top two knowledge rows (four
   neighbours, read back by id), takes their extracted facts, and for a temporal question this session's own turns. The top two
   knowledge rows and the first skill are rendered WHOLE (paragraphs kept, a cut row says `read_file("mem://id") has the rest`);
-  the other layers are snippets; rows under similarity 0.25 and `ariadne:plan:*` revisions are dropped. The block has its own
+  the other layers are snippets; rows under similarity 0.4 and `ariadne:plan:*` revisions are dropped. The block has its own
   budget (`knowledge.budget.deep_tokens`, 2,500). Measured through the tunnel on 2026-11-12: a recall of 6 rows at 600 chars
   took 4.0 s, 24 rows with whole bodies 4.4 s (57 KB), so the width is free; `mazemaker_recall_multi` with three angles took
   29.7 s (the angles are serialised on the pod), so multi-angle stays out of the turn; and the pod's `scope` filter leaked
