@@ -80,7 +80,7 @@ static ExecutionGraph base_graph() {
     g.task.id = "t1";
     g.task.workspace = "/home/alca/proj";
     g.task.requested_outcome = "do the thing";
-    g.task.acceptance_criteria = {"the thing is done"};
+    g.task.acceptance_criteria = {"task:all_committed"};
     g.task.budget.wall_ms = 60000;
     g.task.budget.max_output_bytes = 1024 * 1024;
     g.task.budget.max_parallel = 2;
@@ -495,7 +495,7 @@ static void test_proposal_cannot_override() {
     const core::Json proposal = mk_obj(
         {{"task",
           mk_obj({{"id", core::json_str("t1")},
-                  {"acceptance_criteria", mk_arr({core::json_str("the thing is done")})},
+                  {"acceptance_criteria", mk_arr({core::json_str("task:all_committed")})},
                   {"capabilities", mk_arr({core::json_str("files.read")})},
                   {"budget",
                    mk_obj({{"wall_ms", core::json_num(60000)},
@@ -542,7 +542,7 @@ static void test_proposal_cannot_override() {
         const core::Json with_grants = mk_obj(
             {{"task",
               mk_obj({{"id", core::json_str("t2")},
-                      {"acceptance_criteria", mk_arr({core::json_str("done")})},
+                      {"acceptance_criteria", mk_arr({core::json_str("task:all_committed")})},
                       {"grants",
                        mk_arr({mk_obj({{"capability", core::json_str("files.write")},
                                        {"resource_scope", core::json_str("*")},
@@ -598,7 +598,7 @@ static void test_parse_proposal_malformed() {
         ExecutionGraph g = parse_proposal(
             mk_obj({{"task",
                      mk_obj({{"id", core::json_str("t1")},
-                             {"acceptance_criteria", mk_arr({core::json_str("ok")})}})},
+                             {"acceptance_criteria", mk_arr({core::json_str("task:all_committed")})}})},
                     {"nodes",
                      mk_arr({mk_obj({{"id", core::json_str("n1")},
                                      {"tool", core::json_str("fx_write")},
@@ -844,6 +844,47 @@ static void test_grant_budget_validation() {
     }
 }
 
+// ---- W17 Phase 2: task-criterion grammar ----
+
+// Task acceptance criteria are a closed, shell-free grammar. Anything that
+// looks like a command or prose is rejected structurally at validation, so a
+// proposal can never smuggle a shell into the verification step.
+static void test_phase2_criterion_grammar() {
+    ToolRegistry reg = make_registry();
+
+    // Shell-like / prose criteria are rejected.
+    for (const char* bad : {"run make test", "build:make", "test:make test",
+                            "runtime:./a.out", "invariant:command_succeeds:make test",
+                            "the thing is done"}) {
+        ExecutionGraph g = base_graph();
+        g.task.acceptance_criteria = {bad};
+        g.nodes.push_back(write_node("n1", "/home/alca/proj/out.txt"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "criterion_not_in_grammar"));
+    }
+
+    // A result: criterion must reference a node that exists.
+    {
+        ExecutionGraph g = base_graph();
+        g.task.acceptance_criteria = {"result:ghost:ok"};
+        g.nodes.push_back(write_node("n1", "/home/alca/proj/out.txt"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(!acc.ok);
+        CHECK(has_code(acc, "criterion_unknown_node"));
+    }
+
+    // The shell-free grammar is accepted.
+    for (const char* good : {"task:all_committed", "result:n1:ok",
+                             "invariant:file_exists:/home/alca/proj/out.txt"}) {
+        ExecutionGraph g = base_graph();
+        g.task.acceptance_criteria = {good};
+        g.nodes.push_back(write_node("n1", "/home/alca/proj/out.txt"));
+        Acceptance acc = accept_graph(g, reg);
+        CHECK(acc.ok);
+    }
+}
+
 int main() {
     test_valid_graph();
     test_cycle();
@@ -867,6 +908,7 @@ int main() {
     test_scope_coverage();
     test_grant_issuer_trust();
     test_grant_budget_validation();
+    test_phase2_criterion_grammar();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;

@@ -120,6 +120,11 @@ struct ProposalOutcome {
     std::string final_state;  // task-state name of the terminal state; empty when not scheduled
     std::string journal_dir;  // durable trace location; empty when unpersisted
     std::vector<std::pair<std::string, std::string>> node_verdicts;  // node id -> state name
+    // W17 (Phase 3): the task-level verification outcomes (Phase 2), each
+    // {criterion, evidence, verifier, ok}. Empty when the task never reached
+    // verification. These are the evidence references the round-result payload
+    // carries back to the agent.
+    std::vector<core::Json> task_verification;
     std::string error;        // rejection/failure reason; empty when the graph ran
     bool scheduled = false;   // the graph reached the Scheduler (regardless of verdicts)
 };

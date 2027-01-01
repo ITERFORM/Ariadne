@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,12 @@ struct ScheduleOptions {
     // never reaches the executor. Empty means no gate (the batch path, which
     // already gates every call top-level, is unaffected).
     std::function<std::string(const NodeSpec&)> node_gate;
+    // W17 (Phase 3): node ids already Committed in a previous round of the
+    // same task (reconstructed from the journal on resume). The scheduler
+    // seeds these directly to Committed instead of Ready/Blocked, so their
+    // side effects are never re-run and dependents unblock immediately.
+    // Empty means a fresh run (the normal path).
+    std::set<std::string> pre_committed;
 };
 
 // W14: explicit separation between transport/dispatch success, tool-level
@@ -171,6 +178,10 @@ public:
     const std::vector<core::Json>& results() const { return results_; }
     // Each node's final state, in graph order. Valid after run().
     const std::vector<NodeState>& node_states() const { return states_; }
+    // W17 (Phase 3): the task-level verification outcomes, in criterion order
+    // (each {criterion, evidence, verifier, ok}). Empty when the task never
+    // reached verification (cancelled / needs-recovery). Valid after run().
+    const std::vector<core::Json>& task_verification() const { return task_verification_; }
 
 private:
     // True when every node idx depends on has reached Committed.
@@ -206,6 +217,9 @@ private:
     std::vector<NodeState> states_;      // per node, graph order
     std::vector<ScheduledNode> schedule_;
     std::vector<core::Json> results_;    // per dispatched node, graph order
+    // W17 (Phase 3): task-level verification outcomes (Phase 2), exposed to
+    // the coordinator so the round-result payload can carry evidence refs.
+    std::vector<core::Json> task_verification_;
     std::vector<OperationOutcome> outcomes_;  // pre-sized, one slot per node
     // W12: per-grant authorization count, keyed by index into
     // graph_.graph.task.grants. Drives the grant resource-budget recheck in

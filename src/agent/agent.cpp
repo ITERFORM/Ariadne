@@ -52,6 +52,17 @@ std::string format_proposal_result(const execution::ProposalOutcome& out) {
         core::arr_push(verdicts, v);
     }
     core::obj_set(j, "node_verdicts", std::move(verdicts));
+    // W17 (Phase 3): the round-result payload carries evidence references —
+    // the task-level verification outcomes (Phase 2) — so the agent can see
+    // which acceptance criteria passed and on what evidence, and correct or
+    // replan through the existing run_loop().
+    if (!out.task_verification.empty()) {
+        core::Json verification = core::json_arr();
+        for (const auto& outcome : out.task_verification) {
+            core::arr_push(verification, outcome);
+        }
+        core::obj_set(j, "task_verification", std::move(verification));
+    }
     return core::json_dump(j);
 }
 }  // anon

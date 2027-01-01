@@ -8,6 +8,7 @@
 #include "dd/execution/graph.hpp"
 #include "dd/execution/sandbox.hpp"
 
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -77,9 +78,52 @@ VerifyResult result_verifier(const std::string& predicate,
 //   - "result:<expr>"
 // Any malformed check or unknown adapter fails closed.
 bool commit_gate(const std::vector<std::string>& acceptance_checks,
-                 std::vector<std::string>& evidence,
-                 const std::string& workspace = "",
-                 const core::Json* tool_result = nullptr);
+                std::vector<std::string>& evidence,
+                const std::string& workspace = "",
+                const core::Json* tool_result = nullptr);
+
+// ---- task-level acceptance criteria (W17 Phase 2) ----
+
+// A parsed task-level acceptance criterion. Task criteria are shell-free by
+// construction: they are predicates over the journaled node commitment and the
+// workspace, never model-generated commands. Build/test/runtime commands are
+// regular authorized execution nodes, not task verifiers (masterplan
+// constraint: no arbitrary shell as an unverified task verifier).
+struct TaskCriterion {
+    enum class Kind { AllCommitted, NodeResult, Invariant };
+    Kind kind = Kind::AllCommitted;
+    std::string node_id;    // NodeResult: the referenced node id
+    std::string invariant;  // Invariant: the expression after "invariant:"
+};
+
+// Parses one task-level acceptance criterion. Returns false when the criterion
+// is outside the shell-free grammar, so validation can reject it structurally
+// instead of trusting the model. Grammar:
+//   "task:all_committed"
+//   "result:<node_id>:ok"
+//   "invariant:file_exists:<path>"
+//   "invariant:file_contains:<path>||<needle>"
+//   "invariant:value_in_range:<min>:<max>:<val>"
+// Anything else — build:/test:/runtime: commands, invariant:command_succeeds:,
+// or free prose — is rejected.
+bool parse_task_criterion(const std::string& criterion, TaskCriterion& out);
+
+// The verdict for one task criterion: a boolean plus the evidence line that
+// justifies it. There is no partial pass.
+struct TaskCriterionResult {
+    bool ok = false;
+    std::string evidence;
+};
+
+// Evaluates every task-level acceptance criterion against the final node
+// commitment and the workspace. `node_commitment` pairs each node id with
+// whether that node Committed. An unknown node id or an out-of-grammar
+// criterion fails closed. This is the independent task verifier: the scheduler
+// runs it in the Verifying walk, never inside a node executor.
+std::vector<TaskCriterionResult> verify_task_criteria(
+    const std::vector<std::string>& criteria,
+    const std::vector<std::pair<std::string, bool>>& node_commitment,
+    const std::string& workspace = "");
 
 }  // namespace execution
 }  // namespace dd

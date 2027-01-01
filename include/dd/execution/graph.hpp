@@ -67,6 +67,11 @@ struct ExecutionGraph {
     TaskSpec task;
     std::vector<NodeSpec> nodes;
     std::string revision;  // system-assigned; the journal (W5) records it
+    // W17 (Phase 3): when non-empty, this graph is a revision of an existing
+    // task run. The coordinator reconstructs the committed nodes from the
+    // journal under this id and skips them, so a committed side effect is
+    // never re-run. Empty means a fresh run.
+    std::string resume_task_id;
 };
 
 // ---- states (masterplan §6.3) ----

@@ -1,5 +1,6 @@
 // W4 — proposal parsing and graph acceptance. See include/dd/execution/validate.hpp.
 #include "dd/execution/validate.hpp"
+#include "dd/execution/verifier.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -455,6 +456,17 @@ ExecutionGraph parse_proposal(const core::Json& proposal, std::vector<std::strin
         if (!as_str_field(v, s, "revision", errors)) return g;
         g.revision = s;
     }
+    // W17 (Phase 3): resume_task_id ties this revision to an existing task
+    // run. The coordinator reconstructs committed nodes from the journal under
+    // this id. Bounded like a task id.
+    if (const core::Json* v = obj_get(proposal, "resume_task_id")) {
+        if (!as_str_field(v, s, "resume_task_id", errors)) return g;
+        if (s.size() > kMaxIdLen) {
+            errors.push_back("resume_task_id exceeds " + std::to_string(kMaxIdLen) + " bytes");
+            return g;
+        }
+        g.resume_task_id = s;
+    }
     return g;
 }
 
@@ -463,7 +475,7 @@ ProposalKeys proposal_accepted_keys() {
     // parser above. task.grants is absent on purpose: the parser rejects it
     // (W17, I2 — trusted grants are attached runtime-side, never proposed).
     ProposalKeys k;
-    k.top_level = {"task", "nodes", "revision"};
+    k.top_level = {"task", "nodes", "revision", "resume_task_id"};
     k.task = {"id", "workspace", "requested_outcome", "source_revision", "constraints",
               "acceptance_criteria", "inputs", "budget"};
     k.node = {"id", "depends_on", "tool", "arguments", "inputs", "acceptance_checks", "budget"};
@@ -494,6 +506,30 @@ Acceptance accept_graph(const ExecutionGraph& g, const tools::ToolRegistry& regi
         if (s.size() > kMaxTextLen)
             bad("", "acceptance_criterion_oversize",
                 "criterion exceeds " + std::to_string(kMaxTextLen) + " bytes");
+    // W17 Phase 2 — task criteria are machine-checkable and shell-free. A
+    // criterion outside the grammar (free prose, a build/test/runtime command,
+    // invariant:command_succeeds:) is a validation error, so "no arbitrary
+    // shell as a task verifier" is structural, not a promise. A result:
+    // criterion must also reference a node that exists in this graph.
+    for (const auto& s : g.task.acceptance_criteria) {
+        TaskCriterion c;
+        if (!parse_task_criterion(s, c)) {
+            bad("", "criterion_not_in_grammar",
+                "acceptance criterion is outside the shell-free grammar: '" + s + "'");
+            continue;
+        }
+        if (c.kind == TaskCriterion::Kind::NodeResult) {
+            bool known = false;
+            for (const auto& n : g.nodes)
+                if (n.id == c.node_id) {
+                    known = true;
+                    break;
+                }
+            if (!known)
+                bad("", "criterion_unknown_node",
+                    "acceptance criterion references unknown node: '" + c.node_id + "'");
+        }
+    }
     for (const auto& s : g.task.constraints)
         if (s.size() > kMaxTextLen)
             bad("", "constraint_oversize", "constraint exceeds " + std::to_string(kMaxTextLen) + " bytes");

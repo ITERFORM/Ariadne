@@ -452,7 +452,7 @@ static void test_hostile_grants_and_symlink_attacks() {
         const core::Json prop = core::json_parse_strict(R"({
             "task": {
                 "id": "evil-prop",
-                "acceptance_criteria": ["done"],
+                "acceptance_criteria": ["task:all_committed"],
                 "grants": [{"capability":"files.write","resource_scope":"*","issuer":"operator"}]
             },
             "nodes": [{
@@ -658,7 +658,7 @@ static void test_journal_faults_and_error_envelopes() {
         ExecutionGraph g;
         g.task.id = make_task_id("fault");
         g.task.workspace = ws.string();
-        g.task.acceptance_criteria = {"done"};
+        g.task.acceptance_criteria = {"task:all_committed"};
         g.task.budget = {60000, 1024 * 1024, 1, 0};
         g.task.grants = {CapabilityGrant{"files.write", ws.string(), "operator", 0, 0}};
         NodeSpec n;

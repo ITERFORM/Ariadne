@@ -203,6 +203,7 @@ const char* event_type_name(EventType t) {
         case EventType::CompensationIntent: return "compensation_intent";
         case EventType::CompensationResult: return "compensation_result";
         case EventType::TaskTerminal: return "task_terminal";
+        case EventType::GraphRevisionAccepted: return "graph_revision_accepted";
         case EventType::ExperimentProposed: return "experiment_proposed";
         case EventType::CandidateStarted: return "candidate_started";
         case EventType::CandidateFinished: return "candidate_finished";
@@ -238,6 +239,7 @@ bool event_type_from_name(std::string_view name, EventType& out) {
         {"compensation_intent", EventType::CompensationIntent},
         {"compensation_result", EventType::CompensationResult},
         {"task_terminal", EventType::TaskTerminal},
+        {"graph_revision_accepted", EventType::GraphRevisionAccepted},
         {"experiment_proposed", EventType::ExperimentProposed},
         {"candidate_started", EventType::CandidateStarted},
         {"candidate_finished", EventType::CandidateFinished},

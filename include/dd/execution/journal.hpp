@@ -63,6 +63,10 @@ enum class EventType : std::uint16_t {
     CompensationIntent,     // compensation intent durable
     CompensationResult,     // compensation result observed
     TaskTerminal,           // task reached a terminal state
+    // W17 (Phase 3): a revised graph was accepted under an existing
+    // resume_task_id. Carries the revision number and the graph digest so a
+    // reader can tell which round produced which node states.
+    GraphRevisionAccepted,
     // W11 — the architectural evolution laboratory. These ride the same
     // journal format as every other record: the scorecard is a pure fold over
     // these bytes, and the journal lives in the home state, outside every

@@ -37,6 +37,36 @@ std::uint64_t now_ns() {
             .count());
 }
 
+// W17 (Phase 3): replays a task's journal and returns the tool name each
+// Committed node ran with, keyed by node id. Used to reject a revision that
+// would alter an already-committed node (its side effect already happened, so
+// its operation is immutable). Only nodes with a recorded OperationIntent are
+// returned; a committed node without one cannot be compared and is skipped.
+std::map<std::string, std::string> committed_node_tools(const std::filesystem::path& jdir,
+                                                        const std::string& task_id) {
+    std::map<std::string, std::string> tools;
+    // The set of committed node ids, from the reconstruct fold.
+    std::set<std::string> committed;
+    const Reconstruction rec = reconstruct(jdir);
+    const auto it = rec.tasks.find(task_id);
+    if (it != rec.tasks.end()) {
+        for (const auto& [node_id, nr] : it->second.nodes) {
+            if (nr.state == NodeState::Committed) committed.insert(node_id);
+        }
+    }
+    if (committed.empty()) return tools;
+    // The tool each committed node ran with, from its OperationIntent record.
+    Journal::replay(jdir, [&](const JournalEvent& ev) {
+        if (ev.type != EventType::OperationIntent) return;
+        if (!committed.count(ev.node_id)) return;
+        if (const core::Json* t = core::json_get(ev.payload, "tool");
+            t && t->type == core::Json::Str) {
+            tools[ev.node_id] = t->str;
+        }
+    });
+    return tools;
+}
+
 std::string error_json(const std::string& msg) {
     core::Json o = core::json_obj();
     core::obj_set(o, "error", core::json_str(msg));
@@ -114,7 +144,9 @@ std::optional<ExecutionGraph> ExecutionCoordinator::build_graph(
     g.task.workspace = opt_.workspace;
     g.task.source_revision = opt_.source_revision;
     g.task.requested_outcome = "execute tool batch";
-    g.task.acceptance_criteria = {"all calls returned a result"};
+    // W17 Phase 2: task criteria are machine-checkable and shell-free. The
+    // fabric batch succeeds exactly when every dispatched call committed.
+    g.task.acceptance_criteria = {"task:all_committed"};
     g.task.budget.wall_ms = 60000;
     g.task.budget.max_output_bytes = 64 * 1024 * 1024;
     g.task.budget.max_parallel = opt_.max_parallel;
@@ -533,7 +565,59 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
     // Step 2: overwrite the trusted fields runtime-side (I2). A model-supplied
     // value is ignored; grants were already rejected by parse_proposal, so the
     // task carries only the operator-configured grants.
-    graph.task.id = make_task_id("proposal");
+    //
+    // W17 (Phase 3): when the proposal carries a resume_task_id, this is a
+    // revision of an existing task run. The runtime reuses that id (so the
+    // journal, the committed-node reconstruction and the revision record all
+    // key off the same TaskRun identity) instead of minting a fresh one.
+    std::set<std::string> pre_committed;   // node ids already Committed (resume)
+    std::uint32_t revision_number = 0;     // 1-based; 0 = fresh run
+    if (!graph.resume_task_id.empty()) {
+        graph.task.id = graph.resume_task_id;
+        // Reconstruct the committed nodes from the durable trace so their side
+        // effects are never re-run. Fail closed if the trace cannot be read.
+        if (!opt_.journal_dir.empty()) {
+            const std::filesystem::path jdir =
+                std::filesystem::path(opt_.journal_dir) / graph.resume_task_id;
+            const Reconstruction rec = reconstruct(jdir);
+            const auto it = rec.tasks.find(graph.resume_task_id);
+            if (it == rec.tasks.end()) {
+                out.error = "resume_task_id refers to an unknown task run: " + graph.resume_task_id;
+                core::logbook::emit(core::logbook::Level::Warn, "execution", "proposal.rejected",
+                                    {{"why", core::logbook::S(out.error)}});
+                return out;
+            }
+            for (const auto& [node_id, nr] : it->second.nodes) {
+                if (nr.state == NodeState::Committed) pre_committed.insert(node_id);
+            }
+            // The revision number is 1 + the count of GraphRevisionAccepted
+            // records already in the trace (each accepted revision appends one).
+            revision_number = 1;
+            Journal::replay(jdir, [&](const JournalEvent& ev) {
+                if (ev.type == EventType::GraphRevisionAccepted) ++revision_number;
+            });
+            // W17 (Phase 3) revision replacement rules: a committed node's
+            // operation is immutable (its side effect already happened). A
+            // revision may replace FAILED nodes, but if it re-declares a
+            // committed node with a different tool, reject — the revision would
+            // silently alter work that already ran.
+            const std::map<std::string, std::string> prior_tools =
+                committed_node_tools(jdir, graph.resume_task_id);
+            for (const auto& node : graph.nodes) {
+                const auto pit = prior_tools.find(node.id);
+                if (pit == prior_tools.end()) continue;  // not committed: replaceable
+                if (node.operation.tool != pit->second) {
+                    out.error = "revision alters committed node '" + node.id + "': tool changed from '" +
+                                pit->second + "' to '" + node.operation.tool + "'";
+                    core::logbook::emit(core::logbook::Level::Warn, "execution", "proposal.rejected",
+                                        {{"why", core::logbook::S(out.error)}});
+                    return out;
+                }
+            }
+        }
+    } else {
+        graph.task.id = make_task_id("proposal");
+    }
     graph.task.workspace = opt_.workspace;
     graph.task.source_revision = opt_.source_revision;
     graph.task.grants = opt_.grants;
@@ -566,6 +650,26 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
     if (!opt_.journal_dir.empty())
         out.journal_dir = (std::filesystem::path(opt_.journal_dir) / vg.graph.task.id).string();
 
+    // W17 (Phase 3): record that this revision was accepted. The event carries
+    // the 1-based revision number and the graph digest so a reader can tell
+    // which round produced which node states. Only for a resume (a fresh run
+    // has no prior revision to number).
+    if (journal_ptr && revision_number > 0) {
+        JournalEvent rev;
+        rev.task_id = vg.graph.task.id;
+        rev.node_id = "";  // task-level
+        rev.timestamp_ns = now_ns();
+        rev.type = EventType::GraphRevisionAccepted;
+        rev.graph_revision = vg.graph.revision;
+        core::Json payload = core::json_obj();
+        core::obj_set(payload, "revision_number",
+                      core::json_num(static_cast<double>(revision_number)));
+        core::obj_set(payload, "graph_digest", core::json_str(vg.digest));
+        core::obj_set(payload, "resume_task_id", core::json_str(graph.resume_task_id));
+        rev.payload = payload;
+        journal_ptr->append(rev);
+    }
+
     // The artifact store is enrichment, not a gate.
     std::unique_ptr<ArtifactStore> store;
     if (!opt_.artifact_dir.empty()) {
@@ -589,6 +693,9 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
     opt.external_cancel2 = opt_.external_cancel2;
     opt.external_cancel3 = opt_.external_cancel3;
     opt.node_gate = opt_.node_gate;
+    // W17 (Phase 3): on a resume, the nodes already Committed in a prior round
+    // are seeded straight to Committed so their side effects are never re-run.
+    opt.pre_committed = std::move(pre_committed);
 
     OperationExecutor exec = make_run_executor(vg, journal_ptr, store.get());
 
@@ -602,6 +709,9 @@ ProposalOutcome ExecutionCoordinator::run_proposal(const core::Json& proposal) {
     for (std::size_t i = 0; i < states.size() && i < vg.graph.nodes.size(); ++i) {
         out.node_verdicts.emplace_back(vg.graph.nodes[i].id, node_state_name(states[i]));
     }
+    // W17 (Phase 3): the task-level verification outcomes are evidence
+    // references the round-result payload carries back to the agent.
+    out.task_verification = sched.task_verification();
     return out;
 }
 
@@ -871,6 +981,11 @@ tools::ToolEntry proposal_tool_entry() {
     obj_set(props, "task", task);
     obj_set(props, "nodes", nodes);
     obj_set(props, "revision", str_param("graph revision (optional)"));
+    // W17 (Phase 3): resume an existing task run. The runtime reconstructs the
+    // committed nodes from the journal under this id and skips them.
+    obj_set(props, "resume_task_id",
+            str_param("id of a prior task run to resume (optional); committed nodes are "
+                      "reconstructed from the journal and not re-run"));
 
     Json required = json_arr();
     arr_push(required, json_str("task"));

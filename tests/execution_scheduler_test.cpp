@@ -119,7 +119,7 @@ static ExecutionGraph base_graph() {
     g.task.id = "t1";
     g.task.workspace = "/home/alca/proj";
     g.task.requested_outcome = "do the thing";
-    g.task.acceptance_criteria = {"the thing is done"};
+    g.task.acceptance_criteria = {"task:all_committed"};
     g.task.budget.wall_ms = 60000;
     g.task.budget.max_output_bytes = 1024 * 1024;
     g.task.budget.max_parallel = 8;
@@ -627,20 +627,27 @@ static void test_w10_telemetry_payloads() {
                 CHECK(p && p->type == core::Json::Num && p->num >= 2.0);
                 break;
             case EventType::VerificationStarted:
-                saw_vs = true;
-                p = core::json_get(ev.payload, "verification_id");
-                CHECK(p && p->type == core::Json::Str);
-                if (p) vs_vid = p->str;
+                // W17 Phase 2 adds a task-level VerificationStarted (node_id
+                // empty); this W10 test pins the NODE-level walk, so scope to
+                // the node's own event.
+                if (ev.node_id == "a") {
+                    saw_vs = true;
+                    p = core::json_get(ev.payload, "verification_id");
+                    CHECK(p && p->type == core::Json::Str);
+                    if (p) vs_vid = p->str;
+                }
                 break;
             case EventType::CheckPassed:
-                saw_cp = true;
-                p = core::json_get(ev.payload, "verification_id");
-                CHECK(p && p->type == core::Json::Str);
-                if (p) cp_vid = p->str;
-                p = core::json_get(ev.payload, "verifier");
-                CHECK(p && p->str == "commit_gate");
-                p = core::json_get(ev.payload, "evidence");
-                CHECK(p && p->type == core::Json::Arr && !p->arr.empty());
+                if (ev.node_id == "a") {
+                    saw_cp = true;
+                    p = core::json_get(ev.payload, "verification_id");
+                    CHECK(p && p->type == core::Json::Str);
+                    if (p) cp_vid = p->str;
+                    p = core::json_get(ev.payload, "verifier");
+                    CHECK(p && p->str == "commit_gate");
+                    p = core::json_get(ev.payload, "evidence");
+                    CHECK(p && p->type == core::Json::Arr && !p->arr.empty());
+                }
                 break;
             case EventType::NodeCommitted:
                 saw_committed = true;
@@ -1019,6 +1026,129 @@ static void test_w14_verification_gate_enforced() {
     }
 }
 
+// ---- W17 Phase 2: task-level verification ----
+
+// A8: a failing task criterion downgrades the task even when every node
+// committed. Succeeded is reserved for fully verified tasks, so a criterion
+// that does not hold can never be masked by committed nodes.
+static void test_phase2_failing_criterion_not_succeeded() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    // The node commits, but this invariant names a file that does not exist,
+    // so verification fails and the task may not be Succeeded.
+    g.task.acceptance_criteria = {"invariant:file_exists:/w17p2/definitely-missing"};
+    g.nodes.push_back(write_node("a", "/home/alca/proj/a"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    Scheduler sched(vg, nullptr, ok_executor(nullptr), ScheduleOptions{});
+    TaskState ts = sched.run();
+    CHECK(ts != TaskState::Succeeded);
+    CHECK(ts == TaskState::Partial);
+}
+
+// A9: a passing criterion yields Succeeded, and the task-level verification
+// walk is journaled — VerificationStarted and CheckPassed (node_id empty)
+// precede TaskTerminal, stamped by the independent task verifier.
+static void test_phase2_passing_criterion_journaled() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.task.acceptance_criteria = {"task:all_committed"};
+    g.nodes.push_back(write_node("a", "/home/alca/proj/a"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    const std::string dir = fresh_dir("sched-p2-verify");
+    std::string err;
+    std::unique_ptr<Journal> jnl = Journal::open(dir, JournalOptions{}, &err);
+    CHECK(jnl != nullptr);
+    if (!jnl) return;
+
+    TaskState ts;
+    {
+        Scheduler sched(vg, jnl.get(), ok_executor(nullptr), ScheduleOptions{});
+        ts = sched.run();
+    }
+    jnl->sync();
+    CHECK(ts == TaskState::Succeeded);
+
+    bool saw_task_vs = false, saw_task_cp = false, saw_terminal = false;
+    std::string task_verifier;
+    Journal::replay(dir, [&](const JournalEvent& ev) {
+        if (!ev.node_id.empty()) return;  // task-level records only
+        switch (ev.type) {
+            case EventType::VerificationStarted: {
+                saw_task_vs = true;
+                const core::Json* p = core::json_get(ev.payload, "verifier");
+                if (p && p->type == core::Json::Str) task_verifier = p->str;
+                break;
+           }
+            case EventType::CheckPassed:
+                saw_task_cp = true;
+                break;
+            case EventType::TaskTerminal:
+                saw_terminal = true;
+                break;
+            default:
+                break;
+        }
+    });
+    CHECK(saw_task_vs);
+    CHECK(saw_task_cp);
+    CHECK(saw_terminal);
+    CHECK(task_verifier == "task_criteria");
+}
+
+// A11: a node used as a verification target is an ordinary node — it is
+// authorized through the gate and its committed result feeds the criterion.
+// There is no special "verification node" execution path.
+static void test_phase2_verification_node_gated() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.task.acceptance_criteria = {"result:n0:ok"};
+    g.nodes.push_back(write_node("n0", "/home/alca/proj/n0"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    Scheduler sched(vg, nullptr, ok_executor(nullptr), ScheduleOptions{});
+    TaskState ts = sched.run();
+    CHECK(ts == TaskState::Succeeded);
+    CHECK(sched.node_states()[0] == NodeState::Committed);
+}
+
+// A13: the reconstruction fold over a journal that now carries task-level
+// verification events reproduces the live terminal state, and is deterministic
+// across replays (the W5 exit gate, extended to the new records).
+static void test_phase2_fold_determinism() {
+    ToolRegistry reg = make_registry();
+    ExecutionGraph g = base_graph();
+    g.task.acceptance_criteria = {"task:all_committed"};
+   g.nodes.push_back(write_node("a", "/home/alca/proj/a"));
+    ValidatedGraph vg = accept_or_die(g, reg);
+
+    const std::string dir = fresh_dir("sched-p2-fold");
+    std::string err;
+    std::unique_ptr<Journal> jnl = Journal::open(dir, JournalOptions{}, &err);
+    CHECK(jnl != nullptr);
+    if (!jnl) return;
+
+    TaskState live;
+    {
+        Scheduler sched(vg, jnl.get(), ok_executor(nullptr), ScheduleOptions{});
+        live = sched.run();
+    }
+    jnl->sync();
+    CHECK(live == TaskState::Succeeded);
+
+    Reconstruction r1 = reconstruct(dir);
+    Reconstruction r2 = reconstruct(dir);
+    CHECK(r1.clean);
+    CHECK(r1.tasks.count("t1") == 1);
+    CHECK(r1.tasks["t1"].task_state == TaskState::Succeeded);
+    CHECK(r1.tasks["t1"].nodes.count("a") == 1);
+    CHECK(r1.tasks["t1"].nodes.at("a").state == NodeState::Committed);
+    // Determinism: a second replay agrees bit for bit.
+    CHECK(r2.tasks["t1"].task_state == r1.tasks["t1"].task_state);
+    CHECK(r2.tasks["t1"].nodes.at("a").state == r1.tasks["t1"].nodes.at("a").state);
+}
+
 int main() {
     test_ready_and_order();
     test_exclusive_runs_alone();
@@ -1035,6 +1165,10 @@ int main() {
     test_w13_result_sync_failure_marks_needs_recovery();
     test_w14_tool_error_envelope_never_commits();
     test_w14_verification_gate_enforced();
+    test_phase2_failing_criterion_not_succeeded();
+    test_phase2_passing_criterion_journaled();
+    test_phase2_verification_node_gated();
+    test_phase2_fold_determinism();
 
     if (failures == 0) {
         std::cout << "execution_scheduler_test: all checks passed\n";

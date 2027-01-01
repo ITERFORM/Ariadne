@@ -882,7 +882,7 @@ static int test_proposal_intercept() {
         core::obj_set(task, "id", core::json_str("model-task-id"));  // present but overwritten (I2)
         core::obj_set(task, "requested_outcome", core::json_str("test outcome"));
         core::Json crit = core::json_arr();
-        core::arr_push(crit, core::json_str("result:ok"));
+        core::arr_push(crit, core::json_str("task:all_committed"));
         core::obj_set(task, "acceptance_criteria", crit);
         core::Json node = core::json_obj();
         core::obj_set(node, "id", core::json_str("n0"));
@@ -958,7 +958,7 @@ static int test_proposal_intercept() {
                     core::obj_set(task, "id", core::json_str("model-task-id"));
                     core::obj_set(task, "requested_outcome", core::json_str("x"));
                     core::Json crit = core::json_arr();
-                    core::arr_push(crit, core::json_str("result:ok"));
+                    core::arr_push(crit, core::json_str("task:all_committed"));
                     core::obj_set(task, "acceptance_criteria", crit);
                     core::Json proposal = core::json_obj();
                     core::obj_set(proposal, "task", task);

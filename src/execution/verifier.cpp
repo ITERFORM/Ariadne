@@ -374,5 +374,103 @@ bool commit_gate(const std::vector<std::string>& acceptance_checks,
     return true;
 }
 
+bool parse_task_criterion(const std::string& criterion, TaskCriterion& out) {
+    out = TaskCriterion{};
+
+    if (criterion == "task:all_committed") {
+        out.kind = TaskCriterion::Kind::AllCommitted;
+        return true;
+    }
+
+    // "result:<node_id>:ok" — the referenced node must have Committed.
+    if (criterion.rfind("result:", 0) == 0) {
+        const std::string rest = criterion.substr(7);  // strlen("result:")
+        const auto colon = rest.find(':');
+        if (colon == std::string::npos || colon == 0) return false;
+        const std::string node_id = rest.substr(0, colon);
+        const std::string predicate = rest.substr(colon + 1);
+        if (predicate != "ok") return false;
+        out.kind = TaskCriterion::Kind::NodeResult;
+        out.node_id = node_id;
+        return true;
+    }
+
+    // "invariant:<expr>" — shell-free postconditions only. command_succeeds
+    // runs a command and is therefore not a task criterion.
+    if (criterion.rfind("invariant:", 0) == 0) {
+        const std::string expr = criterion.substr(10);  // strlen("invariant:")
+        if (expr.rfind("file_exists:", 0) == 0 || expr.rfind("file_contains:", 0) == 0 ||
+            expr.rfind("value_in_range:", 0) == 0) {
+            out.kind = TaskCriterion::Kind::Invariant;
+            out.invariant = expr;
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+std::vector<TaskCriterionResult> verify_task_criteria(
+    const std::vector<std::string>& criteria,
+    const std::vector<std::pair<std::string, bool>>& node_commitment,
+    const std::string& workspace) {
+    std::vector<TaskCriterionResult> results;
+    results.reserve(criteria.size());
+
+    bool any_uncommitted = false;
+    for (const auto& entry : node_commitment) {
+        if (!entry.second) {
+            any_uncommitted = true;
+            break;
+        }
+    }
+
+    for (const auto& criterion : criteria) {
+        TaskCriterion c;
+        if (!parse_task_criterion(criterion, c)) {
+            // Validation rejects out-of-grammar criteria before a graph runs;
+            // reaching here means a hand-built graph slipped one through, so
+            // fail closed rather than trust it.
+            results.push_back(TaskCriterionResult{false, "criterion outside grammar: " + criterion});
+            continue;
+        }
+
+        switch (c.kind) {
+            case TaskCriterion::Kind::AllCommitted: {
+                const bool ok = !any_uncommitted;
+                results.push_back(
+                    TaskCriterionResult{ok, ok ? "all nodes committed" : "not every node committed"});
+                break;
+            }
+            case TaskCriterion::Kind::NodeResult: {
+                bool found = false;
+                bool ok = false;
+                for (const auto& entry : node_commitment) {
+                    if (entry.first == c.node_id) {
+                        found = true;
+                        ok = entry.second;
+                        break;
+                    }
+                }
+                if (!found) {
+                    results.push_back(
+                        TaskCriterionResult{false, "criterion references unknown node: " + c.node_id});
+                } else {
+                    results.push_back(TaskCriterionResult{
+                        ok, "node '" + c.node_id + "' " + (ok ? "committed" : "did not commit")});
+                }
+                break;
+            }
+            case TaskCriterion::Kind::Invariant: {
+                const VerifyResult r = invariant_verifier(c.invariant, workspace);
+                results.push_back(TaskCriterionResult{r.ok, r.evidence});
+                break;
+            }
+        }
+    }
+    return results;
+}
+
 }  // namespace execution
 }  // namespace dd

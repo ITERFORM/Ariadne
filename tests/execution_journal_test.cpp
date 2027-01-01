@@ -168,6 +168,39 @@ static void test_roundtrip() {
     CHECK(info.torn_bytes == 0);
 }
 
+// ---- 1b. every EventType name round-trips (W17 Phase 3: the revision event
+// must survive a name<->enum fold, or a reader skips the record) ----
+
+static void test_event_type_name_roundtrip() {
+    // The full set of names the journal can emit. GraphRevisionAccepted is the
+    // W17 Phase 3 addition; it must be present and reversible.
+    static const EventType kAll[] = {
+        EventType::TaskCreated, EventType::GraphValidated, EventType::GraphRejected,
+        EventType::NodeAuthorized, EventType::AuthorizationRefused, EventType::OperationIntent,
+        EventType::ProcessStarted, EventType::OperationResult, EventType::ArtifactProduced,
+        EventType::ArtifactHashRecorded, EventType::VerificationStarted, EventType::CheckPassed,
+        EventType::CheckFailed, EventType::NodeCommitted, EventType::NodeFailed,
+        EventType::NodeCancelled, EventType::RecoveryDecision, EventType::CompensationIntent,
+        EventType::CompensationResult, EventType::TaskTerminal, EventType::GraphRevisionAccepted,
+        EventType::ExperimentProposed, EventType::CandidateStarted, EventType::CandidateFinished,
+        EventType::ScorecardComputed, EventType::PromotionDecided, EventType::RollbackPerformed,
+    };
+    for (EventType t : kAll) {
+        const char* name = event_type_name(t);
+        CHECK(name != nullptr);
+        CHECK(std::string(name) != "unknown");
+        EventType back = EventType::TaskCreated;
+        CHECK(event_type_from_name(name, back));
+        CHECK(back == t);
+    }
+    // The Phase 3 event specifically.
+    CHECK(std::string(event_type_name(EventType::GraphRevisionAccepted)) ==
+          "graph_revision_accepted");
+    // An unknown name must not resolve.
+    EventType dummy = EventType::TaskCreated;
+    CHECK(!event_type_from_name("not_a_real_event", dummy));
+}
+
 // ---- 2. a record that is not valid is never written (truncated != success) ----
 
 static void test_invalid_event_not_written() {
@@ -761,6 +794,7 @@ static void test_w13_crash_after_intent_reconstructs_needs_recovery() {
 
 int main() {
     test_roundtrip();
+    test_event_type_name_roundtrip();
     test_invalid_event_not_written();
     test_oversize_payload_not_written();
     test_truncated_tail_not_success();

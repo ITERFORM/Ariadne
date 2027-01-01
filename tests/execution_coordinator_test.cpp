@@ -13,6 +13,7 @@
 //   * with no journal_dir configured, the fabric runs unpersisted (the
 //     pre-W10 behaviour) and nothing is created.
 #include "dd/execution/coordinator.hpp"
+#include "dd/execution/journal.hpp"
 #include "dd/execution/artifact.hpp"
 #include "dd/execution/trace.hpp"
 
@@ -739,7 +740,7 @@ static core::Json make_proposal(const std::string& tool,
     core::obj_set(task, "id", core::json_str(model_tid));
     core::obj_set(task, "requested_outcome", core::json_str("test outcome"));
     core::Json crit = core::json_arr();
-    core::arr_push(crit, core::json_str("result:ok"));
+    core::arr_push(crit, core::json_str("task:all_committed"));
     core::obj_set(task, "acceptance_criteria", crit);
     core::obj_set(task, "workspace", core::json_str(model_ws));
     core::obj_set(task, "source_revision", core::json_str(model_rev));
@@ -895,7 +896,7 @@ static void test_a5_invalid_proposal_no_dispatch() {
     core::Json task = core::json_obj();
     core::obj_set(task, "id", core::json_str("t"));
     core::Json crit = core::json_arr();
-    core::arr_push(crit, core::json_str("result:ok"));
+    core::arr_push(crit, core::json_str("task:all_committed"));
     core::obj_set(task, "acceptance_criteria", crit);
     core::Json proposal = core::json_obj();
     core::obj_set(proposal, "task", task);
@@ -1015,6 +1016,186 @@ static void test_a7_parse_proposal_has_caller() {
     CHECK(!rejected.scheduled);
 }
 
+// ---- W17 (Phase 3): multi-round execution and replanning ----
+
+// A14: a committed side-effecting node runs exactly once across two rounds.
+// The first round commits node n0; the second round (resume) reconstructs n0
+// from the journal and never re-runs it. A write counter proves the side
+// effect happened once, not twice.
+static void test_a14_resume_committed_not_rerun() {
+    const std::string ws = fresh_dir("ws_a14");
+    const std::string jroot = fresh_dir("jr_a14");
+    ToolRegistry reg;
+    // A write tool with a counter: each call increments, so we can prove the
+    // side effect ran exactly once across two rounds.
+    std::atomic<int> write_count{0};
+    ToolEntry entry;
+    entry.name = "fx_write";
+    entry.contract = {Effect::WriteFs, Retry::Idempotent, Parallel::PathScoped};
+    entry.schema = path_schema();
+    entry.handler = [&write_count](const core::Json&) {
+        ++write_count;
+        core::Json o = core::json_obj();
+        core::obj_set(o, "ok", core::json_bool(true));
+        return core::json_dump(o);
+    };
+    reg.register_tool(entry);
+
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    // Round 1: fresh run, node n0 commits.
+    auto out1 = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
+    CHECK(out1.error.empty());
+    CHECK(out1.scheduled);
+    CHECK(out1.final_state == "Succeeded");
+    CHECK(write_count == 1);
+
+    // Round 2: resume under the same task id. The journal reconstructs n0 as
+    // Committed, so the scheduler seeds it straight to Committed and never
+    // re-runs it. The write counter must still be 1.
+    core::Json proposal2 = make_proposal("fx_write", ws + "/a.txt");
+    core::obj_set(proposal2, "resume_task_id", core::json_str(out1.task_id));
+    auto out2 = coord.run_proposal(proposal2);
+    CHECK(out2.error.empty());
+    CHECK(out2.scheduled);
+    CHECK(out2.task_id == out1.task_id);  // same TaskRun identity
+    CHECK(write_count == 1);  // n0 was NOT re-run
+}
+
+// A15: each revision is journaled with a 1-based revision number and the graph
+// digest. The journal bytes carry GraphRevisionAccepted events that a reader
+// can fold to tell which round produced which node states.
+static void test_a15_revision_journaled() {
+    const std::string ws = fresh_dir("ws_a15");
+    const std::string jroot = fresh_dir("jr_a15");
+    ToolRegistry reg;
+    register_fx_write(reg, false);
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    // Round 1: fresh run (no revision event — a fresh run has no prior revision).
+    auto out1 = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
+    CHECK(out1.error.empty());
+    CHECK(out1.scheduled);
+
+    // Round 2: resume — this is revision 1.
+    core::Json proposal2 = make_proposal("fx_write", ws + "/b.txt");
+    core::obj_set(proposal2, "resume_task_id", core::json_str(out1.task_id));
+    auto out2 = coord.run_proposal(proposal2);
+    CHECK(out2.error.empty());
+    CHECK(out2.scheduled);
+
+    // The journal must carry a GraphRevisionAccepted event with revision_number=1
+    // and a graph_digest.
+    bool found_revision = false;
+    std::string found_digest;
+    double found_revision_number = 0;
+    Journal::replay(out2.journal_dir, [&](const JournalEvent& ev) {
+        if (ev.type == EventType::GraphRevisionAccepted) {
+            found_revision = true;
+            const core::Json* rn = core::json_get(ev.payload, "revision_number");
+            if (rn && rn->type == core::Json::Num) found_revision_number = rn->num;
+            const core::Json* gd = core::json_get(ev.payload, "graph_digest");
+            if (gd && gd->type == core::Json::Str) found_digest = gd->str;
+        }
+    });
+    CHECK(found_revision);
+    CHECK(found_revision_number == 1.0);
+    CHECK(!found_digest.empty());
+}
+
+// A16: a revised graph can replace failed nodes; committed nodes are preserved;
+// a revision that tries to alter a committed node is rejected.
+static void test_a16_revision_replacement_rules() {
+    const std::string ws = fresh_dir("ws_a16");
+    const std::string jroot = fresh_dir("jr_a16");
+    ToolRegistry reg;
+    register_fx_write(reg, false);
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    // Round 1: node n0 commits.
+    auto out1 = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
+    CHECK(out1.error.empty());
+    CHECK(out1.scheduled);
+    CHECK(out1.final_state == "Succeeded");
+
+    // Round 2: a revision that tries to change n0's tool is rejected — the
+    // committed node's operation is immutable (its side effect already ran).
+    core::Json proposal_bad = make_proposal("fx_write", ws + "/a.txt");
+    core::obj_set(proposal_bad, "resume_task_id", core::json_str(out1.task_id));
+    // Change the node's tool to something else (simulate a revision that alters
+    // the committed node). We do this by editing the node's tool field.
+    core::Json* nodes = core::json_get(proposal_bad, "nodes");
+    CHECK(nodes && nodes->type == core::Json::Arr && !nodes->arr.empty());
+    if (nodes && !nodes->arr.empty()) {
+        core::obj_set(nodes->arr[0], "tool", core::json_str("fx_unknown"));
+    }
+    auto out_bad = coord.run_proposal(proposal_bad);
+    CHECK(!out_bad.error.empty());
+    CHECK(out_bad.error.find("committed node") != std::string::npos);
+    CHECK(!out_bad.scheduled);
+}
+
+// A17: the round result to the agent contains per-node verdicts and evidence
+// references (task-level verification outcomes). The payload shape is checked:
+// node_verdicts is non-empty, and task_verification carries the criterion
+// verdicts with evidence.
+static void test_a17_round_result_payload() {
+    const std::string ws = fresh_dir("ws_a17");
+    const std::string jroot = fresh_dir("jr_a17");
+    ToolRegistry reg;
+    register_fx_write(reg, false);
+    CoordinatorOptions opt;
+    opt.enabled = true;
+    opt.workspace = ws;
+    opt.journal_dir = jroot;
+    opt.grants = {CapabilityGrant{"files.write", ws, "operator", 0, 0}};
+    ExecutionCoordinator coord(&reg, opt);
+
+    auto out = coord.run_proposal(make_proposal("fx_write", ws + "/a.txt"));
+    CHECK(out.error.empty());
+    CHECK(out.scheduled);
+
+    // Per-node verdicts: the node n0 must appear with a state name.
+    CHECK(!out.node_verdicts.empty());
+    bool found_n0 = false;
+    for (const auto& [node_id, state] : out.node_verdicts) {
+        if (node_id == "n0") {
+            found_n0 = true;
+            CHECK(state == "Committed");
+        }
+    }
+    CHECK(found_n0);
+
+    // Task-level verification outcomes: the criterion verdicts with evidence.
+    CHECK(!out.task_verification.empty());
+    bool found_criterion = false;
+    for (const auto& v : out.task_verification) {
+        const core::Json* crit = core::json_get(v, "criterion");
+        const core::Json* ev = core::json_get(v, "evidence");
+        const core::Json* ok = core::json_get(v, "ok");
+        CHECK(crit && crit->type == core::Json::Str);
+        CHECK(ev && ev->type == core::Json::Str);
+        CHECK(ok && ok->type == core::Json::Bool);
+        if (crit && crit->str == "task:all_committed") found_criterion = true;
+    }
+    CHECK(found_criterion);
+}
+
 int main() {
     test_disabled_declines();
     test_unclassified_declines();
@@ -1038,6 +1219,10 @@ int main() {
     test_a6_node_gate_veto();
     test_schema_parity();
     test_a7_parse_proposal_has_caller();
+    test_a14_resume_committed_not_rerun();
+    test_a15_revision_journaled();
+    test_a16_revision_replacement_rules();
+    test_a17_round_result_payload();
 
     if (failures == 0) {
         std::cout << "execution_coordinator_test: all checks passed\n";

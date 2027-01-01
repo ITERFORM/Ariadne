@@ -661,8 +661,15 @@ TaskState Scheduler::run() {
     // Seed the node states from the dependency contract: a node with no
     // dependencies is Ready, one waiting on dependencies is Blocked.
     for (std::size_t i = 0; i < n; ++i) {
-        states_[i] = graph_.graph.nodes[i].depends_on.empty() ? NodeState::Ready
-                                                              : NodeState::Blocked;
+        // W17 (Phase 3): a node already Committed in a previous round of the
+        // same task (resume) is seeded straight to Committed — its side effect
+        // is never re-run and dependents unblock immediately.
+        if (opt_.pre_committed.count(graph_.graph.nodes[i].id)) {
+            states_[i] = NodeState::Committed;
+        } else {
+            states_[i] = graph_.graph.nodes[i].depends_on.empty() ? NodeState::Ready
+                                                                  : NodeState::Blocked;
+        }
     }
 
     TaskState task = TaskState::Validated;
@@ -794,12 +801,73 @@ TaskState Scheduler::run() {
         else if (states_[i] == NodeState::NeedsRecovery) ++needs_recovery;
         else if (states_[i] == NodeState::BlockedForOperator) ++blocked;
     }
+
+    // W17 Phase 2 — task-level verification. Once every node is terminal the
+    // task enters Verifying and the independent verifier evaluates the
+    // shell-free acceptance criteria over the journaled node commitment; a node
+    // executor never decides task success. Succeeded requires every criterion
+    // to pass, so a failing criterion downgrades the task instead of being
+    // ignored. Cancelled / NeedsRecovery tasks skip verification: they never
+    // reached a verifiable terminal state.
+    bool all_criteria_passed = true;
+    if (needs_recovery == 0 && !cancel_requested()) {
+        if (task_transition_ok(task, TaskState::Verifying)) task = TaskState::Verifying;
+
+        std::vector<std::pair<std::string, bool>> node_commitment;
+        node_commitment.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            node_commitment.emplace_back(graph_.graph.nodes[i].id,
+                                         states_[i] == NodeState::Committed);
+        }
+
+        const std::string verification_id = graph_.graph.task.id + ":task-v";
+        core::Json vs = core::json_obj();
+        core::obj_set(vs, "verification_id", core::json_str(verification_id));
+        core::Json checks = core::json_arr();
+        for (const auto& criterion : graph_.graph.task.acceptance_criteria) {
+            core::arr_push(checks, core::json_str(criterion));
+        }
+        core::obj_set(vs, "checks", checks);
+        core::obj_set(vs, "verifier", core::json_str("task_criteria"));
+        std::string jerr;
+        if (!journal_event("", EventType::VerificationStarted, vs, Durability::Buffered, &jerr)) {
+            // Fail closed: verification could not be recorded, so the task may
+            // not claim Succeeded even if every node committed.
+            all_criteria_passed = false;
+        }
+
+        const auto verdicts =
+            verify_task_criteria(graph_.graph.task.acceptance_criteria, node_commitment,
+                                 graph_.graph.task.workspace);
+        for (std::size_t i = 0; i < verdicts.size(); ++i) {
+            const auto& v = verdicts[i];
+            core::Json payload = core::json_obj();
+            core::obj_set(payload, "verification_id", core::json_str(verification_id));
+            core::obj_set(payload, "criterion",
+                          core::json_str(graph_.graph.task.acceptance_criteria[i]));
+            core::obj_set(payload, "evidence", core::json_str(v.evidence));
+            core::obj_set(payload, "verifier", core::json_str("task_criteria"));
+            // W17 (Phase 3): keep the outcome for the round-result payload.
+            core::Json outcome = core::json_obj();
+            core::obj_set(outcome, "criterion",
+                          core::json_str(graph_.graph.task.acceptance_criteria[i]));
+            core::obj_set(outcome, "evidence", core::json_str(v.evidence));
+            core::obj_set(outcome, "verifier", core::json_str("task_criteria"));
+            core::obj_set(outcome, "ok", core::json_bool(v.ok));
+            task_verification_.push_back(outcome);
+            const EventType type = v.ok ? EventType::CheckPassed : EventType::CheckFailed;
+            std::string eerr;
+            journal_event("", type, payload, Durability::Buffered, &eerr);
+            if (!v.ok) all_criteria_passed = false;
+        }
+    }
+
     TaskState final_state;
     if (needs_recovery > 0) {
         final_state = TaskState::NeedsRecovery;
     } else if (cancel_requested()) {
         final_state = TaskState::Cancelled;
-    } else if (committed == n) {
+    } else if (committed == n && all_criteria_passed) {
         final_state = TaskState::Succeeded;
     } else if (committed == 0 && blocked > 0) {
         final_state = TaskState::BlockedForOperator;
@@ -808,8 +876,10 @@ TaskState Scheduler::run() {
     } else {
         final_state = TaskState::Partial;
     }
-    // Walk the task state machine to the terminal state legally.
-    if (task_transition_ok(task, TaskState::Verifying)) task = TaskState::Verifying;
+    // Walk the task state machine to the terminal state legally. Verifying was
+    // already entered above when verification ran; a skipped verification
+    // (cancel / needs-recovery) leaves the task Running, and Running permits
+    // those terminal states directly.
     if (task_transition_ok(task, final_state)) task = final_state;
 
     core::Json terminal = core::json_obj();
