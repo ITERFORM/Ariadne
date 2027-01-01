@@ -29,7 +29,8 @@ namespace know {
 class MemoryCatalogue : public Catalogue {
 public:
     // cache_file: "" keeps nothing on disk
-    MemoryCatalogue(std::shared_ptr<context::Memory> mem, std::filesystem::path cache_file = {}, size_t page_bytes = 4200);
+    MemoryCatalogue(std::shared_ptr<context::Memory> mem, std::filesystem::path cache_file = {}, size_t page_bytes = 4200,
+                    std::map<std::string, std::string> standing_terms = {});
 
     Kind kind() const override { return Kind::Memory; }
     bool ready() const override { return !snap_.empty(); }
@@ -40,6 +41,7 @@ public:
     std::vector<Hit> search(const Query& q, int k) const override;
     std::optional<Body> open(const Uri& u) override;
     std::string map() const override;
+    std::vector<Hit> standing(const std::string& context) const;
     void refresh() override;
     // The learn overlay: priors and learned terms for the rows. Like SkillCatalogue, it must be
     // set before the first publish (preload() or refresh()) or the first snapshot ships priors the next pass already dropped.
@@ -63,12 +65,14 @@ private:
     };
     struct Snapshot {
         std::unique_ptr<Bm25f> index;
+        std::unique_ptr<Bm25f> standing;
         std::map<std::string, size_t> by_group;
         uint64_t generation = 0;
     };
     std::shared_ptr<context::Memory> mem_;
     std::filesystem::path cache_;
     size_t page_bytes_;
+    std::map<std::string, std::string> standing_terms_;
     core::SnapCell<Snapshot> snap_;
     std::atomic<bool> healthy_{false};
     std::atomic<bool> cancel_{false};

@@ -324,7 +324,7 @@ int main() {
                           Hit{5, "auto:reasoning:dd-y:1", "session:dd-y\n\n=== REASONING ===\nthe prefix breaks when the system prompt moves", 0.5},
                           Hit{6, "auto:turn:dd-y:2", "session:dd-y\n\n=== USER ===\nkv prefix question from another day", 0.45},
                           Hit{7, "afe:auto:1", "the prefix cache is per slot", 0.4},
-                          Hit{8, "fact:noise", "a row the embedding barely matched", 0.1},
+                          Hit{8, "fact:noise", "a row the embedding barely matched", 0.399},
                           Hit{9, "ariadne:plan:dd-y:000001", "- [ ] 1. a plan revision", 0.6}};
         g->recall_hits[0].chars = 5000;   // the pod cut this row: the block says where the rest is
         g->rows[10] = Hit{10, "invariant:prefix", "hygiene only at a rebase", 0};
@@ -341,7 +341,7 @@ int main() {
         chk(p.block.find("Knowledge (written down on purpose") != std::string::npos && p.block.find("Skills the maze holds") != std::string::npos &&
                 p.block.find("How this was reasoned through before") != std::string::npos && p.block.find("Earlier sessions on this") != std::string::npos,
             "each layer is headed for what it is");
-        chk(p.block.find("- #1 [decision:tape]\n  the tape renders once.\n  \n  Then it is append-only.") != std::string::npos,
+        chk(p.block.find("- #1 [decision:tape] (score 0.7000)\n  the tape renders once.\n  \n  Then it is append-only.") != std::string::npos,
             "the top knowledge rows are rendered whole, paragraphs kept: " + p.block.substr(0, 400));
         chk(p.block.find("(cut: read_file(\"mem://1\") has the rest)") != std::string::npos, "a row the pod cut says where the rest is");
         chk(p.block.find("a plan revision") == std::string::npos, "a ledger revision is not quoted back");

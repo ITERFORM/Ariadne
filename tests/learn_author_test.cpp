@@ -133,6 +133,15 @@ static void test_detectors() {
     for (uint32_t r = 1; r <= 5; ++r) lt.feed(call_ev(1, r, "x", "a", false, "", {"git"}));
     for (uint32_t r = 6; r <= 10; ++r) lt.feed(call_ev(1, r, "x", "b", false, "", {"make"}));
     chk(!lng.detect(lt.window()), "long: topics are not merged");
+    learn::EpisodeRecorder lu;   // ten rounds of pure navigation: no topic, no card
+    for (uint32_t r = 1; r <= 10; ++r)
+        lu.feed(call_ev(1, r, "run_terminal", "cd /tmp && grep -rn x src | head", false, "", {"cd", "grep", "head"}));
+    chk(!lng.detect(lu.window()), "long: shell utilities are no topic");
+    learn::EpisodeRecorder lp;   // the same rounds inside a project: the project is the topic
+    for (uint32_t r = 1; r <= 10; ++r)
+        lp.feed(call_ev(1, r, "run_terminal", "cd …/projects/p/src && grep -rn x .", false, "", {"cd", "grep"}, {"/home/someone/projects/p/src/a.cpp"}));
+    const auto lp_d = lng.detect(lp.window());
+    chk(lp_d && lp_d->kind == "long" && lp_d->signature == "p", "long: utilities fall back to the project");
 
     learn::Pinned pin;
     chk(!pin.detect(ep), "pinned: nothing until asked");
@@ -183,6 +192,34 @@ static void test_author() {
 
     learn::Detection empty;
     chk(!learn::TemplateAuthor().author(empty), "author: nothing to say, no draft");
+}
+
+static void test_author_vocabulary() {
+    // eight rounds of navigation in a project, then the real work: the card is named after the topic
+    learn::Detection det;
+    det.kind = "long";
+    det.signature = "limbo";
+    learn::EpisodeRecorder rec;
+    for (uint32_t r = 1; r <= 8; ++r)
+        rec.feed(call_ev(1, r, "run_terminal", "cd /home/someone/projects/limbo-engine && grep -rn x . | head", false, "", {"cd", "grep", "head"}, {"/home/someone/projects/limbo-engine/src/kv.cpp"}));
+    rec.feed(call_ev(1, 9, "run_terminal", "./build/limbo --kv test", false, "", {"limbo"}));
+    det.slice = rec.window();
+    const auto fd = learn::TemplateAuthor("/home/someone").author(det);
+    chk(fd.has_value(), "author: a topic-named episode still authors");
+    if (fd) {
+        chk(fd->name.rfind("flow-", 0) == 0, "author: flow card for the topic");
+        chk(fd->name.find("grep") == std::string::npos && fd->name.find("head") == std::string::npos, "author: no navigation words in the name");
+        chk(fd->gist.find("limbo") != std::string::npos, "author: the gist names the topic");
+    }
+    // a detection whose only vocabulary is navigation authors nothing at all
+    learn::Detection junk;
+    junk.kind = "long";
+    junk.signature = "grep";
+    learn::EpisodeRecorder jr;
+    for (uint32_t r = 1; r <= 8; ++r)
+        jr.feed(call_ev(1, r, "run_terminal", "cd /tmp && grep -rn x . | head", false, "", {"cd", "grep", "head"}));
+    junk.slice = jr.window();
+    chk(!learn::TemplateAuthor("/home/someone").author(junk), "author: pure navigation authors no draft");
 }
 
 static void test_reviewer() {
@@ -266,6 +303,31 @@ static void test_reviewer() {
         return std::vector<know::Hit>{h};
     }, o);
     chk(weak.review(good).ok, "reviewer: a weak hit is no duplicate");
+}
+
+static void test_reviewer_value() {
+    learn::Reviewer::SearchFn none = [](const know::Query&) { return std::vector<know::Hit>{}; };
+    learn::Reviewer::Options o;
+    o.home_dir = "/home/someone";
+    o.project_dir = "/home/someone/projects/ariadne";
+    learn::Reviewer rv(none, o);
+    auto flow = [](const char* name) {
+        learn::Draft d;
+        d.kind = "long";
+        d.name = name;
+        d.category = "learned";
+        d.gist = "Workflow on limbo: the kv streaming seam";
+        d.body = "# x\n\n## Steps that worked\n\n1. `run_terminal`: make -j4 && ./build/limbo --test\n";
+        d.tags = {"limbo", "learned"};
+        return d;
+    };
+    const auto v1 = rv.review(flow("flow-grep-echo-head-27500a"));
+    chk(!v1.ok && v1.reason == "value: command vocabulary only", "reviewer: a navigation-vocabulary flow card is held: " + v1.reason);
+    chk(rv.review(flow("flow-limbo-kv-abc123")).ok, "reviewer: a topic-named flow card passes");
+    chk(rv.review(flow("flow-abc123")).ok, "reviewer: a stem that is not vocabulary passes");
+    auto fx = flow("fix-grep-echo-abc123");
+    fx.kind = "fixed";
+    chk(rv.review(fx).ok, "reviewer: the value gate is for flow cards only");
 }
 
 static std::string slurp(const fs::path& p) {
@@ -354,7 +416,9 @@ int main() {
     test_recorder();
     test_detectors();
     test_author();
+    test_author_vocabulary();
     test_reviewer();
+    test_reviewer_value();
     test_sink_and_catalogue();
     if (g_fail) {
         std::printf("%d FAILED\n", g_fail);

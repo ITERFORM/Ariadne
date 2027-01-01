@@ -373,17 +373,13 @@ Renderer::Epoch Renderer::epoch(const std::vector<ItemPtr>& items, long current,
     }
 
     // Reasoning past its window: dropped (the maze has it), on disk only with the maze dead.
-    // With MazeMaker active and preserve_thinking disabled (the default), drop every prior
-    // reasoning block at epoch start regardless of size or legacy reasoning_window.
     {
-        const bool drop_all = maze && !p_.preserve_thinking;
-        const int keep_win = drop_all ? 0 : p_.reasoning_window;
         int fresh = 0;
         for (size_t i = work.size(); i-- > 0;) {
             Message& m = work[i].m;
             if (m.role != "assistant" || m.reasoning.empty()) continue;
-            if (fresh < keep_win) { ++fresh; continue; }
-            if (!drop_all && m.reasoning.size() < kReasoningSpillMin) continue;   // smaller than its handle
+            if (fresh < p_.reasoning_window) { ++fresh; continue; }
+            if (m.reasoning.size() < kReasoningSpillMin) continue;   // smaller than its handle
             if (maze) {
                 if (work[i].src && soak_) soak_(*work[i].src);
                 m.reasoning.clear();

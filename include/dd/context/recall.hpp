@@ -61,7 +61,7 @@ public:
     Prefetch run(const std::string& query, const std::set<long>& in_window, const std::vector<long>& earlier,
                  size_t budget_chars = 10000) const;
 
-    static constexpr double kFloor = 0.25;   // a recall row under this similarity is noise, not memory
+    static constexpr double kFloor = 0.4;   // a recall row under this similarity is noise, not memory
 
 private:
     std::shared_ptr<Memory> mem_;

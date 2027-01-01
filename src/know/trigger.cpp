@@ -85,6 +85,7 @@ void TurnStartTrigger::plan(const Signal& s, const PlanContext& c, Plan& out) co
     // the subsystem and the symbols join the local query too, at half weight: a skill about this
     // part of this repository must be offerable even when the asked sentence alone is too thin
     const size_t cap = c.distill.options().max_terms;
+    fold(in.query, c.distill, c.idf, eq.workspace, 0.5f, cap);
     fold(in.query, c.distill, c.idf, eq.subsystem, 0.5f, cap);
     fold(in.query, c.distill, c.idf, join(eq.symbols), 0.5f, cap);
     // ... and by the work in flight. A ledger with open items is part of what this turn is

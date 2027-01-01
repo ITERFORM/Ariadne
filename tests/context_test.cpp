@@ -607,13 +607,11 @@ int main() {
         chk(w2[1].find("read_file(\\\"") != std::string::npos && w2[1].find("earlier reasoning") != std::string::npos,
             "dead maze: reasoning spilled behind a read_file handle");
 
-        // preserve_thinking disabled with MazeMaker active: drops ALL reasoning at epoch start
-        // (even short blocks under kReasoningSpillMin and even when reasoning_window > 0)
+        // Recent reasoning survives an epoch boundary with the maze online.
         std::vector<std::string> soaked_np;
         RenderPolicy np = pol;
         np.tool_group_ttl = 8;
         np.reasoning_window = 3;
-        np.preserve_thinking = false;
         maze_up = true;
         Session snp("dd-np");
         snp.append(u);
@@ -623,13 +621,9 @@ int main() {
         snp.append(tool_result(2, "b"));
         Renderer rnp(np, [&] { return maze_up; }, [&](Item& it) { soaked_np.push_back(it.msg.reasoning); it.soaked = true; }, &spill);
         const auto wnp = wire(rnp.epoch(snp.items(), 0, "").rendered);
-        chk(wnp.size() == 5 &&
-                wnp[1].find("\"reasoning_content\":\"\"") != std::string::npos &&
-                wnp[3].find("\"reasoning_content\":\"\"") != std::string::npos &&
-                wnp[1].find("short thought") == std::string::npos &&
-                wnp[3].find("bbbbbb") == std::string::npos &&
-                soaked_np.size() >= 2,
-            "preserve_thinking=false with maze up: all prior reasoning (short and long) dropped and soaked");
+        chk(wnp.size() == 5 && wnp[1].find("short thought") != std::string::npos &&
+                wnp[3].find("bbbbbb") != std::string::npos,
+            "recent reasoning survives with the maze online");
     }
     {   // capped results
         RenderPolicy pol;
@@ -977,7 +971,7 @@ int main() {
     {
         chk(trivial_prompt("ok!") && trivial_prompt("/help") && trivial_prompt("Thank you.") && !trivial_prompt("ok, now fix the bug"),
             "trivial prompts");
-        chk(trivial_prompt("/effort high") && trivial_prompt("/resume last") && trivial_prompt("continue") && trivial_prompt("ok"),
+        chk(trivial_prompt("/effort high") && trivial_prompt("/resume last") && !trivial_prompt("continue") && trivial_prompt("ok"),
             "a slash command is trivial");
         chk(!trivial_prompt("/home/someone/projects/x full audit") && !trivial_prompt("/tmp/x.log crashed, why?") &&
                 !trivial_prompt("/var/log/syslog has errors since boot"),
@@ -1348,15 +1342,6 @@ int main() {
                     lan.multi_slot() && core::json_get(b1, "n_cache_reuse") && core::json_get(b1, "id_slot") &&
                     !core::json_get(b1, "chat_template_kwargs"),
                 "endpoint: a private host that answers like llama-server gets slots and shaping");
-            // preserve_thinking=false emits chat_template_kwargs.preserve_thinking=false on local servers
-            lan.preserve_thinking = false;
-            Json b2 = core::json_obj();
-            lan.shape(b2, 1, true);
-            const Json* kw2 = core::json_get(b2, "chat_template_kwargs");
-            const Json* pt2 = kw2 ? core::json_get(*kw2, "preserve_thinking") : nullptr;
-            chk(pt2 && pt2->type == Json::Bool && !pt2->b,
-                "endpoint: preserve_thinking=false sets chat_template_kwargs.preserve_thinking=false");
-            // merges with existing chat_template_kwargs without clobbering sibling keys or explicit override
             Json b3 = core::json_obj();
             Json existing = core::json_obj();
             core::obj_set(existing, "enable_thinking", core::json_bool(true));
@@ -1364,8 +1349,8 @@ int main() {
             lan.shape(b3, 1, true);
             const Json* kw3 = core::json_get(b3, "chat_template_kwargs");
             chk(kw3 && core::json_get(*kw3, "enable_thinking") && core::json_get(*kw3, "enable_thinking")->b &&
-                    core::json_get(*kw3, "preserve_thinking") && !core::json_get(*kw3, "preserve_thinking")->b,
-                "endpoint: preserve_thinking=false merges into existing chat_template_kwargs");
+                    !core::json_get(*kw3, "preserve_thinking"),
+                "endpoint: shaping preserves operator kwargs without adding a thinking override");
             Json b4 = core::json_obj();
             Json override_kw = core::json_obj();
             core::obj_set(override_kw, "preserve_thinking", core::json_bool(true));
@@ -1597,6 +1582,7 @@ int main() {
                 reads.fetch_add(1);
             }
         });
+        while (reads.load(std::memory_order_acquire) == 0) std::this_thread::yield();
         int n = 0;
         for (int turn = 0; turn < 6; ++turn) {
             eng.begin_turn("turn " + std::to_string(turn) + ": read the files and report");

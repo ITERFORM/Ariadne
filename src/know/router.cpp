@@ -196,11 +196,8 @@ void Router::submit_deep(const std::string& query) {
     // One question at a time within a turn: this turn's recall that nobody has taken yet (running,
     // or landed) is not replaced by a new one.
     if (inflight_ && inflight_->turn == ws_.turn() && !inflight_->delivered) return;
-    if (inflight_ && inflight_->proactive && !inflight_->delivered && !inflight_->done.load(std::memory_order_acquire)) {
-        // It was asked between turns about the work in flight, and the question that just arrived is
-        // more of the same work. Adopting it is the whole point of asking early: the pod is already
-        // seconds into this answer. Replacing it would start the clock again and leave a second
-        // question queued behind the first on a pod that answers one at a time.
+    if (inflight_ && inflight_->proactive && inflight_->query == query && !inflight_->delivered && !inflight_->done.load(std::memory_order_acquire)) {
+        // Only a lookup for this exact question can satisfy its recall.
         inflight_->turn = ws_.turn();
         ++stats_.deep_adopted;
         return;
@@ -268,6 +265,19 @@ void Router::run(const Intent& in, Delivery& d, std::vector<std::string>& notes)
     // offered anyway on a near miss. Only the first are evidence the router believes.
     std::vector<std::string> sure;
 
+    if (policy_.auto_route && cats_.memory && in.where == Placement::QuestionNote) {
+        for (const Hit& h : cats_.memory->standing(ws_.engineering().workspace + " " + ws_.engineering().plan + " " + in.query.text)) {
+            const std::string text = Deliverer::notice("standing_memory", h.card.uri.str() + " " + h.card.gist);
+            const size_t cost = deliver_.tokens(text);
+            if (cost + ws_.turn_tokens() > policy_.max_turn_tokens) break;
+            notes.push_back(text);
+            ws_.spend(cost);
+            d.opened.push_back(h.card.uri);
+            sink_->emit(ev(Event::Type::OpenedByRouter, h.card.uri, "standing_memory"));
+            ++stats_.opened_for;
+        }
+    }
+
     if (policy_.auto_route) {
         for (Kind k : in.kinds) {
             const Catalogue* cat = catalogue(k);
@@ -277,6 +287,7 @@ void Router::run(const Intent& in, Delivery& d, std::vector<std::string>& notes)
             std::vector<Hit>& bucket = k == Kind::Skill ? shown.skills : k == Kind::Memory ? shown.memory : shown.tools;
             for (auto& h : cat->search(in.query, policy_.top_k + 4)) {
                 if (bucket.size() >= cap) break;
+                if (std::find(d.opened.begin(), d.opened.end(), h.card.uri) != d.opened.end()) continue;
                 // A skill whose terms match the topic, the premise or the open ledger is OFFERED
                 // whatever the confidence floor says: the floor guards auto-opening a head (which
                 // costs tokens), not the offer (which the model is free to ignore). Seen/refused/
@@ -491,11 +502,15 @@ Delivery Router::on(const Signal& s) {
                 if (!d.deep.block.empty()) {
                     ws_.spend(deliver_.tokens(d.deep.block));
                     notes.push_back(d.deep.block);
+                } else if (std::get_if<TurnStarted>(&s) && ws_.turn_tokens() + 60 <= policy_.max_turn_tokens) {
+                    notes.push_back(Deliverer::notice("recall_complete", "The current lookup yielded no new usable rows. Continue with the available evidence."));
                 }
                 note_latency(d.deep.ms);
                 ++stats_.deep_in;
                 deep_state = inflight_->proactive ? "prefetched" : "in";
             } else if (mine && !inflight_->delivered) {
+                if (std::get_if<TurnStarted>(&s) && ws_.turn_tokens() + 80 <= policy_.max_turn_tokens)
+                    notes.push_back(Deliverer::notice("recall_pending", "Mazemaker is already looking up this question. Its result will be attached. Continue independent work and wait for evidence before answering about history."));
                 d.deep_late = true;
                 deep_state = "late";
             }

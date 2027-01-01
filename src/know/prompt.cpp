@@ -26,11 +26,10 @@ std::string PromptComposer::retrieval_contract(const Contract& c) {
         "The harness looks things up for you and attaches <retrieval> notes: pointers" +
         std::string(c.skills && c.memory ? " to skills and memories" : c.skills ? " to skills" : c.memory ? " to memories" : "") +
         ", and the text of the one it is sure of, opened for you (<skill>, <memory>). "
-        "A note after a tool result means the task shifted, a call failed, or the memory answered late.\n";
+        "Follow matching standing_memory instructions attached from the operator's pinned cards. A note after a tool result means the task shifted, a call failed, or the memory answered late.\n";
     if (c.memory)
-        s += "- <memory-context> is the maze's answer to the question, in layers (knowledge written on purpose, skills, "
-             "how it was reasoned through before, earlier sessions, facts): the harness's own past. Build on it before the "
-             "first tool call; a cut row continues with read_file(\"mem://id\"). Arrives after your draft: answer again.\n";
+        s += "- <memory-context> is the automatic Mazemaker recall. For history, use a matching hit and cite its ID and similarity. "
+             "Open cut rows with read_file(\"mem://id\"). Call mazemaker_recall only if no lookup ran. A pending lookup is already running.\n";
     if (c.skills || c.memory) {
         s += "- A pointer that fits the task MUST be opened before you act on it:";
         if (c.skills) s += " read_file(\"skill://name\")";
@@ -47,9 +46,7 @@ std::string PromptComposer::retrieval_contract(const Contract& c) {
              "(labels decision:, bug:, fact:, invariant:, ops:, status:).\n";
     if (c.memory && c.plan)
         s += "- When your plan reaches all-done the harness writes the closed ledger as status:plan:<session>:<rev>. "
-             "That node says what was planned, not what you learned: before the turn ends, write the findings "
-             "yourself — one mazemaker_remember per fact (bug:, decision:, invariant:, ops:), with the number, the "
-             "path or the command that proves it. A fix nobody can recall is a fix that will be made twice.\n";
+             "Record durable findings before the turn ends, one mazemaker_remember per fact, with the path, number or command that proves it.\n";
     return s;
 }
 
@@ -61,7 +58,7 @@ std::string PromptComposer::workflow_contract(const Contract& c) {
         "- Facts come from running, not guessing. Read the file, run the command, look at what it actually returned.\n"
         "- A change is not done when it compiles; it is done when the thing that changed was run and its result was looked at.\n"
         "- Fix the cause. Suppressing an error or special-casing an input to make a symptom disappear is not a fix.\n"
-        "- Independent steps run together; steps that depend on an earlier result run in order.\n"
+        "- Plan the next three steps, including how to verify the result. Continue through verification while the work is authorized. Independent steps run together; steps that depend on an earlier result run in order.\n"
         "- Skills are guidelines you read and adapt, not a ritual to follow exactly.\n"
         "- Reasoning discipline: optimize for verified completion, not reasoning length. Establish facts once and preserve them — never re-derive established facts without contradictory evidence. Repetition is not verification. When enough evidence supports an action, stop deliberating and act immediately.\n";
     if (c.learn) s += "- Close a turn by recording what is true now: the decision, the path, the number — not a retelling of the work.\n";
@@ -168,13 +165,13 @@ std::string PromptComposer::desktop_contract() {
         "- Think fast, look 2–3 moves ahead, act immediately (OBSERVE -> INTERPRET -> DECIDE -> ACT -> VERIFY): once an action is supported, stop deliberating and call the tool right away. Keep output to 2–5 terse lines.";
 }
 
-PromptComposer::Instructions PromptComposer::instructions_mode(const std::string& configured, bool is_maze) {
+PromptComposer::Instructions PromptComposer::instructions_mode(const std::string& configured, bool /*is_maze*/) {
     std::string c;
     for (char ch : configured) c.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     if (c == "harness") return Instructions::Harness;
     if (c == "verbatim") return Instructions::Verbatim;
     if (c == "off" || c == "false" || c == "none") return Instructions::Off;
-    return is_maze ? Instructions::Harness : Instructions::Verbatim;
+    return Instructions::Verbatim;
 }
 
 std::string PromptComposer::server_instructions(Instructions mode, const std::string& text) {

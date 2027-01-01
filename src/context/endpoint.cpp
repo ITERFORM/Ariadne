@@ -229,16 +229,7 @@ void Endpoint::shape(Json& body, int slot, bool thinking) const {
         core::obj_set(body, "reasoning_budget_tokens", core::json_num(thinking_budget));
         core::obj_set(body, "reasoning_budget_message", core::json_str(kThinkingBudgetMessage));
     }
-    if (!preserve_thinking) {
-        // MazeMaker holds soaked reasoning across turns: ask the server's chat template not to
-        // keep prior turns' <think> blocks in the prompt (unless the operator set it in model.extra).
-        Json kw = core::json_obj();
-        if (const Json* existing = core::json_get(body, "chat_template_kwargs"); existing && existing->type == Json::Obj)
-            kw = *existing;
-        if (!core::json_get(kw, "preserve_thinking"))
-            core::obj_set(kw, "preserve_thinking", core::json_bool(false));
-        core::obj_set(body, "chat_template_kwargs", std::move(kw));
-    }
+
 }
 
 std::vector<std::string> Endpoint::efforts() const {

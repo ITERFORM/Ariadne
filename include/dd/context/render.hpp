@@ -24,7 +24,7 @@ namespace context {
 struct RenderPolicy {
     int window_turns = -1;      // memory.soak.window_turns: head = 2x messages; < 0 keeps all
     int reasoning_window = 3;   // context.reasoning_window: newest reasoning blocks kept
-    bool preserve_thinking = true; // context.preserve_thinking: false with MazeMaker drops all prior reasoning at epoch start
+
     int tool_group_ttl = 8;     // context.tool_group_ttl: newest tool exchanges kept whole
     int image_window = 4;       // context.image_window: newest image messages kept at epoch start (< 0 keeps all)
     long context_length = 0;    // server n_ctx; 0 = results are never capped

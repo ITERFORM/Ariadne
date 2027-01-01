@@ -602,6 +602,22 @@ static void test_memory_catalogue(const fs::path& tmp) {
     MemoryCatalogue pre(pod2, s->root / "cache" / "memory-cards.jsonl");
     pre.preload();   // no refresh, no pod call: the cached rows alone
     chk(pre.ready() && pre.size() == 3 && !pre.healthy() && pod2->gets.load() == 0, "memory: preload() makes the cached rows searchable without touching the pod");
+    auto pinned = std::make_shared<MemoryCatalogue>(pod2, s->root / "cache" / "memory-cards.jsonl", 4200,
+                                                   std::map<std::string, std::string>{{u.id, "ariadne build test"}});
+    pinned->preload();
+    Router offline({nullptr, pinned, nullptr}, Policy{}, nullptr);
+    TurnStarted turn;
+    turn.skip_deep = true;
+    turn.workspace = "/projects/ariadne";
+    for (const char* ask : {"build the parser", "continue", "do it", "next"}) {
+        turn.text = ask;
+        const auto d = offline.on(turn);
+        chk(has(d.note, "standing_memory") && has(d.note, "Never replace a podman quadlet symlink"),
+            "standing memory gist delivered on successive workspace turns with the pod offline");
+    }
+    turn.workspace.clear();
+    turn.text = "paint a landscape";
+    chk(!has(offline.on(turn).note, "standing_memory"), "unrelated requests do not receive a standing memory");
     const int gets_before = s->pod->gets.load();
     s->memory->refresh();
     chk(s->pod->gets.load() == gets_before, "memory: an unchanged maze costs no row reads, only labels");
@@ -635,7 +651,7 @@ static void test_router_turn(const fs::path& tmp) {
     chk(has(d2.note, "podman-quadlet-ops") || has(d2.note, "podman-deep-dive"), "router: a new turn may offer the same pointer again");
 
     auto none = s->router->on(turn("thanks, that is all for today, see you tomorrow"));
-    chk(none.note.empty(), "router: nothing in the catalogue is about it: no note, no false offer");
+    chk(none.offered.empty() && has(none.note, "recall_complete"), "router: an empty recall reports completion without a false offer");
 
     TurnStarted triv = turn("ok");
     triv.trivial = true;
@@ -879,7 +895,7 @@ static void test_router_budget(const fs::path& tmp) {
     Policy none;
     none.auto_route = false;
     auto s2 = make_stack(tmp, "noroute", none);
-    chk(s2->router->on(turn("the podman symlink container mess needs to stop")).note.empty(), "budget: skills.auto_route: false offers nothing on its own");
+    chk(s2->router->on(turn("the podman symlink container mess needs to stop")).offered.empty(), "budget: skills.auto_route: false offers nothing on its own");
 }
 
 static void test_router_deep(const fs::path& tmp) {
@@ -948,23 +964,31 @@ static void test_router_prefetch(const fs::path& tmp) {
     const auto first = s->router->late();
     chk(first && has(first->note, "QUESTIONONE"), "prefetch: turn 1's answer landed, so the pod is free");
     const int asked = s->pod->recalls.load();
-    s->router->prefetch("QUESTIONIDLE the open ledger: t1 restart the quadlet units");
+    s->router->prefetch("questionidle restart the quadlet units");
     // the ask happens on its own thread: give it the round trip it needs, and no more
     for (int i = 0; i < 40 && s->pod->recalls.load() == asked; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     chk(s->pod->recalls.load() == asked + 1, "prefetch: the pod is asked between turns");
     chk(s->router->stats().deep_proactive.load() == 1, "prefetch: counted as asked on a guess");
-    s->router->prefetch("QUESTIONIDLE the open ledger: t1 restart the quadlet units");
+    s->router->prefetch("questionidle restart the quadlet units");
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     chk(s->pod->recalls.load() == asked + 1, "prefetch: the same guess is not asked twice");
     chk(s->router->stats().deep_proactive.load() == 1, "prefetch: and is not counted twice");
 
     // A question arriving while the guess is still running TAKES IT OVER rather than queueing a
     // second one behind it: a pod that answers one at a time would otherwise answer this turn last.
-    auto d = s->router->on(turn("QUESTIONTWO restart the kernel cache units"));
+    auto d = s->router->on(turn("questionidle restart the quadlet units"));
     chk(s->pod->recalls.load() == asked + 1, "prefetch: no second question is put behind the first");
     chk(s->router->stats().deep_adopted.load() == 1, "prefetch: the question adopted the running guess");
-    chk(has(d.note, "QUESTIONIDLE"), "prefetch: the adopted answer is this turn's note (" + d.summary + ")");
+    chk(has(d.note, "questionidle"), "prefetch: the adopted answer is this turn's note (" + d.summary + ")");
     chk(!d.deep_late, "prefetch: and it landed in time, because the pod had a head start");
+
+    auto changed = make_stack(tmp, "prefetch-topic-change");
+    changed->pod->echo_query = true;
+    changed->pod->recall_ms = 80;
+    changed->router->prefetch("previous question about quadlet units");
+    const auto fresh = changed->router->on(turn("remember the audio device setting"));
+    chk(has(fresh.deep.block, "audio device") && changed->router->stats().deep_adopted.load() == 0,
+        "an in-flight prediction cannot answer a different question");
 
     // A guess that lands with nobody to hand it to is background for the next turn, and says so.
     auto s2 = make_stack(tmp, "prefetch2");
@@ -1358,7 +1382,7 @@ static void test_prompt() {
     chk(has(PromptComposer::workflow_contract(c), "Close a turn"), "prompt: learning adds the close-the-turn line");
     chk(wf.size() < 1500, "prompt: the workflow contract is short (" + std::to_string(wf.size()) + " chars)");
 
-    chk(PromptComposer::instructions_mode("", true) == PromptComposer::Instructions::Harness, "prompt: the maze's own protocol is replaced by default");
+    chk(PromptComposer::instructions_mode("", true) == PromptComposer::Instructions::Verbatim, "prompt: the maze protocol reaches the model by default");
     chk(PromptComposer::instructions_mode("", false) == PromptComposer::Instructions::Verbatim, "prompt: another server's notes stay");
     chk(PromptComposer::instructions_mode("verbatim", true) == PromptComposer::Instructions::Verbatim && PromptComposer::instructions_mode("OFF", false) == PromptComposer::Instructions::Off,
         "prompt: configurable per server");

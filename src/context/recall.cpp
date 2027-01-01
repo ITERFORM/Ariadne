@@ -41,6 +41,11 @@ bool starts(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
 std::string line(const Hit& h, size_t max, bool whole) {
     std::string head = "- " + (h.id > 0 ? "#" + std::to_string(h.id) : std::string()) +
                        (h.label.empty() ? std::string() : (h.id > 0 ? " [" : "[") + h.label + "]");
+    if (h.score > 0) {
+        char score[32];
+        std::snprintf(score, sizeof score, " (score %.4f)", h.score);
+        head += score;
+    }
     if (!whole) return head + " " + utf8_cut(squash(h.content), max);
     std::string body = h.content;
     const size_t b = body.find_first_not_of(" \t\r\n");
@@ -68,7 +73,7 @@ Layer layer_of(const std::string& label) {
     if (starts(label, "afe")) return Layer::Fact;
     if (starts(label, "ariadne:plan:")) return Layer::Plan;
     if (starts(label, "status:plan:")) return Layer::Knowledge;   // a closed ledger is a finding
-    for (const char* p : {"decision:", "bug:", "invariant:", "ops:", "fact:", "status:", "signal:", "user:", "feedback:", "reference:", "rule:"})
+    for (const char* p : {"decision:", "bug:", "invariant:", "ops:", "fact:", "status:", "signal:", "user:", "pref:", "feedback:", "reference:", "rule:"})
         if (starts(label, p)) return Layer::Knowledge;
     return Layer::Episode;   // auto:turn:, session:, claude…, and whatever else a writer called it
 }
@@ -80,13 +85,14 @@ Prefetch Recaller::run(const std::string& query, const std::set<long>& in_window
     Prefetch out;
     if (!mem_ || !mem_->configured()) return out;
     const auto t0 = std::chrono::steady_clock::now();
+    auto rows = mem_->recall(query, limit_);
     out.intent = mem_->intent(query);
 
     // one wide recall, cut into layers here: the pod's order inside a layer is its rank
     std::vector<Hit> knowledge, skills, chains, episodes, podfacts;
     std::set<long> seen(in_window);
-    for (auto& h : mem_->recall(query, limit_)) {
-        if (in_window.count(h.id) || (h.score != 0 && h.score < kFloor)) {
+    for (auto& h : rows) {
+        if (in_window.count(h.id) || h.score < kFloor) {
             ++out.dropped;
             continue;
         }

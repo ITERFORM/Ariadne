@@ -202,7 +202,7 @@ private:
     TapeStats compute_stats() const;             // the owning thread's
     void publish() const;                        // one publisher at a time: the worker in a turn, the caller between turns
     void emit() const;
-    void watermark(bool turn_start);
+    bool watermark(bool turn_start);   // a synchronous rebase installed context for this question
     void repoll_window(bool force = false);   // re-read /props, throttled: the server behind the URL may have changed under us
     bool rebase(const char* why);   // false: no room could be made, the history stands
     bool adopt(long pool, bool turn_start);

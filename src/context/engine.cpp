@@ -147,21 +147,29 @@ bool plan_anchor_kept(const std::vector<ItemPtr>& items, long cut) {
 
 // ---------------- free helpers ----------------
 
+static std::string normalized_reply(const std::string& text) {
+    std::string t = squash(text);
+    for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    while (!t.empty() && std::string(" \t\r\n!?.:;,\"'~()[]{}<>*&^%$#@+=`").find(t.back()) != std::string::npos) t.pop_back();
+    return t;
+}
+
+static bool continuation(const std::string& text) {
+    const std::string t = normalized_reply(text);
+    return t == "continue" || t == "do it" || t == "next" || t == "go ahead" || t == "proceed" || t == "weiter";
+}
+
 bool trivial_prompt(const std::string& text) {
-    std::string t;
-    for (char c : text) t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    const size_t b = t.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return true;
-    t = t.substr(b);
+    const std::string t = normalized_reply(text);
+    if (t.empty()) return true;
     if (t[0] == '/') {   // "/effort high" is a command, "/home/x/y fix it" is a question
         const size_t sp = t.find_first_of(" \t\r\n");
         return t.find('/', 1) == std::string::npos || t.find('/', 1) > (sp == std::string::npos ? t.size() : sp);
     }
-    while (!t.empty() && std::string(" \t\r\n!?.:;,\"'~()[]{}<>*&^%$#@+=`").find(t.back()) != std::string::npos) t.pop_back();
     static const char* const kTrivial[] = {
         "yes", "no", "ok", "okay", "sure", "thanks", "thank you", "y", "n", "yep", "nope", "yeah", "nah", "hi", "hey",
-        "hello", "yo", "sup", "continue", "go ahead", "do it", "proceed", "got it", "cool", "nice", "great", "done",
-        "next", "lgtm", "k"};
+        "hello", "yo", "sup", "got it", "cool", "nice", "great", "done",
+        "lgtm", "k"};
     for (const char* w : kTrivial)
         if (t == w) return true;
     return false;
@@ -221,8 +229,11 @@ std::string anchored_query(const std::vector<ItemPtr>& items, long current) {
     if (q.size() >= 40) return q;
     for (long i = current - 1; i >= 0; --i) {
         const Item& it = *items[static_cast<size_t>(i)];
-        if (it.msg.role == "user" && !it.hidden && squash(it.msg.content).size() >= 40)
-            return utf8_cut(squash(it.msg.content), 300) + "\n" + q;
+        if (it.msg.role != "user" || it.hidden) continue;
+        const std::string previous = squash(it.msg.content);
+        if (trivial_prompt(previous)) continue;
+        if (continuation(previous) || (previous.size() < 40 && !continuation(q))) continue;
+        return utf8_cut(previous, 300) + "\n" + q;
     }
     return q;
 }
@@ -455,9 +466,9 @@ void TapeEngine::begin_turn(const std::string& user_message) {
     session_->append(std::move(um));
     injection_.clear();
 
-    const int gen = session_->generation();
-    watermark(true);
-    const bool rebased = session_->generation() != gen;
+    // A prepared epoch looked up an earlier question. Only a synchronous rebase recalled this one.
+    const bool rebased = watermark(true);
+
 
     // What to look up for this turn is the router's call: pointers from the catalogues at once, the
     // pod's recall within its deadline. The note is rendered onto the question once and rides the tape
@@ -468,8 +479,8 @@ void TapeEngine::begin_turn(const std::string& user_message) {
         know::TurnStarted t;
         t.text = user_message;
         t.anchored = anchored_query(session_->items(), session_->current_user());
-        t.trivial = !cfg_.turn_recall || trivial_prompt(user_message);   // the catalogues need no pod: the router asks it for the deep leg only
-        t.skip_deep = rebased;
+        t.trivial = trivial_prompt(user_message);   // the catalogues need no pod: the router asks it for the deep leg only
+        t.skip_deep = rebased || !cfg_.turn_recall;
         t.epoch = session_->generation();
         t.in_window = in_window();
         t.earlier = turn_ids(true);
@@ -515,7 +526,7 @@ void TapeEngine::repoll_window(bool force) {
     }
 }
 
-void TapeEngine::watermark(bool turn_start) {
+bool TapeEngine::watermark(bool turn_start) {
     repoll_window();
     // tokens as the server counted the last call, plus what this round's results add: at the ratio the server
     // measured on the tape (digits, escapes and code tokenize worse than prose), never under chars/4
@@ -546,8 +557,8 @@ void TapeEngine::watermark(bool turn_start) {
             pool = ep_.pool_tokens(tokens_ + pending);
         }
     }
-    if (adopt(pool, turn_start)) return;
-    if (rebase_at() > 0 && pool >= rebase_at()) rebase(turn_start ? "turn start" : "inside the turn");
+    if (adopt(pool, turn_start)) return false;
+    return rebase_at() > 0 && pool >= rebase_at() && rebase(turn_start ? "turn start" : "inside the turn");
 }
 
 bool TapeEngine::adopt(long pool, bool turn_start) {
@@ -722,8 +733,7 @@ std::vector<ItemPtr> TapeEngine::retrieval_base(const std::vector<ItemPtr>& item
     std::string block;
     if (mem_ && mem_->up() && cur >= 0) {
         const std::string query = anchored_query(items, cur);
-        for (int attempt = 0; attempt < 2 && block.empty(); ++attempt)   // the whole epoch leaves the window: nothing is in it
-            block = (router_ ? router_->recall_now(query, {}, turn_ids) : recaller_.run(query, {}, turn_ids)).block;
+        block = (router_ ? router_->recall_now(query, {}, turn_ids) : recaller_.run(query, {}, turn_ids)).block;
     }
     if (recalled) *recalled = !block.empty();
     if (router_)   // the skills the model was working from: their text left with the epoch
@@ -731,11 +741,8 @@ std::vector<ItemPtr> TapeEngine::retrieval_base(const std::vector<ItemPtr>& item
     if (!block.empty()) {
         blocks.push_back(block);
     } else if (mem_ && mem_->up()) {
-        blocks.push_back("[recall required] The rebase returned no prefetched memories. Do NOT assume this "
-                         "conversation started here. Call mazemaker_recall on the question above BEFORE answering, "
-                         "re-reading files, or redoing any prior work. Skills are not optional: if one matches the "
-                         "topic, the premise or the open ledger, open it with read_file(skill://<name>) before "
-                         "acting on this turn.");
+        blocks.push_back("[recall complete] The lookup for this question returned no usable memory. "
+                         "Continue from the plan, surviving context and current files.");
     } else {
         blocks.push_back("[memory unreachable] mazemaker did not answer, so nothing could be recalled: the turns "
                          "before this point are not in this window. Re-read the files or ask before assuming what "
@@ -1012,11 +1019,11 @@ void TapeEngine::end_turn(const std::string& final_response, bool interrupted) {
         // just answered is the best guess at the one coming; a pod two machines away needs the head
         // start, because its six to twenty seconds otherwise land on the operator's clock. An
         // interrupted turn is work abandoned, so nothing is asked on its behalf.
-        if (!interrupted) {
+        if (!interrupted && cfg_.turn_recall && !plan_.empty()) {
             std::string q = question_;
             const std::string working = plan_open_text(plan_, 300);
             if (!working.empty()) q += (q.empty() ? "" : "\n") + std::string("working on: ") + working;
-            router_->prefetch(q);
+            if (!working.empty()) router_->prefetch(q);
         }
     }
     if (!interrupted && !final_response.empty() && soaker_)

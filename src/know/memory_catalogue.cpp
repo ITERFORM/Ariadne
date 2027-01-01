@@ -39,7 +39,7 @@ std::string squash(const std::string& s) {
 }  // namespace
 
 const std::vector<std::string>& MemoryCatalogue::prefixes() {
-    static const std::vector<std::string> p = {"decision:", "bug:", "invariant:", "ops:", "fact:", "status:", "signal:", "feedback:", "user:", "reference:"};
+    static const std::vector<std::string> p = {"decision:", "bug:", "invariant:", "ops:", "fact:", "status:", "signal:", "feedback:", "user:", "pref:", "reference:"};
     return p;
 }
 
@@ -56,8 +56,9 @@ std::string MemoryCatalogue::gist_of_row(const std::string& content) {
     return "";
 }
 
-MemoryCatalogue::MemoryCatalogue(std::shared_ptr<context::Memory> mem, std::filesystem::path cache_file, size_t page_bytes)
-    : mem_(std::move(mem)), cache_(std::move(cache_file)), page_bytes_(page_bytes) {}
+MemoryCatalogue::MemoryCatalogue(std::shared_ptr<context::Memory> mem, std::filesystem::path cache_file, size_t page_bytes,
+                                 std::map<std::string, std::string> standing_terms)
+    : mem_(std::move(mem)), cache_(std::move(cache_file)), page_bytes_(page_bytes), standing_terms_(std::move(standing_terms)) {}
 
 void MemoryCatalogue::load_cache() {
     cache_loaded_ = true;
@@ -124,6 +125,7 @@ void MemoryCatalogue::save_cache() const {
 
 void MemoryCatalogue::publish() {
     std::vector<Card> cards;
+    std::vector<Card> standing;
     auto snap = std::make_unique<Snapshot>();
     for (const auto& [id, r] : rows_) {
         Card c;
@@ -135,6 +137,10 @@ void MemoryCatalogue::publish() {
         c.group = colon == std::string::npos ? "other" : r.label.substr(0, colon);
         c.source = "maze";
         c.has_body = true;
+        if (const auto it = standing_terms_.find(c.uri.id); it != standing_terms_.end() && !c.gist.empty()) {
+            standing.push_back(c);
+            standing.back().tags = {it->second};
+        }
         if (overlay_) {
             c.prior = overlay_->prior(c.uri);
             overlay_->learned_terms(c.uri, c.learned);
@@ -144,6 +150,11 @@ void MemoryCatalogue::publish() {
     }
     snap->generation = gen_.fetch_add(1) + 1;
     published_overlay_v_ = overlay_ ? overlay_->version() : 0;
+    if (!standing.empty()) {
+        Bm25fParams tags_only;
+        tags_only.w_name = tags_only.w_group = tags_only.w_gist = 0;
+        snap->standing = std::make_unique<Bm25f>(std::move(standing), tags_only);
+    }
     snap->index = std::make_unique<Bm25f>(std::move(cards));
     snap_.publish(std::move(snap));
 }
@@ -232,6 +243,13 @@ size_t MemoryCatalogue::size() const {
 std::vector<Hit> MemoryCatalogue::search(const Query& q, int k) const {
     const auto s = snap_.read();
     return s ? s->index->search(q, k) : std::vector<Hit>{};
+}
+
+std::vector<Hit> MemoryCatalogue::standing(const std::string& context) const {
+    const auto s = snap_.read();
+    if (!s || !s->standing) return {};
+    const Query q = Distiller().text(context, [&](const std::string& t) { return s->standing->idf(t); });
+    return s->standing->search(q, 3);
 }
 
 float MemoryCatalogue::idf(const std::string& term) const {

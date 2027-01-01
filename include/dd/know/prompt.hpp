@@ -6,7 +6,7 @@
 // ("RECALL FIRST, NO EXCEPTIONS", save every turn, session_search, a tool this harness does not
 // have) and the harness's paragraph ("already done, call recall only for what is missing"). Sections
 // now come from the modules that own them, in one order, and a server's protocol text is a choice:
-// instructions: harness (the harness's contract replaces it; the default for the maze), verbatim, off.
+// instructions: harness (the harness's contract replaces it), verbatim (default), off.
 
 #include <string>
 #include <vector>
