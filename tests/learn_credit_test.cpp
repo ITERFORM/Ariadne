@@ -409,6 +409,19 @@ static void test_guidance() {
     chk(bim.size() == 1 && bim[0].text.find("look again at ~18.0s") != std::string::npos,
         "rhythm: the wait budget scales with the observed tail");
 
+    // a call whose tail sits at the foreground ceiling gets the median but no budget nobody can beat
+    Stats w;
+    for (int i = 0; i < 8; ++i) {
+        CallRec f;
+        f.tool = "run_terminal", f.cls = "job", f.duration_ms = i < 6 ? 50000 : 200000, f.ts = 1;
+        w.apply(f);
+    }
+    const auto slow = call_rhythm(w);
+    chk(slow.size() == 1 && slow[0].text.find("expect ~50.0s") != std::string::npos,
+        "rhythm: a slow call still reports its median");
+    chk(slow.size() == 1 && slow[0].text.find("look again") == std::string::npos,
+        "rhythm: no wait budget once the tail reaches the timeout ceiling");
+
     // cost: per-tool lines and the shell-vs-native comparison
     Stats k;
     for (int i = 0; i < 20; ++i) {

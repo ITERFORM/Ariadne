@@ -15,9 +15,10 @@ namespace {
 
 // Wait budget: look again at a few times the observed tail, but never sooner than this — a call
 // that legitimately takes a moment should not be interrupted at 500ms just because the median is
-// small. kMaxBudget keeps 2*p90 from overflowing on an absurd tail.
+// small. kWaitCeiling is the default foreground bound a call can sit at: a budget at or beyond it
+// is no advice at all, so the line falls back to the median alone. It also keeps 2*p90 in range.
 constexpr int64_t kMinBudget = 500;
-constexpr int64_t kMaxBudget = 3600000;  // 1 h
+constexpr int64_t kWaitCeiling = 120000;
 
 // Nearest-rank percentile of the ring's measured durations. The ring is unordered (it is a write
 // ring), so sort a copy; dur_n slots hold the measured values, the rest are zero-fill.
@@ -67,8 +68,10 @@ std::vector<CallAdvice> call_rhythm(const Stats& s) {
         // Wait budget: the median is what a normal call costs and the tail is what a slow one
         // costs. Looking again at a few times the tail beats sitting out the whole timeout — a
         // command that answers in 11ms does not deserve 120s of patience.
-        const int64_t budget = p90 > kMaxBudget / 2 ? p90 : std::max<int64_t>(2 * p90, kMinBudget);
-        adv.text += "  expect ~" + fmt_ms(p50) + ", look again at ~" + fmt_ms(budget) + " rather than waiting out the timeout";
+        int64_t budget = p90 > kWaitCeiling / 2 ? p90 : std::max<int64_t>(2 * p90, kMinBudget);
+        budget = std::min(budget, kWaitCeiling);
+        adv.text += "  expect ~" + fmt_ms(p50);
+        if (budget < kWaitCeiling) adv.text += ", look again at ~" + fmt_ms(budget) + " rather than waiting out the timeout";
         out.push_back(std::move(adv));
     }
     return out;

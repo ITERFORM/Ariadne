@@ -316,7 +316,8 @@ for inspection. `calls` shows the call rhythm (measured durations per tool and c
 cost (mean result bytes and failure share per tool, shell versus native) — the same lines the curator
 report carries. Each rhythm line also carries the wait budget the ring implies: the median is what a
 normal call costs, and the agent is told to look again at a few times the observed tail (500ms floor)
-rather than sitting out the whole timeout. `forget` writes a tombstone to the journal (the fold honours it) so a deleted learning stays deleted after
+rather than sitting out the whole timeout. A tail at the 120s foreground ceiling yields the median
+alone — a budget nobody can beat is not advice. `forget` writes a tombstone to the journal (the fold honours it) so a deleted learning stays deleted after
 replay.
 
 ## 5. Why this holds for months
